@@ -12,3 +12,4 @@ PyGithub
 cryptography
 sqlalchemy
 psycopg2-binary
+psycopg[binary]
