@@ -1,14 +1,28 @@
-from fastapi import FastAPI, Request, HTTPException
+import os
 import hmac
 import hashlib
-import os
+from contextlib import asynccontextmanager
+from typing import List, Optional
+
+from fastapi import FastAPI, Request, HTTPException, Depends
+from sqlalchemy.orm import Session
 from dotenv import load_dotenv
+
+from app.database import init_db, get_db, SessionLocal
+from app.db_service import save_pr_review, get_recent_reviews, get_reviews_for_pr
 from app.agents.orchestrator import run_pr_review
 from app.github_integration import post_pr_comment
 
 load_dotenv()
 
-app = FastAPI(title="PR Review Agent")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Initialize database tables on startup
+    init_db()
+    print("Database initialized.")
+    yield
+
+app = FastAPI(title="PR Review Agent", lifespan=lifespan)
 
 GITHUB_WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET")
 
@@ -19,8 +33,41 @@ def verify_signature(payload_body: bytes, signature_header: str) -> bool:
     expected_signature = "sha256=" + hash_object.hexdigest()
     return hmac.compare_digest(expected_signature, signature_header)
 
+@app.get("/health")
+def health_check(db: Session = Depends(get_db)):
+    """Health check endpoint that also verifies database connectivity."""
+    db_connected = False
+    if db:
+        try:
+            from sqlalchemy import text
+            db.execute(text("SELECT 1"))
+            db_connected = True
+        except Exception as e:
+            print(f"Database health check failed: {e}")
+    return {"status": "ok", "database_connected": db_connected}
+
+@app.get("/reviews")
+def list_reviews(limit: int = 20, db: Session = Depends(get_db)):
+    """Endpoint to inspect recent reviews stored in the database."""
+    if not db:
+        raise HTTPException(status_code=503, detail="Database session unavailable")
+    reviews = get_recent_reviews(db, limit=limit)
+    return [
+        {
+            "id": r.id,
+            "repo_name": r.repo_name,
+            "pr_number": r.pr_number,
+            "action": r.action,
+            "commit_sha": r.commit_sha,
+            "status": r.status,
+            "summary_report": r.summary_report,
+            "created_at": r.created_at.isoformat() if r.created_at else None
+        }
+        for r in reviews
+    ]
+
 @app.post("/webhook")
-async def github_webhook(request: Request):
+async def github_webhook(request: Request, db: Session = Depends(get_db)):
     signature = request.headers.get("X-Hub-Signature-256")
     body = await request.body()
     
@@ -36,16 +83,58 @@ async def github_webhook(request: Request):
         if action in ["opened", "synchronize"]:
             pr_data = payload.get("pull_request", {})
             pr_title = pr_data.get("title")
+            pr_number = pr_data.get("number")
+            repo_name = payload.get("repository", {}).get("full_name")
+            pr_author = pr_data.get("user", {}).get("login")
+            pr_url = pr_data.get("html_url")
+            commit_sha = pr_data.get("head", {}).get("sha")
             
-            print(f"Received PR {action}: {pr_title}")
+            print(f"Received PR {action}: #{pr_number} - {pr_title} on {repo_name}")
             
             # Run the review process (LangGraph)
-            summary_report = run_pr_review(pr_data)
+            review_result = run_pr_review(pr_data)
+            
+            if isinstance(review_result, dict):
+                summary_report = review_result.get("final_summary", "Review failed to generate.")
+                code_quality = review_result.get("code_quality_feedback")
+                bug_logic = review_result.get("bug_logic_feedback")
+                security = review_result.get("security_feedback")
+            else:
+                summary_report = str(review_result)
+                code_quality, bug_logic, security = None, None, None
+
             print(f"Generated Report:\n{summary_report}")
             
             # Post the summary_report back to GitHub
-            post_pr_comment(payload, summary_report)
+            review_status = "posted"
+            try:
+                post_pr_comment(payload, summary_report)
+            except Exception as e:
+                print(f"Error posting PR comment: {e}")
+                review_status = "failed_to_post"
             
-            return {"status": "success", "message": "PR review posted"}
+            # Save review and PR metadata into PostgreSQL
+            if db:
+                try:
+                    save_pr_review(
+                        db=db,
+                        repo_name=repo_name,
+                        pr_number=pr_number,
+                        action=action,
+                        title=pr_title,
+                        author=pr_author,
+                        pr_url=pr_url,
+                        commit_sha=commit_sha,
+                        code_quality_feedback=code_quality,
+                        bug_logic_feedback=bug_logic,
+                        security_feedback=security,
+                        summary_report=summary_report,
+                        status=review_status
+                    )
+                    print(f"Saved review to database for PR #{pr_number}.")
+                except Exception as db_err:
+                    print(f"Database error saving review: {db_err}")
+            
+            return {"status": "success", "message": f"PR review {review_status}"}
 
     return {"status": "ignored"}

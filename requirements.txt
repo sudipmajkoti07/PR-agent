@@ -10,3 +10,5 @@ ruff
 semgrep
 PyGithub
 cryptography
+sqlalchemy
+psycopg2-binary

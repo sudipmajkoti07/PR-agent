@@ -15,6 +15,10 @@ This document outlines the technology stack used for the PR Review Multi-Agent S
 * **Platform API:** PyGithub (For authenticating as a GitHub App, fetching diffs, and posting comments)
 * **Webhook Tunneling:** localtunnel / ngrok (For exposing the local FastAPI server to the public internet during development)
 
+## Database & Persistence
+* **Database:** PostgreSQL (Hosted on Render)
+* **ORM:** SQLAlchemy (with `psycopg2-binary` driver)
+
 ## Security & Static Analysis (Planned)
 * **Code Quality Tooling:** Ruff (Python), ESLint (JavaScript)
 * **Security Tooling:** Semgrep

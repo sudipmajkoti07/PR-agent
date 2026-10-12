@@ -19,8 +19,9 @@ Manual code review is time-consuming. Single-prompt AI reviewers tend to produce
 3. **Parallel Agents:** Must execute three distinct analysis streams (Quality, Bugs, Security) simultaneously to reduce overall turnaround time.
 4. **Summary Report:** Must consolidate the findings of all agents into a single, clean markdown comment posted to the PR.
 5. **Security & Authentication:** Must verify webhook signatures and authenticate securely using GitHub App Private Keys (JWT).
+6. **Data Persistence:** Must persist pull request metadata and agent review history to a PostgreSQL database.
 
 ## Future Enhancements
 * Grounding LLM judgments with deterministic static-analysis tools (Ruff, Semgrep).
 * Posting inline comments directly on specific lines of code.
-* Implementing a dashboard for review history via SQLite.
+* Building a web UI dashboard for reviewing historical PR audits.

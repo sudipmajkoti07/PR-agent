@@ -65,8 +65,8 @@ workflow.add_edge("merge", END)
 
 app_graph = workflow.compile()
 
-def run_pr_review(pr_data: dict) -> str:
+def run_pr_review(pr_data: dict) -> dict:
     """Entry point to trigger the LangGraph workflow."""
     initial_state = {"pr_data": pr_data}
     result = app_graph.invoke(initial_state)
-    return result.get("final_summary", "Review failed to generate.")
+    return result

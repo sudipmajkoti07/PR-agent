@@ -20,6 +20,7 @@ Create or update your `.env` file in the root directory:
 GITHUB_WEBHOOK_SECRET=your_secret_here
 GITHUB_APP_ID=your_app_id
 GITHUB_PRIVATE_KEY_PATH=mypragent.YYYY-MM-DD.private-key.pem
+DATABASE_URL=postgresql://user:password@host/database_name
 ```
 
 ### 3. Running Locally
