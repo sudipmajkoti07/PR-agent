@@ -48,7 +48,7 @@ def process_pr_review_background(payload: dict):
 
     try:
         # Run the review process (LangGraph)
-        review_result = run_pr_review(pr_data)
+        review_result = run_pr_review(payload)
 
         if isinstance(review_result, dict):
             summary_report = review_result.get("final_summary", "Review failed to generate.")

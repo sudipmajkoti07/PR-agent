@@ -38,3 +38,33 @@ class PRReview(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
     pull_request = relationship("PullRequest", back_populates="reviews")
+
+
+class PRFile(Base):
+    """Code base snapshot: each changed file (diff + full content) of a PR at a commit."""
+    __tablename__ = "pr_files"
+
+    id = Column(Integer, primary_key=True, index=True)
+    pull_request_id = Column(Integer, ForeignKey("pull_requests.id", ondelete="CASCADE"), nullable=True, index=True)
+    repo_name = Column(String(255), nullable=False, index=True)
+    pr_number = Column(Integer, nullable=False, index=True)
+    commit_sha = Column(String(100), nullable=True, index=True)
+    filename = Column(String(1000), nullable=False)
+    status = Column(String(50), nullable=True)
+    patch = Column(Text, nullable=True)
+    content = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class StaticAnalysisResult(Base):
+    """Output of a static analysis tool (ruff, semgrep) for a PR commit."""
+    __tablename__ = "static_analysis_results"
+
+    id = Column(Integer, primary_key=True, index=True)
+    pull_request_id = Column(Integer, ForeignKey("pull_requests.id", ondelete="CASCADE"), nullable=True, index=True)
+    repo_name = Column(String(255), nullable=False, index=True)
+    pr_number = Column(Integer, nullable=False, index=True)
+    commit_sha = Column(String(100), nullable=True, index=True)
+    tool = Column(String(50), nullable=False)
+    output = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)

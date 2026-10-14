@@ -1,6 +1,59 @@
 from typing import Optional, List
 from sqlalchemy.orm import Session
-from app.models import PullRequest, PRReview
+from app.models import PullRequest, PRReview, PRFile, StaticAnalysisResult
+
+def _get_or_create_pr(db: Session, repo_name: str, pr_number: int, title=None, author=None, pr_url=None) -> PullRequest:
+    pr = db.query(PullRequest).filter(
+        PullRequest.repo_name == repo_name,
+        PullRequest.pr_number == pr_number
+    ).first()
+    if not pr:
+        pr = PullRequest(repo_name=repo_name, pr_number=pr_number, title=title, author=author, pr_url=pr_url)
+        db.add(pr)
+        db.flush()
+    return pr
+
+def save_pr_code(
+    db: Session,
+    repo_name: str,
+    pr_number: int,
+    commit_sha: Optional[str],
+    files: List[dict],
+    title: Optional[str] = None,
+    author: Optional[str] = None,
+    pr_url: Optional[str] = None,
+) -> None:
+    """Stores the PR code base (changed files: patch + content) for a commit."""
+    pr = _get_or_create_pr(db, repo_name, pr_number, title, author, pr_url)
+    # Replace any earlier snapshot of the same commit
+    db.query(PRFile).filter(
+        PRFile.repo_name == repo_name,
+        PRFile.pr_number == pr_number,
+        PRFile.commit_sha == commit_sha
+    ).delete()
+    for f in files:
+        db.add(PRFile(
+            pull_request_id=pr.id, repo_name=repo_name, pr_number=pr_number,
+            commit_sha=commit_sha, filename=f["filename"], status=f.get("status"),
+            patch=f.get("patch"), content=f.get("content"),
+        ))
+    db.commit()
+
+def save_static_results(
+    db: Session,
+    repo_name: str,
+    pr_number: int,
+    commit_sha: Optional[str],
+    results: dict,
+) -> None:
+    """Stores static analysis tool outputs, e.g. {"ruff": "...", "semgrep": "..."}."""
+    pr = _get_or_create_pr(db, repo_name, pr_number)
+    for tool, output in results.items():
+        db.add(StaticAnalysisResult(
+            pull_request_id=pr.id, repo_name=repo_name, pr_number=pr_number,
+            commit_sha=commit_sha, tool=tool, output=output,
+        ))
+    db.commit()
 
 def save_pr_review(
     db: Session,
