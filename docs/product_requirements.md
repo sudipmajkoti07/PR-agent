@@ -4,24 +4,29 @@
 PR Review Multi-Agent System
 
 ## Project Summary
-An intelligent multi-agent framework that automates code review on GitHub pull requests. It splits review responsibility across three specialized agents — Code Quality, Bug/Logic, and Security — coordinated by a LangGraph orchestrator. The system fetches the PR diff via a GitHub webhook, dispatches it to the agents in parallel, merges findings, and posts a final review back to the pull request.
+An intelligent multi-agent framework that automates code review on GitHub pull requests. Review responsibility is split across three specialized agents (Code Quality, Bug/Logic, Security) grounded by static analysis tools (Ruff, ESLint, Semgrep) and coordinated by a LangGraph orchestrator. The system fetches the PR code via a GitHub webhook, runs the agents in parallel, merges and ranks findings, and posts inline comments plus a summary review on the pull request.
 
 ## Problem Statement
-Manual code review is time-consuming. Single-prompt AI reviewers tend to produce shallow, generic feedback because one prompt must simultaneously reason about style, logic, and security. Important issues get missed. By decomposing the review into specialized agents, this project aims to deliver thorough, consistent, and prioritized automated reviews.
+Manual code review is time-consuming. Single-prompt AI reviewers tend to produce shallow, generic feedback because one prompt must simultaneously reason about style, logic, and security. By decomposing the review into specialized, tool-grounded agents, this project delivers thorough, consistent, and prioritized automated reviews.
 
 ## Target End-Users
 * **Repository Maintainers:** To reduce manual review burden and ensure quality gates.
 * **Contributors:** To receive fast, actionable feedback on their code before human review.
 
-## Key Features (MVP Requirements)
-1. **GitHub App Integration:** The system must act as a GitHub App that can be installed on repositories.
-2. **Webhook Listener:** Must automatically trigger on `pull_request` (`opened` and `synchronize`) events.
-3. **Parallel Agents:** Must execute three distinct analysis streams (Quality, Bugs, Security) simultaneously to reduce overall turnaround time.
-4. **Summary Report:** Must consolidate the findings of all agents into a single, clean markdown comment posted to the PR.
-5. **Security & Authentication:** Must verify webhook signatures and authenticate securely using GitHub App Private Keys (JWT).
-6. **Data Persistence:** Must persist pull request metadata and agent review history to a PostgreSQL database.
+## Implemented Features
+1. **GitHub App Integration:** Installable GitHub App authenticated with App ID + private key (installation token).
+2. **Webhook Listener:** Triggers on `pull_request` events `opened`, `synchronize` and `reopened`; HMAC signature verified; processing runs in the background.
+3. **Code Fetching:** Changed files (diff + full content), skipping lock/binary/minified files; related imported files (Python/JS) loaded as extra context for the bug/logic agent.
+4. **Static Analysis Grounding:** Ruff (Python), ESLint (JavaScript) and Semgrep results are fed to the agents; findings can cite the rule (`tool_ref`).
+5. **Parallel Agents:** `code_quality`, `bug_logic`, `security` run in parallel; configurable through `app/agents/registry.py` and `ENABLED_AGENTS`.
+6. **Orchestrator:** Deduplicates findings, resolves conflicts via LLM, assigns severity (critical/high/medium/low/info) and an overall summary.
+7. **Inline Comments + Summary:** Findings are anchored to diff lines and posted as a PR review; falls back to a summary comment.
+8. **Secret Redaction:** Likely secrets are redacted before storage or LLM use.
+9. **Data Persistence:** PostgreSQL stores PRs, reviews, findings, changed files and static analysis output.
+10. **Dashboard:** `/dashboard` lists review history; `/dashboard/review/{id}` shows findings and the posted summary. JSON endpoints: `/reviews`, `/health`.
 
 ## Future Enhancements
-* Grounding LLM judgments with deterministic static-analysis tools (Ruff, Semgrep).
-* Posting inline comments directly on specific lines of code.
-* Building a web UI dashboard for reviewing historical PR audits.
+* Idempotency/updating of earlier review comments on `synchronize`.
+* Confidence scores and embedding-based semantic de-duplication.
+* Evaluation harness comparing multi-agent vs. single-prompt review (see `proposal_addendum.md`).
+* Docker deployment.

@@ -1,31 +1,31 @@
 # Application Flow
 
-This document describes the end-to-end flow of the PR Review Agent, from the moment a developer opens a Pull Request to when the AI posts its review.
+End-to-end flow of the PR Review Agent, from a developer opening a Pull Request to the AI posting its review.
 
-## Architecture Diagram (Text Representation)
+## Pipeline
 
-1. **GitHub** (Pull Request Created/Updated) 
-   --> Sends HTTP POST Webhook
-2. **FastAPI Webhook Receiver** (`/webhook`)
-   --> Validates HMAC Signature
-   --> Parses Payload
-3. **LangGraph Orchestrator** 
-   --> Initializes State
-   --> Fetches PR Diff (via PyGithub)
-4. **Parallel Agent Execution**
-   * **Agent 1:** Code Quality Agent (Runs Linter + LLM)
-   * **Agent 2:** Bug/Logic Agent (Runs LLM on Logic)
-   * **Agent 3:** Security Agent (Runs Semgrep + LLM)
-5. **Merge & Deduplicate**
-   --> Orchestrator node combines feedback, removes duplicates, formats markdown.
-6. **GitHub Comment Poster** (`PyGithub`)
-   --> Authenticates using App ID & Private Key `.pem`
-   --> Posts the consolidated review summary directly to the GitHub PR thread.
+1. **GitHub** (PR `opened` / `synchronize` / `reopened`) sends an HTTP POST webhook.
+2. **FastAPI** (`/webhook`, `app/main.py`)
+   - Verifies the `X-Hub-Signature-256` HMAC.
+   - Ignores other events/actions; queues `process_pr_review_background` and returns `accepted` immediately.
+3. **LangGraph workflow** (`app/agents/orchestrator.py`)
+   - `fetch_code` - fetches changed files (diff + full content at head commit) via PyGithub, skips lock/binary/minified files, redacts secrets, stores files in PostgreSQL, loads imported "related files" as context, and splits code into chunks.
+   - `static_analysis` - runs Ruff, ESLint and Semgrep in parallel on a temp copy of the files; results are stored in PostgreSQL.
+   - **Parallel agents** (fan-out): `code_quality`, `bug_logic`, `security`. Each gets its static tool output + code chunks and returns structured findings (file, line, severity, category, message, suggestion, tool_ref).
+   - `orchestrator` (fan-in) - de-duplicates findings (same file/line + similar wording or category), asks the LLM to resolve conflicts, assign final severity and write an overall summary, then anchors findings to valid diff lines.
+4. **GitHub poster** (`app/github_integration.py`)
+   - Authenticates as the GitHub App (App ID + private key -> installation token).
+   - Posts one PR review with inline comments and a summary table; falls back to a plain PR comment if inline posting fails.
+5. **Persistence** - review, findings and PR metadata are saved to PostgreSQL and shown in `/dashboard`.
 
-## Step-by-Step Execution
+```
+GitHub webhook -> /webhook -> background task
+   -> fetch_code -> static_analysis -> [code_quality | bug_logic | security] -> orchestrator
+   -> post review (inline + summary) -> save to PostgreSQL
+```
 
-1. **Trigger:** A developer pushes code and opens a Pull Request on a repository where the GitHub App is installed.
-2. **Delivery:** GitHub fires a `pull_request` event payload to the configured webhook URL (e.g., `https://<tunnel>.loca.lt/webhook`).
-3. **Verification:** The FastAPI app verifies the `X-Hub-Signature-256` header using the `.env` secret to ensure the request genuinely came from GitHub.
-4. **Analysis:** The `run_pr_review` function is called, passing the PR data into the LangGraph state graph. 
-5. **Reporting:** Once LangGraph finishes processing all parallel nodes, the final summary report is passed to the `post_pr_comment` function, which authenticates and posts the comment back to GitHub.
+## Error Handling
+- A failed agent chunk or static tool is reported under "Review notes" in the summary; other agents continue.
+- If the reconcile LLM call fails, the deterministic de-duplication result is used.
+- If the database is not configured, reviews are still posted (nothing is persisted).
+- PRs larger than the limits (100 files, 200 KB per file, 8 chunks per agent) are truncated.
