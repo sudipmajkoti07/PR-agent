@@ -1,6 +1,40 @@
 from typing import Optional, List
 from sqlalchemy.orm import Session
-from app.models import PullRequest, PRReview, PRFile, StaticAnalysisResult
+from app.models import PullRequest, PRReview, PRFile, StaticAnalysisResult, ReviewFinding
+
+def save_findings(db: Session, review_id: int, findings: List[dict], posted_inline: bool = False) -> None:
+    """Stores the final de-duplicated findings of a review."""
+    for f in findings:
+        db.add(ReviewFinding(
+            review_id=review_id,
+            file=f.get("file") or "",
+            line=f.get("line"),
+            severity=f.get("severity") or "info",
+            category=f.get("category"),
+            agent=f.get("agent"),
+            message=f.get("message") or "",
+            suggestion=f.get("suggestion"),
+            tool_ref=f.get("tool_ref"),
+            resolution_note=f.get("resolution_note"),
+            posted_inline=bool(posted_inline and f.get("inline_line") is not None),
+        ))
+    db.commit()
+
+def get_review(db: Session, review_id: int) -> Optional[PRReview]:
+    return db.query(PRReview).filter(PRReview.id == review_id).first()
+
+def get_findings_for_review(db: Session, review_id: int) -> List[ReviewFinding]:
+    return db.query(ReviewFinding).filter(ReviewFinding.review_id == review_id).all()
+
+def count_findings_by_review(db: Session, review_ids: List[int]) -> dict:
+    if not review_ids:
+        return {}
+    rows = db.query(ReviewFinding).filter(ReviewFinding.review_id.in_(review_ids)).all()
+    counts: dict = {}
+    for r in rows:
+        counts.setdefault(r.review_id, {})
+        counts[r.review_id][r.severity] = counts[r.review_id].get(r.severity, 0) + 1
+    return counts
 
 def _get_or_create_pr(db: Session, repo_name: str, pr_number: int, title=None, author=None, pr_url=None) -> PullRequest:
     pr = db.query(PullRequest).filter(

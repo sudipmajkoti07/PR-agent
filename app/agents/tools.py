@@ -1,41 +1,112 @@
+import json
+import os
 import shutil
 import subprocess
 import sys
 
 TIMEOUT = 180
 
+ESLINT_CONFIG = """export default [
+  {
+    files: ["**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"],
+    languageOptions: { ecmaVersion: "latest", sourceType: "module" },
+    rules: {
+      "no-unused-vars": "warn", "eqeqeq": "warn", "no-eval": "error",
+      "no-implied-eval": "error", "no-var": "warn", "prefer-const": "warn",
+      "no-redeclare": "error", "no-unreachable": "error", "no-dupe-keys": "error",
+      "no-empty": "warn", "no-self-assign": "error", "no-cond-assign": "error",
+      "no-fallthrough": "warn", "no-shadow-restricted-names": "error",
+      "no-throw-literal": "warn", "no-useless-catch": "warn", "no-prototype-builtins": "warn"
+    }
+  }
+];
+"""
+
+JS_EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs")
+
 
 def _run(cmd: list, cwd: str) -> subprocess.CompletedProcess:
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     return subprocess.run(
-        cmd, cwd=cwd, capture_output=True, text=True, check=False, timeout=TIMEOUT
+        cmd, cwd=cwd, capture_output=True, text=True, check=False,
+        timeout=TIMEOUT, env=env, encoding="utf-8", errors="replace",
     )
 
 
+def has_files(directory_path: str, extensions: tuple) -> bool:
+    for root, _, names in os.walk(directory_path):
+        if any(n.endswith(extensions) for n in names):
+            return True
+    return False
+
+
 def run_ruff(directory_path: str) -> str:
-    """Runs Ruff linter on the given directory and returns the output."""
+    """Runs Ruff linter (Python) on the given directory and returns the output."""
     try:
+        if not has_files(directory_path, (".py",)):
+            return "No Python files to check."
         result = _run(
             [sys.executable, "-m", "ruff", "check", "--output-format=concise", "--no-cache", "."],
             directory_path,
         )
         out = (result.stdout or "").strip()
         if not out and result.returncode not in (0, 1):
-            return f"Error running ruff: {(result.stderr or '').strip()}"
+            return f"Error running ruff: {(result.stderr or '').strip()[:500]}"
         return out if out else "No Ruff issues found."
     except Exception as e:
         return f"Error running ruff: {str(e)}"
 
 
+def run_eslint(directory_path: str) -> str:
+    """Runs ESLint (JavaScript) with a built-in ruleset and returns concise output."""
+    try:
+        if not has_files(directory_path, JS_EXTENSIONS):
+            return "No JavaScript files to check."
+        npx = shutil.which("npx") or shutil.which("npx.cmd")
+        if not npx:
+            return "ESLint not available (Node/npx not installed) - skipped."
+        with open(os.path.join(directory_path, "eslint.config.mjs"), "w", encoding="utf-8") as f:
+            f.write(ESLINT_CONFIG)
+        result = _run([npx, "--yes", "eslint@9", "--no-warn-ignored", "-f", "json", "."], directory_path)
+        try:
+            data = json.loads(result.stdout or "[]")
+        except json.JSONDecodeError:
+            return f"ESLint failed: {(result.stderr or result.stdout or '').strip()[:500]}"
+        lines = []
+        for entry in data:
+            rel = os.path.relpath(entry["filePath"], directory_path)
+            for m in entry.get("messages", []):
+                lines.append(f"{rel}:{m.get('line')}:{m.get('column')}: {m.get('ruleId')} {m.get('message')}")
+        return "\n".join(lines) if lines else "No ESLint issues found."
+    except Exception as e:
+        return f"Error running eslint: {str(e)}"
+
+
 def run_semgrep(directory_path: str) -> str:
-    """Runs Semgrep on the given directory and returns the output."""
+    """Runs Semgrep on the given directory and returns concise output."""
     try:
         exe = shutil.which("semgrep")
         if not exe:
             return "Semgrep not available in this environment (skipped)."
-        result = _run([exe, "scan", "--config=auto", "--quiet", "."], directory_path)
-        out = (result.stdout or "").strip()
-        if not out and result.returncode not in (0, 1):
-            return f"Semgrep failed: {(result.stderr or '').strip()[:500]}"
-        return out if out else "No Semgrep issues found."
+        result = _run([exe, "scan", "--config=auto", "--json", "--quiet", "."], directory_path)
+        try:
+            data = json.loads(result.stdout or "{}")
+        except json.JSONDecodeError:
+            return f"Semgrep failed: {(result.stderr or result.stdout or '').strip()[:500]}"
+        lines = []
+        for r in data.get("results", []):
+            extra = r.get("extra", {})
+            lines.append(
+                f"{r.get('path')}:{r.get('start', {}).get('line')}: "
+                f"[{extra.get('severity')}] {r.get('check_id')} - {extra.get('message', '').strip()[:300]}"
+            )
+        if lines:
+            return "\n".join(lines)
+        if data.get("errors") and not data.get("results"):
+            return f"Semgrep finished with errors: {str(data['errors'][0])[:300]}"
+        return "No Semgrep issues found."
     except Exception as e:
         return f"Error running semgrep: {str(e)}"
+
+
+TOOLS = {"ruff": run_ruff, "eslint": run_eslint, "semgrep": run_semgrep}

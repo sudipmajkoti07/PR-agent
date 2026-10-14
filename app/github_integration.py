@@ -1,9 +1,26 @@
 import os
-from typing import List
-from github import GithubIntegration, Github
+from typing import List, Optional
+from github import GithubIntegration, Github, GithubException
 
-MAX_FILES = 50
+from app.agents.context import resolve_related
+
+MAX_FILES = 100
 MAX_FILE_BYTES = 200_000
+MAX_RELATED_FILES = 10
+
+SKIP_FILENAMES = {
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "Pipfile.lock",
+    "composer.lock", "Cargo.lock", "go.sum",
+}
+SKIP_SUFFIXES = (
+    ".min.js", ".min.css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".pdf",
+    ".zip", ".gz", ".woff", ".woff2", ".ttf", ".eot", ".mp4", ".lock", ".pem", ".key",
+)
+
+
+def _should_skip(filename: str) -> bool:
+    base = os.path.basename(filename)
+    return base in SKIP_FILENAMES or filename.lower().endswith(SKIP_SUFFIXES)
 
 
 def _get_github_client(payload: dict):
@@ -36,29 +53,39 @@ def _get_github_client(payload: dict):
     return Github(access_token)
 
 
-def fetch_pr_files(payload: dict) -> List[dict]:
-    """Fetches changed files of a PR (diff patch + full content at head commit)."""
+def _get_repo_and_pr(payload: dict):
     g = _get_github_client(payload)
     if not g:
+        return None, None
+    repo = g.get_repo(payload["repository"]["full_name"])
+    pr = repo.get_pull(payload["pull_request"]["number"])
+    return repo, pr
+
+
+def _read_text(repo, path: str, ref: Optional[str]) -> Optional[str]:
+    try:
+        blob = repo.get_contents(path, ref=ref)
+        if not isinstance(blob, list) and blob.size <= MAX_FILE_BYTES:
+            return blob.decoded_content.decode("utf-8")
+    except Exception as e:
+        print(f"Skipping content of {path}: {e}")
+    return None
+
+
+def fetch_pr_files(payload: dict) -> List[dict]:
+    """Fetches changed files of a PR (diff patch + full content at head commit)."""
+    repo, pr = _get_repo_and_pr(payload)
+    if not pr:
         return []
-
-    repo_name = payload["repository"]["full_name"]
-    pr_number = payload["pull_request"]["number"]
     head_sha = payload["pull_request"].get("head", {}).get("sha")
-
-    repo = g.get_repo(repo_name)
-    pr = repo.get_pull(pr_number)
 
     files = []
     for f in pr.get_files()[:MAX_FILES]:
+        if _should_skip(f.filename):
+            continue
         content = None
         if f.status != "removed":
-            try:
-                blob = repo.get_contents(f.filename, ref=head_sha)
-                if not isinstance(blob, list) and blob.size <= MAX_FILE_BYTES:
-                    content = blob.decoded_content.decode("utf-8")
-            except Exception as e:
-                print(f"Skipping content of {f.filename}: {e}")
+            content = _read_text(repo, f.filename, head_sha)
         files.append({
             "filename": f.filename,
             "status": f.status,
@@ -68,18 +95,66 @@ def fetch_pr_files(payload: dict) -> List[dict]:
     return files
 
 
+def fetch_related_files(payload: dict, files: List[dict]) -> List[dict]:
+    """Fetches repo files imported by the changed files (surrounding context, not in the PR)."""
+    repo, _ = _get_repo_and_pr(payload)
+    if not repo:
+        return []
+    head_sha = payload["pull_request"].get("head", {}).get("sha")
+    try:
+        tree = repo.get_git_tree(head_sha, recursive=True)
+        tree_paths = {e.path for e in tree.tree if e.type == "blob"}
+    except Exception as e:
+        print(f"Could not read repo tree: {e}")
+        return []
+
+    changed = {f["filename"] for f in files}
+    related = []
+    for f in files:
+        if f.get("content"):
+            for p in resolve_related(f["filename"], f["content"], tree_paths):
+                if p not in changed and p not in related and not _should_skip(p):
+                    related.append(p)
+    result = []
+    for p in related[:MAX_RELATED_FILES]:
+        content = _read_text(repo, p, head_sha)
+        if content:
+            result.append({"filename": p, "content": content})
+    return result
+
+
 def post_pr_comment(payload: dict, comment_body: str):
-    g = _get_github_client(payload)
-    if not g:
+    repo, pr = _get_repo_and_pr(payload)
+    if not pr:
         return
-
-    # Get the repo and the PR
-    repo_name = payload["repository"]["full_name"]
-    pr_number = payload["pull_request"]["number"]
-
-    repo = g.get_repo(repo_name)
-    pr = repo.get_pull(pr_number)
-
-    # Post the comment
     pr.create_issue_comment(comment_body)
-    print(f"Successfully posted comment to PR #{pr_number} on {repo_name}!")
+    print(f"Successfully posted comment to PR #{pr.number} on {repo.full_name}!")
+
+
+def post_pr_review(payload: dict, summary: str, inline_comments: List[dict]) -> bool:
+    """Posts a PR review with inline comments + summary.
+
+    inline_comments: [{"path": str, "line": int, "body": str}].
+    Returns True if inline comments were posted. Falls back to a plain summary comment.
+    """
+    repo, pr = _get_repo_and_pr(payload)
+    if not pr:
+        return False
+    head_sha = payload["pull_request"].get("head", {}).get("sha")
+
+    if inline_comments:
+        try:
+            commit = repo.get_commit(head_sha)
+            comments = [
+                {"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]}
+                for c in inline_comments
+            ]
+            pr.create_review(commit=commit, body=summary, event="COMMENT", comments=comments)
+            print(f"Posted review with {len(comments)} inline comments on PR #{pr.number}.")
+            return True
+        except GithubException as e:
+            print(f"Inline review failed ({e.status}); falling back to summary comment: {e.data}")
+
+    pr.create_issue_comment(summary)
+    print(f"Posted summary comment on PR #{pr.number}.")
+    return False

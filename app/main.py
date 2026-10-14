@@ -1,6 +1,7 @@
 import os
 import hmac
 import hashlib
+import sys
 from contextlib import asynccontextmanager
 from typing import List, Optional
 
@@ -9,11 +10,19 @@ from sqlalchemy.orm import Session
 from dotenv import load_dotenv
 
 from app.database import init_db, get_db, SessionLocal
-from app.db_service import save_pr_review, get_recent_reviews, get_reviews_for_pr
+from app.db_service import save_pr_review, get_recent_reviews, get_reviews_for_pr, save_findings
 from app.agents.orchestrator import run_pr_review
-from app.github_integration import post_pr_comment
+from app.github_integration import post_pr_review
+from app.dashboard import router as dashboard_router
 
 load_dotenv()
+
+# Windows consoles default to cp1252 and would crash when printing emoji from the review report.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -23,6 +32,7 @@ async def lifespan(app: FastAPI):
     yield
 
 app = FastAPI(title="PR Review Agent", lifespan=lifespan)
+app.include_router(dashboard_router)
 
 GITHUB_WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET")
 
@@ -50,30 +60,29 @@ def process_pr_review_background(payload: dict):
         # Run the review process (LangGraph)
         review_result = run_pr_review(payload)
 
-        if isinstance(review_result, dict):
-            summary_report = review_result.get("final_summary", "Review failed to generate.")
-            code_quality = review_result.get("code_quality_feedback")
-            bug_logic = review_result.get("bug_logic_feedback")
-            security = review_result.get("security_feedback")
-        else:
-            summary_report = str(review_result)
-            code_quality, bug_logic, security = None, None, None
+        summary_report = review_result.get("final_summary", "Review failed to generate.")
+        code_quality = review_result.get("code_quality_feedback")
+        bug_logic = review_result.get("bug_logic_feedback")
+        security = review_result.get("security_feedback")
+        final_findings = review_result.get("final_findings", [])
+        inline_comments = review_result.get("inline_comments", [])
 
         print(f"Generated Report for PR #{pr_number}:\n{summary_report}")
 
-        # Post the summary_report back to GitHub
+        # Post inline comments + summary review back to GitHub
         review_status = "posted"
+        posted_inline = False
         try:
-            post_pr_comment(payload, summary_report)
+            posted_inline = post_pr_review(payload, summary_report, inline_comments)
         except Exception as e:
-            print(f"Error posting PR comment: {e}")
+            print(f"Error posting PR review: {e}")
             review_status = "failed_to_post"
 
-        # Save review and PR metadata into PostgreSQL
+        # Save review, findings and PR metadata into PostgreSQL
         if SessionLocal:
             db = SessionLocal()
             try:
-                save_pr_review(
+                review = save_pr_review(
                     db=db,
                     repo_name=repo_name,
                     pr_number=pr_number,
@@ -88,8 +97,10 @@ def process_pr_review_background(payload: dict):
                     summary_report=summary_report,
                     status=review_status
                 )
-                print(f"Saved review to database for PR #{pr_number}.")
+                save_findings(db, review.id, final_findings, posted_inline)
+                print(f"Saved review and {len(final_findings)} findings to database for PR #{pr_number}.")
             except Exception as db_err:
+                db.rollback()
                 print(f"Database error saving review: {db_err}")
             finally:
                 db.close()

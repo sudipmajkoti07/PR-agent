@@ -1,68 +1,102 @@
+import json
+import operator
 import os
 import tempfile
-from typing import TypedDict, List
+import time
+from concurrent.futures import ThreadPoolExecutor
+from difflib import SequenceMatcher
+from typing import Annotated, Dict, List, Optional, TypedDict
+
 from langgraph.graph import StateGraph, START, END
 from langchain_openai import ChatOpenAI
 
+from app.agents.registry import AgentSpec, enabled_agents
+from app.agents.tools import TOOLS
 from app.database import SessionLocal
 from app.db_service import save_pr_code, save_static_results
-from app.github_integration import fetch_pr_files
-from app.agents.tools import run_ruff, run_semgrep
+from app.diff_utils import valid_right_lines, snap_line
+from app.github_integration import fetch_pr_files, fetch_related_files
+from app.schemas import (
+    AgentFindings, ReconciledReview, SEVERITY_ORDER, SEVERITY_ICON,
+)
+from app.security import redact_secrets
 
-MAX_CONTEXT_CHARS = 60_000
+CHUNK_CHARS = 40_000          # max code characters per LLM call
+MAX_CHUNKS = 8                # cap on LLM calls per agent (cost control)
+MAX_STATIC_CHARS = 8_000
+MAX_RELATED_CHARS = 15_000
+MAX_FINDINGS_PER_CALL = 15
+MAX_RECONCILE_FINDINGS = 60
 
 
-# Define the state for LangGraph
-class AgentState(TypedDict):
+# --------------------------------------------------------------------------- state
+class AgentState(TypedDict, total=False):
     payload: dict
     pr_data: dict
     files: List[dict]
-    code_context: str
-    ruff_output: str
-    semgrep_output: str
+    chunks: List[str]
+    related_context: str
+    static_results: Dict[str, str]
+    # Parallel agents append to these (reducer = list concatenation)
+    findings: Annotated[List[dict], operator.add]
+    agent_errors: Annotated[List[str], operator.add]
+    # Orchestrator outputs
+    final_findings: List[dict]
+    inline_comments: List[dict]
+    overall_summary: str
+    final_summary: str
     code_quality_feedback: str
     bug_logic_feedback: str
     security_feedback: str
-    final_summary: str
 
 
+# --------------------------------------------------------------------------- helpers
 def _get_llm() -> ChatOpenAI:
     return ChatOpenAI(
         model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
         api_key=os.getenv("OPENAI_API_KEY"),
         temperature=0,
+        max_retries=2,
+        timeout=90,
     )
 
 
-def _build_code_context(files: List[dict]) -> str:
-    parts = []
+def _numbered(content: str) -> str:
+    return "\n".join(f"{i}: {line}" for i, line in enumerate(content.splitlines(), start=1))
+
+
+def _file_block(f: dict) -> str:
+    parts = [f"### File: {f['filename']} ({f.get('status')})"]
+    if f.get("patch"):
+        parts.append(f"Diff:\n```diff\n{f['patch']}\n```")
+    if f.get("content"):
+        parts.append(f"Full file (line numbers on the left):\n```\n{_numbered(f['content'])}\n```")
+    return "\n".join(parts)
+
+
+def _build_chunks(files: List[dict]) -> List[str]:
+    """Splits the PR code into chunks that fit an LLM context window."""
+    chunks, current, size = [], [], 0
     for f in files:
-        parts.append(f"### File: {f['filename']} ({f.get('status')})")
-        if f.get("patch"):
-            parts.append(f"Diff:\n```diff\n{f['patch']}\n```")
-        if f.get("content"):
-            parts.append(f"Full content:\n```\n{f['content']}\n```")
-    return "\n\n".join(parts)[:MAX_CONTEXT_CHARS]
+        block = _file_block(f)[:CHUNK_CHARS]
+        if current and size + len(block) > CHUNK_CHARS:
+            chunks.append("\n\n".join(current))
+            current, size = [], 0
+        current.append(block)
+        size += len(block)
+    if current:
+        chunks.append("\n\n".join(current))
+    if len(chunks) > MAX_CHUNKS:
+        print(f"[Agent] PR too large: reviewing first {MAX_CHUNKS} of {len(chunks)} chunks.")
+        chunks = chunks[:MAX_CHUNKS]
+    return chunks
 
 
-def _ask_llm(role: str, focus: str, state: AgentState, static_output: str) -> str:
-    prompt = (
-        f"You are a {role} reviewing a GitHub pull request.\n"
-        f"Focus: {focus}\n\n"
-        "You are given the PR code (diffs and full files) and the results of static analysis tools. "
-        "Validate the static findings (drop false positives) and add issues the tools missed. "
-        "Reply with a concise markdown bullet list. Reference file names and lines. "
-        "If nothing is wrong, say so in one line.\n\n"
-        f"## Static analysis results\n{static_output}\n\n"
-        f"## PR code\n{state.get('code_context') or '(no code available)'}"
-    )
-    try:
-        return _get_llm().invoke(prompt).content
-    except Exception as e:
-        print(f"[Agent] LLM error ({role}): {e}")
-        return f"- LLM analysis failed: {e}"
+def _sev_key(f: dict):
+    return (SEVERITY_ORDER.get(f.get("severity"), 9), f.get("file", ""), f.get("line") or 0)
 
 
+# --------------------------------------------------------------------------- graph nodes
 def fetch_code_node(state: AgentState):
     print("[Agent] Fetching PR code base...")
     payload = state["payload"]
@@ -76,6 +110,11 @@ def fetch_code_node(state: AgentState):
     except Exception as e:
         print(f"[Agent] Error fetching PR files: {e}")
         files = []
+
+    # Never persist, log or send secrets from scanned code.
+    for f in files:
+        f["patch"] = redact_secrets(f.get("patch"))
+        f["content"] = redact_secrets(f.get("content"))
 
     # Store code base info in PostgreSQL
     if SessionLocal and files:
@@ -94,22 +133,51 @@ def fetch_code_node(state: AgentState):
         finally:
             db.close()
 
-    return {"pr_data": pr_data, "files": files, "code_context": _build_code_context(files)}
+    # Surrounding file context (imported files not part of the PR)
+    related_context = ""
+    if files and any(a.use_related_context for a in enabled_agents()):
+        try:
+            related = fetch_related_files(payload, files)
+            blocks = [
+                f"### Related file: {r['filename']}\n```\n{_numbered(redact_secrets(r['content']))}\n```"
+                for r in related
+            ]
+            related_context = "\n\n".join(blocks)[:MAX_RELATED_CHARS]
+            print(f"[Agent] Loaded {len(related)} related files for context.")
+        except Exception as e:
+            print(f"[Agent] Could not load related files: {e}")
+
+    return {
+        "pr_data": pr_data,
+        "files": files,
+        "chunks": _build_chunks(files),
+        "related_context": related_context,
+    }
 
 
 def static_analysis_node(state: AgentState):
-    print("[Agent] Running static analysis (ruff, semgrep)...")
+    print("[Agent] Running static analysis (ruff, eslint, semgrep)...")
     files = state.get("files", [])
-    with tempfile.TemporaryDirectory() as tmp:
-        for f in files:
-            if f.get("content") is None:
-                continue
-            path = os.path.join(tmp, f["filename"])
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(f["content"])
-        ruff_out = run_ruff(tmp) if files else "No files to analyze."
-        semgrep_out = run_semgrep(tmp) if files else "No files to analyze."
+    results: Dict[str, str] = {}
+
+    if files:
+        with tempfile.TemporaryDirectory() as tmp:
+            for f in files:
+                if f.get("content") is None:
+                    continue
+                path = os.path.join(tmp, f["filename"])
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(f["content"])
+            with ThreadPoolExecutor(max_workers=len(TOOLS)) as pool:
+                futures = {name: pool.submit(fn, tmp) for name, fn in TOOLS.items()}
+                for name, fut in futures.items():
+                    try:
+                        results[name] = redact_secrets(fut.result())
+                    except Exception as e:  # a tool crash must not fail the review
+                        results[name] = f"Error running {name}: {e}"
+    else:
+        results = {name: "No files to analyze." for name in TOOLS}
 
     # Store static tool results in PostgreSQL
     payload = state["payload"]
@@ -122,7 +190,7 @@ def static_analysis_node(state: AgentState):
                 payload.get("repository", {}).get("full_name"),
                 pr_data.get("number"),
                 pr_data.get("head", {}).get("sha"),
-                {"ruff": ruff_out, "semgrep": semgrep_out},
+                results,
             )
         except Exception as e:
             db.rollback()
@@ -130,77 +198,289 @@ def static_analysis_node(state: AgentState):
         finally:
             db.close()
 
-    return {"ruff_output": ruff_out, "semgrep_output": semgrep_out}
+    return {"static_results": results}
 
 
-def code_quality_node(state: AgentState):
-    print("[Agent] Analyzing Code Quality...")
-    return {"code_quality_feedback": _ask_llm(
-        "senior code quality reviewer",
-        "style, readability, maintainability, complexity, naming, duplication",
-        state, f"Ruff:\n{state.get('ruff_output')}",
-    )}
+def _agent_prompt(spec: AgentSpec, state: AgentState, chunk: str) -> str:
+    static = state.get("static_results", {})
+    tool_text = "\n\n".join(
+        f"### {name}\n{static.get(name, 'not run')}" for name in spec.tools
+    )[:MAX_STATIC_CHARS] or "(no static tools for this agent)"
 
+    related = ""
+    if spec.use_related_context and state.get("related_context"):
+        related = f"\n\n## Surrounding files (context only, not part of the PR)\n{state['related_context']}"
 
-def bug_logic_node(state: AgentState):
-    print("[Agent] Analyzing Bugs & Logic...")
-    return {"bug_logic_feedback": _ask_llm(
-        "senior bug and logic reviewer",
-        "bugs, logic errors, edge cases, error handling, race conditions",
-        state, f"Ruff:\n{state.get('ruff_output')}\n\nSemgrep:\n{state.get('semgrep_output')}",
-    )}
-
-
-def security_node(state: AgentState):
-    print("[Agent] Analyzing Security...")
-    return {"security_feedback": _ask_llm(
-        "application security reviewer",
-        "vulnerabilities, injection, secrets, unsafe deserialization, auth issues, insecure dependencies",
-        state, f"Semgrep:\n{state.get('semgrep_output')}",
-    )}
-
-
-def merge_node(state: AgentState):
-    print("[Agent] Merging Feedback...")
-    summary = (
-        "### PR Review Summary\n\n"
-        f"**Quality:**\n{state.get('code_quality_feedback')}\n\n"
-        f"**Bugs/Logic:**\n{state.get('bug_logic_feedback')}\n\n"
-        f"**Security:**\n{state.get('security_feedback')}\n"
+    return (
+        f"You are a {spec.role} reviewing a GitHub pull request.\n"
+        f"Your ONLY focus: {spec.focus}.\n\n"
+        "Rules:\n"
+        "- Report only real, actionable issues in the code changed by this PR.\n"
+        "- `file` must be the exact path shown. `line` must be a line number of the NEW file "
+        "(use the line numbers shown); prefer lines that are part of the diff.\n"
+        "- Ground findings in the static analysis results when possible and set `tool_ref` "
+        "(e.g. 'ruff F401'). Discard static findings that are false positives.\n"
+        "- Severity: critical = exploitable/data loss/crash in normal use; high = likely bug or "
+        "serious vulnerability; medium = real problem with limited impact; low = minor; info = nit.\n"
+        f"- At most {MAX_FINDINGS_PER_CALL} findings, most important first. Return an empty list if the code is fine.\n\n"
+        f"## Static analysis results\n{tool_text}\n\n"
+        f"## PR code\n{chunk}{related}"
     )
-    return {"final_summary": summary}
 
 
-# Build the LangGraph
-workflow = StateGraph(AgentState)
+def _run_agent_chunk(spec: AgentSpec, state: AgentState, chunk: str) -> List[dict]:
+    llm = _get_llm().with_structured_output(AgentFindings, method="function_calling")
+    result: AgentFindings = llm.invoke(_agent_prompt(spec, state, chunk))
+    out = []
+    for f in result.findings:
+        d = f.model_dump()
+        d["agent"] = spec.name
+        d["category"] = d.get("category") or spec.default_category
+        out.append(d)
+    return out
 
-workflow.add_node("fetch_code", fetch_code_node)
-workflow.add_node("static_analysis", static_analysis_node)
-workflow.add_node("code_quality", code_quality_node)
-workflow.add_node("bug_logic", bug_logic_node)
-workflow.add_node("security", security_node)
-workflow.add_node("merge", merge_node)
 
-# Set up flow: fetch code -> static tools -> parallel LLM agents -> merge
-workflow.add_edge(START, "fetch_code")
-workflow.add_edge("fetch_code", "static_analysis")
+def make_agent_node(spec: AgentSpec):
+    """Builds a LangGraph node for an agent. A failure never stops the other agents."""
+    def node(state: AgentState):
+        print(f"[Agent] Running {spec.name} agent...")
+        chunks = state.get("chunks") or []
+        if not chunks:
+            return {"findings": [], "agent_errors": []}
 
-# Parallel fan-out
-workflow.add_edge("static_analysis", "code_quality")
-workflow.add_edge("static_analysis", "bug_logic")
-workflow.add_edge("static_analysis", "security")
+        findings: List[dict] = []
+        errors: List[str] = []
+        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+            futures = [pool.submit(_run_agent_chunk, spec, state, c) for c in chunks]
+            for fut in futures:
+                try:
+                    findings.extend(fut.result())
+                except Exception as e:
+                    print(f"[Agent] {spec.name} chunk failed: {e}")
+                    errors.append(f"{spec.name} agent: {type(e).__name__}: {str(e)[:150]}")
+        return {"findings": findings, "agent_errors": errors[:1]}
+    return node
 
-# Fan-in
-workflow.add_edge("code_quality", "merge")
-workflow.add_edge("bug_logic", "merge")
-workflow.add_edge("security", "merge")
-workflow.add_edge("merge", END)
 
-app_graph = workflow.compile()
+# --------------------------------------------------------------------------- orchestrator
+def _dedupe(findings: List[dict]) -> List[dict]:
+    """Deterministic merge: same file+line with same category or similar wording -> one finding."""
+    kept: List[dict] = []
+    for f in sorted(findings, key=_sev_key):  # highest severity first
+        dup = None
+        for k in kept:
+            if k["file"] != f["file"] or k.get("line") != f.get("line"):
+                continue
+            similar = SequenceMatcher(None, k["message"].lower(), f["message"].lower()).ratio() > 0.55
+            if k.get("category") == f.get("category") or similar:
+                dup = k
+                break
+        if not dup:
+            kept.append(dict(f))
+            continue
+        notes = []
+        if dup.get("severity") != f.get("severity"):
+            notes.append(f"severity conflict ({f.get('severity')} vs {dup.get('severity')}) resolved to {dup.get('severity')}")
+        if dup.get("agent") != f.get("agent"):
+            notes.append(f"also reported by {f.get('agent')}")
+        if notes:
+            prev = dup.get("resolution_note")
+            dup["resolution_note"] = "; ".join(([prev] if prev else []) + notes)
+        if not dup.get("tool_ref") and f.get("tool_ref"):
+            dup["tool_ref"] = f["tool_ref"]
+        if not dup.get("suggestion") and f.get("suggestion"):
+            dup["suggestion"] = f["suggestion"]
+    return kept
+
+
+def _llm_reconcile(findings: List[dict], static_notes: str) -> Optional[ReconciledReview]:
+    llm = _get_llm().with_structured_output(ReconciledReview, method="function_calling")
+    slim = [
+        {k: f.get(k) for k in ("file", "line", "severity", "category", "agent", "message", "suggestion", "tool_ref")}
+        for f in findings
+    ]
+    prompt = (
+        "You are the orchestrator of a multi-agent pull request review. Specialist agents "
+        "(code_quality, bug_logic, security) produced the findings below.\n"
+        "Tasks:\n"
+        "1. Merge duplicates (same issue worded differently, same file/line) into one finding.\n"
+        "2. Resolve conflicting feedback (e.g. different severities or contradictory advice) and "
+        "explain briefly in `resolution_note` only when you merged or resolved something.\n"
+        "3. Assign the final severity (critical, high, medium, low, info) to every finding.\n"
+        "4. Drop findings that are clearly false positives or not actionable. Never invent new findings, "
+        "and keep `file`, `line`, `agent` and `tool_ref` unchanged.\n"
+        "5. Write a 2-3 sentence overall_summary of the PR's quality and the most important problems.\n\n"
+        f"Findings JSON:\n{json.dumps(slim, indent=1)}"
+    )
+    return llm.invoke(prompt)
+
+
+def _is_tool_problem(text: str) -> bool:
+    t = (text or "").lower()
+    return t.startswith(("error", "semgrep failed", "eslint failed", "semgrep finished with errors")) \
+        or "not available" in t
+
+
+def _inline_body(items: List[dict]) -> str:
+    parts = []
+    for f in items:
+        lines = [f"{SEVERITY_ICON.get(f['severity'], '')} **{f['severity'].upper()}** · {f.get('category') or 'general'}", "", f["message"]]
+        if f.get("suggestion"):
+            lines += ["", f"💡 **Suggestion:** {f['suggestion']}"]
+        meta = []
+        if f.get("tool_ref"):
+            meta.append(f"tool: `{f['tool_ref']}`")
+        if f.get("agent"):
+            meta.append(f"agent: {f['agent']}")
+        if f.get("resolution_note"):
+            meta.append(f"note: {f['resolution_note']}")
+        if meta:
+            lines += ["", "_" + " · ".join(meta) + "_"]
+        parts.append("\n".join(lines))
+    return "\n\n---\n\n".join(parts)
+
+
+def _cell(text: str, limit: int = 220) -> str:
+    text = " ".join((text or "").split()).replace("|", "\\|")
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def orchestrator_node(state: AgentState):
+    print("[Agent] Orchestrator: merging, de-duplicating and ranking findings...")
+    files = state.get("files", [])
+    raw = list(state.get("findings", []))
+    errors = list(state.get("agent_errors", []))
+    changed = {f["filename"]: f for f in files}
+
+    # 1. deterministic de-duplication, then LLM-based conflict resolution + severity
+    merged = _dedupe(raw)
+    overall = ""
+    if merged:
+        candidates = merged[:MAX_RECONCILE_FINDINGS]
+        try:
+            rec = _llm_reconcile(candidates, "")
+            by_loc = {(f["file"], f.get("line"), f.get("agent")): f for f in candidates}
+            resolved = []
+            for rf in rec.findings:
+                d = rf.model_dump()
+                orig = by_loc.get((d["file"], d.get("line"), d.get("agent")))
+                if orig:  # keep the original agent/tool reference if the LLM dropped them
+                    d["tool_ref"] = d.get("tool_ref") or orig.get("tool_ref")
+                resolved.append(d)
+            # trust the orchestrator unless it returned nothing while serious findings existed
+            serious = any(f["severity"] in ("critical", "high") for f in candidates)
+            if resolved or not serious:
+                merged = _dedupe(resolved) + merged[MAX_RECONCILE_FINDINGS:]
+            overall = rec.overall_summary
+        except Exception as e:
+            print(f"[Agent] Reconcile LLM failed, using deterministic merge: {e}")
+            errors.append(f"orchestrator: LLM reconcile skipped ({type(e).__name__})")
+
+    final = sorted(merged, key=_sev_key)
+
+    # 2. anchor findings to diff lines for inline comments
+    valid_cache = {name: valid_right_lines(f.get("patch")) for name, f in changed.items()}
+    grouped: Dict[tuple, List[dict]] = {}
+    for f in final:
+        f["inline_line"] = None
+        if f["file"] in changed:
+            snapped = snap_line(f.get("line"), valid_cache[f["file"]])
+            if snapped is not None:
+                f["inline_line"] = snapped
+                grouped.setdefault((f["file"], snapped), []).append(f)
+    inline_comments = [
+        {"path": path, "line": line, "body": _inline_body(items)}
+        for (path, line), items in grouped.items()
+    ]
+
+    # 3. summary comment ordered by severity
+    counts = {s: sum(1 for f in final if f["severity"] == s) for s in SEVERITY_ORDER}
+    lines = ["## 🤖 PR Review Summary", ""]
+    if overall:
+        lines += [overall, ""]
+    if final:
+        lines.append("**Findings:** " + " · ".join(
+            f"{SEVERITY_ICON[s]} {counts[s]} {s}" for s in SEVERITY_ORDER if counts[s]
+        ))
+        lines += ["", "| # | Severity | Location | Category | Issue |", "|---|---|---|---|---|"]
+        for i, f in enumerate(final, 1):
+            loc = f"`{f['file']}" + (f":{f['line']}`" if f.get("line") else "`")
+            inline = " 💬" if f.get("inline_line") is not None else ""
+            lines.append(
+                f"| {i} | {SEVERITY_ICON[f['severity']]} {f['severity']} | {loc}{inline} | "
+                f"{_cell(f.get('category'), 30)} | {_cell(f['message'])} |"
+            )
+        lines += ["", "_💬 = also posted as an inline comment on the changed line._"]
+    elif not files:
+        lines.append("ℹ️ No reviewable files were found in this pull request.")
+    elif errors and not raw:
+        lines.append("⚠️ No findings could be produced because the review agents failed (see notes below).")
+    else:
+        lines.append("✅ No issues found.")
+
+    notes = [f"- ⚠️ {e}" for e in errors]
+    for tool, out in (state.get("static_results") or {}).items():
+        if _is_tool_problem(out):
+            notes.append(f"- ℹ️ {tool}: {out.splitlines()[0][:150]}")
+    if notes:
+        lines += ["", "<details><summary>Review notes</summary>", ""] + notes + ["", "</details>"]
+    summary = "\n".join(lines) + "\n"
+
+    def agent_feedback(agent: str) -> str:
+        items = [f for f in final if f.get("agent") == agent]
+        if not items:
+            return "- No issues found."
+        return "\n".join(
+            f"- [{f['severity']}] {f['file']}" + (f":{f['line']}" if f.get("line") else "") + f" - {f['message']}"
+            for f in items
+        )
+
+    return {
+        "final_findings": final,
+        "inline_comments": inline_comments,
+        "overall_summary": overall,
+        "final_summary": summary,
+        "code_quality_feedback": agent_feedback("code_quality"),
+        "bug_logic_feedback": agent_feedback("bug_logic"),
+        "security_feedback": agent_feedback("security"),
+    }
+
+
+# --------------------------------------------------------------------------- graph
+def build_graph():
+    workflow = StateGraph(AgentState)
+    workflow.add_node("fetch_code", fetch_code_node)
+    workflow.add_node("static_analysis", static_analysis_node)
+    workflow.add_node("orchestrator", orchestrator_node)
+
+    workflow.add_edge(START, "fetch_code")
+    workflow.add_edge("fetch_code", "static_analysis")
+
+    agents = enabled_agents()
+    for spec in agents:
+        workflow.add_node(spec.name, make_agent_node(spec))
+        workflow.add_edge("static_analysis", spec.name)   # parallel fan-out
+        workflow.add_edge(spec.name, "orchestrator")      # fan-in
+    if not agents:
+        workflow.add_edge("static_analysis", "orchestrator")
+
+    workflow.add_edge("orchestrator", END)
+    return workflow.compile()
+
+
+app_graph = build_graph()
 
 
 def run_pr_review(payload: dict) -> dict:
     """Entry point to trigger the LangGraph workflow with the full webhook payload."""
-    initial_state = {"payload": payload, "pr_data": payload.get("pull_request", {})}
+    started = time.time()
+    initial_state = {
+        "payload": payload,
+        "pr_data": payload.get("pull_request", {}),
+        "findings": [],
+        "agent_errors": [],
+    }
     result = app_graph.invoke(initial_state)
+    result["elapsed_seconds"] = round(time.time() - started, 1)
+    print(f"[Agent] Review finished in {result['elapsed_seconds']}s.")
     return result

@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
+from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, Boolean
 from sqlalchemy.orm import relationship
 from app.database import Base
 
@@ -38,6 +38,25 @@ class PRReview(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
     pull_request = relationship("PullRequest", back_populates="reviews")
+
+
+class ReviewFinding(Base):
+    """A single de-duplicated finding of a review (shown in the dashboard)."""
+    __tablename__ = "review_findings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    review_id = Column(Integer, ForeignKey("pr_reviews.id", ondelete="CASCADE"), nullable=False, index=True)
+    file = Column(String(1000), nullable=False)
+    line = Column(Integer, nullable=True)
+    severity = Column(String(20), nullable=False)
+    category = Column(String(100), nullable=True)
+    agent = Column(String(50), nullable=True)
+    message = Column(Text, nullable=False)
+    suggestion = Column(Text, nullable=True)
+    tool_ref = Column(String(500), nullable=True)
+    resolution_note = Column(Text, nullable=True)
+    posted_inline = Column(Boolean, default=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
 
 
 class PRFile(Base):
