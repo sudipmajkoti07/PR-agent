@@ -1,9 +1,9 @@
-# PR Review Agent
+# PR Agent
 
 A multi-agent framework that automates code review on GitHub pull requests using LangGraph, FastAPI and OpenAI.
 
 ## Overview
-This project is a GitHub App. It listens to `pull_request` webhooks (`opened`, `synchronize`, `reopened`), fetches the changed code, runs static analysis (Ruff, ESLint, Semgrep), and runs three specialized LLM agents in parallel:
+This project is a GitHub App. It listens to `pull_request` webhooks (`opened`, `synchronize`, `reopened`, and `closed` when the PR was **merged**), fetches the changed code, runs static analysis (Ruff, ESLint, Semgrep), and runs three specialized LLM agents in parallel:
 
 | Agent | Focus | Static tools |
 |-------|-------|--------------|

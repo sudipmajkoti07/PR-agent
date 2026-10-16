@@ -1,13 +1,14 @@
 # Application Flow
 
-End-to-end flow of the PR Review Agent, from a developer opening a Pull Request to the AI posting its review.
+End-to-end flow of the PR Agent, from a developer opening a Pull Request to the AI posting its review.
 
 ## Pipeline
 
-1. **GitHub** (PR `opened` / `synchronize` / `reopened`) sends an HTTP POST webhook.
+1. **GitHub** (PR `opened` / `synchronize` / `reopened`, or `closed` with `merged: true`) sends an HTTP POST webhook.
 2. **FastAPI** (`/webhook`, `app/main.py`)
    - Verifies the `X-Hub-Signature-256` HMAC.
-   - Ignores other events/actions; queues `process_pr_review_background` and returns `accepted` immediately.
+   - Ignores other events/actions (including PRs closed without merging); queues `process_pr_review_background` and returns `accepted` immediately.
+   - A merged PR (`closed` + `merged: true`) is recorded with action `merged` and its review comment is prefixed with "Post-merge review".
 3. **LangGraph workflow** (`app/agents/orchestrator.py`)
    - `fetch_code` - fetches changed files (diff + full content at head commit) via PyGithub, skips lock/binary/minified files, redacts secrets, stores files in PostgreSQL, loads imported "related files" as context, and splits code into chunks.
    - `static_analysis` - runs Ruff, ESLint and Semgrep in parallel on a temp copy of the files; results are stored in PostgreSQL.

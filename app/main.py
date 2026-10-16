@@ -31,7 +31,7 @@ async def lifespan(app: FastAPI):
     print("Database initialized.")
     yield
 
-app = FastAPI(title="PR Review Agent", lifespan=lifespan)
+app = FastAPI(title="PR Agent", lifespan=lifespan)
 app.include_router(dashboard_router)
 
 GITHUB_WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET")
@@ -47,6 +47,8 @@ def process_pr_review_background(payload: dict):
     """Processes PR review in the background so the webhook responds within GitHub's 10s timeout."""
     pr_data = payload.get("pull_request", {})
     action = payload.get("action")
+    if action == "closed" and pr_data.get("merged"):
+        action = "merged"
     pr_title = pr_data.get("title")
     pr_number = pr_data.get("number")
     repo_name = payload.get("repository", {}).get("full_name")
@@ -61,6 +63,8 @@ def process_pr_review_background(payload: dict):
         review_result = run_pr_review(payload)
 
         summary_report = review_result.get("final_summary", "Review failed to generate.")
+        if action == "merged":
+            summary_report = "**Post-merge review** (this PR has been merged)\n\n" + summary_report
         code_quality = review_result.get("code_quality_feedback")
         bug_logic = review_result.get("bug_logic_feedback")
         security = review_result.get("security_feedback")
@@ -154,7 +158,10 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
 
     if event_type == "pull_request":
         action = payload.get("action")
-        if action in ["opened", "synchronize", "reopened"]:
+        is_merged = action == "closed" and payload.get("pull_request", {}).get("merged") is True
+        if action in ["opened", "synchronize", "reopened"] or is_merged:
+            if is_merged:
+                action = "merged"
             pr_data = payload.get("pull_request", {})
             pr_number = pr_data.get("number")
             repo_name = payload.get("repository", {}).get("full_name")

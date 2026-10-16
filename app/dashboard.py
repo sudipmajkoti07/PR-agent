@@ -39,7 +39,7 @@ def _page(title: str, body: str) -> HTMLResponse:
     return HTMLResponse(
         f"<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        f"<meta name='description' content='PR Review Agent review history dashboard'>"
+        f"<meta name='description' content='PR Agent review history dashboard'>"
         f"<title>{html.escape(title)}</title><style>{CSS}</style></head>"
         f"<body><main class='wrap'>{body}</main></body></html>"
     )
