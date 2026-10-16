@@ -87,3 +87,20 @@ class StaticAnalysisResult(Base):
     tool = Column(String(50), nullable=False)
     output = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class ReviewJob(Base):
+    """Queued webhook review job, processed by a separate worker process."""
+    __tablename__ = "review_jobs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    repo_name = Column(String(255), nullable=True, index=True)
+    pr_number = Column(Integer, nullable=True)
+    action = Column(String(50), nullable=True)
+    payload = Column(Text, nullable=False)  # JSON webhook payload
+    status = Column(String(20), nullable=False, default="queued", index=True)  # queued|running|done|failed
+    attempts = Column(Integer, nullable=False, default=0)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    locked_at = Column(DateTime(timezone=True), nullable=True)
+    finished_at = Column(DateTime(timezone=True), nullable=True)

@@ -2,6 +2,7 @@ import json
 import operator
 import os
 import tempfile
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
@@ -20,6 +21,8 @@ from app.schemas import (
     AgentFindings, ReconciledReview, SEVERITY_ORDER, SEVERITY_ICON,
 )
 from app.security import redact_secrets
+
+logger = logging.getLogger(__name__)
 
 CHUNK_CHARS = 40_000          # max code characters per LLM call
 MAX_CHUNKS = 8                # cap on LLM calls per agent (cost control)
@@ -87,7 +90,7 @@ def _build_chunks(files: List[dict]) -> List[str]:
     if current:
         chunks.append("\n\n".join(current))
     if len(chunks) > MAX_CHUNKS:
-        print(f"[Agent] PR too large: reviewing first {MAX_CHUNKS} of {len(chunks)} chunks.")
+        logger.warning("PR too large: reviewing first %d of %d chunks.", MAX_CHUNKS, len(chunks))
         chunks = chunks[:MAX_CHUNKS]
     return chunks
 
@@ -98,7 +101,7 @@ def _sev_key(f: dict):
 
 # --------------------------------------------------------------------------- graph nodes
 def fetch_code_node(state: AgentState):
-    print("[Agent] Fetching PR code base...")
+    logger.info("Fetching PR code base...")
     payload = state["payload"]
     pr_data = payload.get("pull_request", {})
     repo_name = payload.get("repository", {}).get("full_name")
@@ -108,7 +111,7 @@ def fetch_code_node(state: AgentState):
     try:
         files = fetch_pr_files(payload)
     except Exception as e:
-        print(f"[Agent] Error fetching PR files: {e}")
+        logger.error("Error fetching PR files: %s", e)
         files = []
 
     # Never persist, log or send secrets from scanned code.
@@ -126,10 +129,10 @@ def fetch_code_node(state: AgentState):
                 author=pr_data.get("user", {}).get("login"),
                 pr_url=pr_data.get("html_url"),
             )
-            print(f"[Agent] Stored {len(files)} files in database.")
+            logger.info("Stored %d files in database.", len(files))
         except Exception as e:
             db.rollback()
-            print(f"[Agent] Database error storing code: {e}")
+            logger.error("Database error storing code: %s", e)
         finally:
             db.close()
 
@@ -143,9 +146,9 @@ def fetch_code_node(state: AgentState):
                 for r in related
             ]
             related_context = "\n\n".join(blocks)[:MAX_RELATED_CHARS]
-            print(f"[Agent] Loaded {len(related)} related files for context.")
+            logger.info("Loaded %d related files for context.", len(related))
         except Exception as e:
-            print(f"[Agent] Could not load related files: {e}")
+            logger.warning("Could not load related files: %s", e)
 
     return {
         "pr_data": pr_data,
@@ -156,7 +159,7 @@ def fetch_code_node(state: AgentState):
 
 
 def static_analysis_node(state: AgentState):
-    print("[Agent] Running static analysis (ruff, eslint, semgrep)...")
+    logger.info("Running static analysis (ruff, eslint, semgrep)...")
     files = state.get("files", [])
     results: Dict[str, str] = {}
 
@@ -194,7 +197,7 @@ def static_analysis_node(state: AgentState):
             )
         except Exception as e:
             db.rollback()
-            print(f"[Agent] Database error storing static results: {e}")
+            logger.error("Database error storing static results: %s", e)
         finally:
             db.close()
 
@@ -243,7 +246,7 @@ def _run_agent_chunk(spec: AgentSpec, state: AgentState, chunk: str) -> List[dic
 def make_agent_node(spec: AgentSpec):
     """Builds a LangGraph node for an agent. A failure never stops the other agents."""
     def node(state: AgentState):
-        print(f"[Agent] Running {spec.name} agent...")
+        logger.info("Running %s agent...", spec.name)
         chunks = state.get("chunks") or []
         if not chunks:
             return {"findings": [], "agent_errors": []}
@@ -256,7 +259,7 @@ def make_agent_node(spec: AgentSpec):
                 try:
                     findings.extend(fut.result())
                 except Exception as e:
-                    print(f"[Agent] {spec.name} chunk failed: {e}")
+                    logger.error("%s chunk failed: %s", spec.name, e)
                     errors.append(f"{spec.name} agent: {type(e).__name__}: {str(e)[:150]}")
         return {"findings": findings, "agent_errors": errors[:1]}
     return node
@@ -346,7 +349,7 @@ def _cell(text: str, limit: int = 220) -> str:
 
 
 def orchestrator_node(state: AgentState):
-    print("[Agent] Orchestrator: merging, de-duplicating and ranking findings...")
+    logger.info("Orchestrator: merging, de-duplicating and ranking findings...")
     files = state.get("files", [])
     raw = list(state.get("findings", []))
     errors = list(state.get("agent_errors", []))
@@ -373,7 +376,7 @@ def orchestrator_node(state: AgentState):
                 merged = _dedupe(resolved) + merged[MAX_RECONCILE_FINDINGS:]
             overall = rec.overall_summary
         except Exception as e:
-            print(f"[Agent] Reconcile LLM failed, using deterministic merge: {e}")
+            logger.warning("Reconcile LLM failed, using deterministic merge: %s", e)
             errors.append(f"orchestrator: LLM reconcile skipped ({type(e).__name__})")
 
     final = sorted(merged, key=_sev_key)
@@ -482,5 +485,5 @@ def run_pr_review(payload: dict) -> dict:
     }
     result = app_graph.invoke(initial_state)
     result["elapsed_seconds"] = round(time.time() - started, 1)
-    print(f"[Agent] Review finished in {result['elapsed_seconds']}s.")
+    logger.info("Review finished in %ss.", result['elapsed_seconds'])
     return result

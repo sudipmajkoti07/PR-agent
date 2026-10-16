@@ -20,9 +20,9 @@ assert resolve_related("web/app.js", "import api from './lib/api'", tree) == {"w
 print("unit checks OK")
 
 # --- e2e
-from app.database import init_db, SessionLocal
-init_db()
+from app.database import SessionLocal  # run `alembic upgrade head` first
 import app.agents.orchestrator as o
+import app.review_service as rs
 import app.main as m
 
 py = ("import os\nimport sqlite3\n\ndef get_user(db, name):\n    q = \"SELECT * FROM users WHERE name='%s'\" % name\n"
@@ -44,8 +44,8 @@ def fake_post(payload, summary, inline):
     return True
 with patch.object(o, "fetch_pr_files", return_value=files), \
      patch.object(o, "fetch_related_files", return_value=[]), \
-     patch.object(m, "post_pr_review", side_effect=fake_post):
-    m.process_pr_review_background(payload)
+     patch.object(rs, "post_pr_review", side_effect=fake_post):
+    rs.process_pr_review(payload)
 
 print(posted["summary"])
 print("INLINE:", len(posted["inline"]))

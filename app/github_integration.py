@@ -1,8 +1,11 @@
+import logging
 import os
 from typing import List, Optional
 from github import GithubIntegration, Github, GithubException
 
 from app.agents.context import resolve_related
+
+logger = logging.getLogger(__name__)
 
 MAX_FILES = 100
 MAX_FILE_BYTES = 200_000
@@ -36,7 +39,7 @@ def _get_github_client(payload: dict):
             private_key = f.read().strip()
 
     if not app_id or not private_key:
-        print("Error: Missing App ID or Private Key.")
+        logger.error("Missing App ID or Private Key.")
         return None
 
     # Authenticate as GitHub App
@@ -45,7 +48,7 @@ def _get_github_client(payload: dict):
     # Get Installation ID from webhook payload
     installation_id = payload.get("installation", {}).get("id")
     if not installation_id:
-        print("Error: No installation ID in payload.")
+        logger.error("No installation ID in payload.")
         return None
 
     # Authenticate as the specific installation for this repo
@@ -68,7 +71,7 @@ def _read_text(repo, path: str, ref: Optional[str]) -> Optional[str]:
         if not isinstance(blob, list) and blob.size <= MAX_FILE_BYTES:
             return blob.decoded_content.decode("utf-8")
     except Exception as e:
-        print(f"Skipping content of {path}: {e}")
+        logger.warning("Skipping content of %s: %s", path, e)
     return None
 
 
@@ -105,7 +108,7 @@ def fetch_related_files(payload: dict, files: List[dict]) -> List[dict]:
         tree = repo.get_git_tree(head_sha, recursive=True)
         tree_paths = {e.path for e in tree.tree if e.type == "blob"}
     except Exception as e:
-        print(f"Could not read repo tree: {e}")
+        logger.warning("Could not read repo tree: %s", e)
         return []
 
     changed = {f["filename"] for f in files}
@@ -128,7 +131,7 @@ def post_pr_comment(payload: dict, comment_body: str):
     if not pr:
         return
     pr.create_issue_comment(comment_body)
-    print(f"Successfully posted comment to PR #{pr.number} on {repo.full_name}!")
+    logger.info("Posted comment to PR #%s on %s.", pr.number, repo.full_name)
 
 
 def post_pr_review(payload: dict, summary: str, inline_comments: List[dict]) -> bool:
@@ -150,11 +153,11 @@ def post_pr_review(payload: dict, summary: str, inline_comments: List[dict]) -> 
                 for c in inline_comments
             ]
             pr.create_review(commit=commit, body=summary, event="COMMENT", comments=comments)
-            print(f"Posted review with {len(comments)} inline comments on PR #{pr.number}.")
+            logger.info("Posted review with %d inline comments on PR #%s.", len(comments), pr.number)
             return True
         except GithubException as e:
-            print(f"Inline review failed ({e.status}); falling back to summary comment: {e.data}")
+            logger.warning("Inline review failed (%s); falling back to summary comment: %s", e.status, e.data)
 
     pr.create_issue_comment(summary)
-    print(f"Posted summary comment on PR #{pr.number}.")
+    logger.info("Posted summary comment on PR #%s.", pr.number)
     return False

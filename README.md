@@ -20,6 +20,10 @@ An orchestrator node then de-duplicates findings, resolves conflicts, assigns fi
 - Findings are snapped to valid diff lines so inline comments can be posted.
 - Agents are declared in `app/agents/registry.py`; add an `AgentSpec` to add an agent, or set `ENABLED_AGENTS` to run a subset.
 - A failing agent or static tool never fails the whole review; problems are listed under "Review notes".
+- Durable job queue (`review_jobs` table): the webhook only enqueues; a separate worker runs reviews, retries failures (`JOB_MAX_ATTEMPTS`) and re-queues jobs left behind by a crashed worker, so a restart never loses a review.
+- Graceful shutdown: on SIGTERM/SIGINT the worker finishes its current job, then exits.
+- Logs are a stdout event stream (`LOG_LEVEL`, `LOG_FORMAT=text|json`).
+- Schema changes run as a one-off admin process with Alembic (`alembic upgrade head`), never at app startup.
 
 ## Project Structure
 ```
@@ -38,6 +42,12 @@ app/
   models.py             SQLAlchemy tables
   db_service.py         Database read/write helpers
   database.py           Engine / session setup
+  job_queue.py          Database-backed job queue (enqueue / claim / retry / recover)
+  review_service.py     Runs one review: agents -> post to GitHub -> store
+  worker.py             Worker process: `python -m app.worker`
+  logging_config.py     Stdout logging setup
+alembic/                Database migrations (admin process)
+Procfile                release (migrate) / web / worker process types
 docs/                   Flow, requirements, tech stack, proposal
 ```
 
@@ -67,9 +77,13 @@ Optional:
 
 ### 3. Running Locally
 1. Install dependencies: `pip install -r requirements.txt` (ESLint additionally needs Node/`npx`; it is skipped if unavailable).
-2. Start the server: `uvicorn app.main:app --reload`
-3. Expose it with ngrok: `ngrok http 8000`
-4. Set your GitHub App's **Webhook URL** to `https://<id>.ngrok-free.app/webhook`.
+2. Apply database migrations (one-off admin process): `alembic upgrade head`
+3. Start the web server: `uvicorn app.main:app --reload`
+4. Start the worker (separate terminal): `python -m app.worker` (or set `INLINE_WORKER=true` to run it inside the web process for development; run more workers to scale out).
+5. Expose it with ngrok: `ngrok http 8000`
+6. Set your GitHub App's **Webhook URL** to `https://<id>.ngrok-free.app/webhook`.
+
+On a platform like Heroku/Render the `Procfile` defines the `release` (migrations), `web` and `worker` processes.
 
 ### 4. Testing
 1. Install the GitHub App on a test repository.

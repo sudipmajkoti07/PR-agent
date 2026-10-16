@@ -1,0 +1,104 @@
+"""Database-backed job queue for review jobs (12-factor VI/VIII/IX).
+
+The web process only enqueues a job; one or more worker processes claim jobs with
+`FOR UPDATE SKIP LOCKED`, so workers can be scaled out. Jobs left `running` by a crashed or
+killed worker are re-queued once they exceed JOB_TIMEOUT_SECONDS, so no review is lost.
+"""
+import json
+import logging
+import os
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from sqlalchemy.orm import Session
+
+from app.models import ReviewJob
+
+logger = logging.getLogger(__name__)
+
+MAX_ATTEMPTS = int(os.getenv("JOB_MAX_ATTEMPTS", "3"))
+JOB_TIMEOUT_SECONDS = int(os.getenv("JOB_TIMEOUT_SECONDS", "900"))
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def enqueue_review(db: Session, payload: dict, action: Optional[str] = None) -> ReviewJob:
+    job = ReviewJob(
+        repo_name=payload.get("repository", {}).get("full_name"),
+        pr_number=payload.get("pull_request", {}).get("number"),
+        action=action or payload.get("action"),
+        payload=json.dumps(payload),
+        status="queued",
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return job
+
+
+def recover_stale_jobs(db: Session) -> int:
+    """Re-queues (or fails) jobs whose worker died while they were running."""
+    cutoff = _now() - timedelta(seconds=JOB_TIMEOUT_SECONDS)
+    stale = (
+        db.query(ReviewJob)
+        .filter(ReviewJob.status == "running", ReviewJob.locked_at < cutoff)
+        .with_for_update(skip_locked=True)
+        .all()
+    )
+    for job in stale:
+        if job.attempts >= MAX_ATTEMPTS:
+            job.status = "failed"
+            job.last_error = job.last_error or "worker died / timed out"
+            job.finished_at = _now()
+        else:
+            job.status = "queued"
+        job.locked_at = None
+        logger.warning("Recovered stale job %s -> %s", job.id, job.status)
+    db.commit()
+    return len(stale)
+
+
+def claim_next_job(db: Session) -> Optional[ReviewJob]:
+    """Atomically claims the oldest queued job (safe with several workers)."""
+    job = (
+        db.query(ReviewJob)
+        .filter(ReviewJob.status == "queued")
+        .order_by(ReviewJob.id)
+        .with_for_update(skip_locked=True)
+        .first()
+    )
+    if not job:
+        db.rollback()
+        return None
+    job.status = "running"
+    job.attempts += 1
+    job.locked_at = _now()
+    db.commit()
+    db.refresh(job)
+    return job
+
+
+def mark_done(db: Session, job_id: int) -> None:
+    job = db.get(ReviewJob, job_id)
+    if job:
+        job.status = "done"
+        job.finished_at = _now()
+        job.locked_at = None
+        db.commit()
+
+
+def mark_failed(db: Session, job_id: int, error: str) -> None:
+    """Re-queues the job until MAX_ATTEMPTS is reached, then marks it failed."""
+    job = db.get(ReviewJob, job_id)
+    if not job:
+        return
+    job.last_error = error[:2000]
+    job.locked_at = None
+    if job.attempts >= MAX_ATTEMPTS:
+        job.status = "failed"
+        job.finished_at = _now()
+    else:
+        job.status = "queued"
+    db.commit()

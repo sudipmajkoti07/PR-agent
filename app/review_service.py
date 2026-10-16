@@ -1,0 +1,78 @@
+import logging
+
+from app.agents.orchestrator import run_pr_review
+from app.database import SessionLocal
+from app.db_service import save_pr_review, save_findings
+from app.github_integration import post_pr_review
+
+logger = logging.getLogger(__name__)
+
+
+def process_pr_review(payload: dict) -> None:
+    """Runs a full PR review: agents -> post to GitHub -> store in the database.
+
+    Raises if the agent run itself fails (so the job queue can retry). Posting/DB errors are
+    logged but not raised, because retrying after a posted review would duplicate comments.
+    """
+    pr_data = payload.get("pull_request", {})
+    action = payload.get("action")
+    if action == "closed" and pr_data.get("merged"):
+        action = "merged"
+    pr_title = pr_data.get("title")
+    pr_number = pr_data.get("number")
+    repo_name = payload.get("repository", {}).get("full_name")
+    pr_author = pr_data.get("user", {}).get("login")
+    pr_url = pr_data.get("html_url")
+    commit_sha = pr_data.get("head", {}).get("sha")
+
+    logger.info("Review started for PR %s: #%s - %s on %s", action, pr_number, pr_title, repo_name)
+
+    # Run the review process (LangGraph)
+    review_result = run_pr_review(payload)
+
+    summary_report = review_result.get("final_summary", "Review failed to generate.")
+    if action == "merged":
+        summary_report = "**Post-merge review** (this PR has been merged)\n\n" + summary_report
+    code_quality = review_result.get("code_quality_feedback")
+    bug_logic = review_result.get("bug_logic_feedback")
+    security = review_result.get("security_feedback")
+    final_findings = review_result.get("final_findings", [])
+    inline_comments = review_result.get("inline_comments", [])
+
+    logger.info("Generated report for PR #%s:\n%s", pr_number, summary_report)
+
+    # Post inline comments + summary review back to GitHub
+    review_status = "posted"
+    posted_inline = False
+    try:
+        posted_inline = post_pr_review(payload, summary_report, inline_comments)
+    except Exception:
+        logger.exception("Error posting PR review for #%s", pr_number)
+        review_status = "failed_to_post"
+
+    # Save review, findings and PR metadata into PostgreSQL
+    if SessionLocal:
+        db = SessionLocal()
+        try:
+            review = save_pr_review(
+                db=db,
+                repo_name=repo_name,
+                pr_number=pr_number,
+                action=action,
+                title=pr_title,
+                author=pr_author,
+                pr_url=pr_url,
+                commit_sha=commit_sha,
+                code_quality_feedback=code_quality,
+                bug_logic_feedback=bug_logic,
+                security_feedback=security,
+                summary_report=summary_report,
+                status=review_status,
+            )
+            save_findings(db, review.id, final_findings, posted_inline)
+            logger.info("Saved review and %d findings to database for PR #%s.", len(final_findings), pr_number)
+        except Exception:
+            db.rollback()
+            logger.exception("Database error saving review for PR #%s", pr_number)
+        finally:
+            db.close()
