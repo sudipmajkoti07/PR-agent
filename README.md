@@ -78,12 +78,12 @@ Optional:
 ### 3. Running Locally
 1. Install dependencies: `pip install -r requirements.txt` (ESLint additionally needs Node/`npx`; it is skipped if unavailable).
 2. Apply database migrations (one-off admin process): `alembic upgrade head`
-3. Start the web server: `uvicorn app.main:app --reload`
-4. Start the worker (separate terminal): `python -m app.worker` (or set `INLINE_WORKER=true` to run it inside the web process for development; run more workers to scale out).
+3. Start the server: `uvicorn app.main:app --reload` — the review worker runs inside this same service by default (`INLINE_WORKER=true`), so no second service is needed.
+4. *(Optional, to scale out)* set `INLINE_WORKER=false` on the web service and run `python -m app.worker` as a separate process.
 5. Expose it with ngrok: `ngrok http 8000`
 6. Set your GitHub App's **Webhook URL** to `https://<id>.ngrok-free.app/webhook`.
 
-On a platform like Heroku/Render the `Procfile` defines the `release` (migrations), `web` and `worker` processes.
+On a single web service (e.g. Render), use the start command `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT`. On Heroku-style platforms the `Procfile` defines `release` (migrations), `web` and an optional `worker`.
 
 ### 4. Testing
 1. Install the GitHub App on a test repository.

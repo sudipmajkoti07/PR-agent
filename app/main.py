@@ -23,8 +23,9 @@ from app.dashboard import router as dashboard_router
 
 logger = logging.getLogger(__name__)
 
-# Dev convenience: run the worker loop inside the web process (default: separate `python -m app.worker`).
-INLINE_WORKER = os.getenv("INLINE_WORKER", "false").lower() in ("1", "true", "yes")
+# Default: the worker loop runs inside this web service (single-service deployment).
+# Set INLINE_WORKER=false to run it as a separate process instead (`python -m app.worker`).
+INLINE_WORKER = os.getenv("INLINE_WORKER", "true").lower() in ("1", "true", "yes")
 
 
 @asynccontextmanager
