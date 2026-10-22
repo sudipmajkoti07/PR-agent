@@ -2,32 +2,122 @@
 
 End-to-end flow of the PR Agent, from a developer opening a Pull Request to the AI posting its review.
 
-## Pipeline
-
-1. **GitHub** (PR `opened` / `synchronize` / `reopened`, or `closed` with `merged: true`) sends an HTTP POST webhook.
-2. **FastAPI** (`/webhook`, `app/main.py`)
-   - Verifies the `X-Hub-Signature-256` HMAC.
-   - Ignores other events/actions (including PRs closed without merging); queues `process_pr_review_background` and returns `accepted` immediately.
-   - A merged PR (`closed` + `merged: true`) is recorded with action `merged` and its review comment is prefixed with "Post-merge review".
-3. **LangGraph workflow** (`app/agents/orchestrator.py`)
-   - `fetch_code` - fetches changed files (diff + full content at head commit) via PyGithub, skips lock/binary/minified files, redacts secrets, stores files in PostgreSQL, loads imported "related files" as context, and splits code into chunks.
-   - `static_analysis` - runs Ruff, ESLint and Semgrep in parallel on a temp copy of the files; results are stored in PostgreSQL.
-   - **Parallel agents** (fan-out): `code_quality`, `bug_logic`, `security`. Each gets its static tool output + code chunks and returns structured findings (file, line, severity, category, message, suggestion, tool_ref).
-   - `orchestrator` (fan-in) - de-duplicates findings (same file/line + similar wording or category), asks the LLM to resolve conflicts, assign final severity and write an overall summary, then anchors findings to valid diff lines.
-4. **GitHub poster** (`app/github_integration.py`)
-   - Authenticates as the GitHub App (App ID + private key -> installation token).
-   - Posts only inline comments not already on the PR (matched by a hidden fingerprint of file + flagged line text) as one PR review, and creates or **edits in place** the single summary comment (hidden marker). If inline posting fails, the summary is still posted.
-   - Before running, `review_service` skips a commit that already has a posted review; after running, it skips posting if the PR head moved on. The queue also supersedes older queued jobs of the same PR when a newer push arrives.
-5. **Persistence** - review, findings and PR metadata are saved to PostgreSQL and shown in `/dashboard`.
+## High-Level Pipeline
 
 ```
-GitHub webhook -> /webhook -> background task
-   -> fetch_code -> static_analysis -> [code_quality | bug_logic | security] -> orchestrator
-   -> post review (inline + summary) -> save to PostgreSQL
+GitHub webhook ─→ POST /webhook ─→ verify HMAC ─→ enqueue job (PostgreSQL)
+                                                         │
+                                                    worker loop
+                                                    (claim job)
+                                                         │
+                               ┌─────────────────────────┼─────────────────────────┐
+                               │                     fetch_code                     │
+                               │        (diff + full content + related files)       │
+                               │                         │                         │
+                               │                  static_analysis                   │
+                               │              (Ruff, ESLint, Semgrep)              │
+                               │                ╱        │        ╲                │
+                               │     code_quality    bug_logic    security          │
+                               │        (LLM)        (LLM)        (LLM)           │
+                               │                ╲        │        ╱                │
+                               │                  orchestrator                      │
+                               │      (validate → dedupe → LLM reconcile →         │
+                               │       severity rules → anchor to diff)            │
+                               └─────────────────────────┼─────────────────────────┘
+                                                         │
+                                          post review to GitHub
+                                        (inline comments + summary)
+                                                         │
+                                             save to PostgreSQL
+                                                         │
+                                             mark job done / retry
 ```
+
+## Detailed Steps
+
+### 1. Webhook Receipt (`app/main.py`)
+
+- **GitHub** sends an HTTP POST on `pull_request` events: `opened`, `synchronize`, `reopened`, or `closed` with `merged: true`.
+- **FastAPI** verifies the `X-Hub-Signature-256` HMAC.
+- Ignores other events/actions (including PRs closed without merging).
+- If a database is configured, the payload is enqueued into the `review_jobs` table and the endpoint returns `accepted` immediately.
+- If no database is available, the review runs in-process as a `BackgroundTask` (fallback mode).
+
+### 2. Job Queue (`app/job_queue.py`)
+
+- Jobs are stored in the `review_jobs` PostgreSQL table.
+- When a new `synchronize` event arrives, any older **queued** (not yet running) jobs for the same PR are **superseded** — preventing stale reviews from running.
+- Workers claim jobs atomically with `FOR UPDATE SKIP LOCKED`, allowing safe horizontal scaling.
+- Jobs left `running` by a crashed worker are automatically re-queued after `JOB_TIMEOUT_SECONDS` (default 900s), up to `JOB_MAX_ATTEMPTS` (default 3) retries.
+- Job statuses: `queued` → `running` → `done` / `failed` / `superseded`.
+
+### 3. Worker (`app/worker.py`)
+
+- The worker can run **inline** inside the web service (`INLINE_WORKER=true`, the default) or as a **separate process** (`python -m app.worker`).
+- Main loop: recover stale jobs → claim next job → run review → mark done/failed.
+- On `SIGTERM`/`SIGINT`: finishes the current job, then exits gracefully.
+
+### 4. Review Service (`app/review_service.py`)
+
+Before running the LangGraph workflow, two idempotency checks are performed:
+
+1. **Already reviewed:** if this exact commit SHA already has a posted review in the database, skip it (handles webhook redelivery and `reopened` without new commits).
+2. **Stale head:** after the review completes, if the PR's current head on GitHub has moved on (a new push arrived during the review), the result is discarded and not posted.
+
+### 5. LangGraph Workflow (`app/agents/orchestrator.py`)
+
+The graph has four sequential stages with a parallel fan-out/fan-in in the middle:
+
+#### 5a. `fetch_code`
+- Fetches changed files (diff patch + full content at head commit) via PyGithub.
+- Skips lock files, binaries, and minified files.
+- **Redacts secrets** (API keys, passwords, private keys) before any storage or LLM use.
+- Stores files in PostgreSQL.
+- Loads **imported/related files** as context (Python `import` and JS `require`/`import` resolution via `app/agents/context.py`).
+- Splits the code into **chunks** (max 40K chars each, max 8 chunks per agent).
+
+#### 5b. `static_analysis`
+- Runs **Ruff** (Python), **ESLint** (JavaScript, via `npx eslint@9` with a built-in ruleset), and **Semgrep** (`--config=auto`) in parallel on a temporary copy of the files.
+- Each tool runs in its own thread; a crash in one tool never stops the others.
+- Results are stored in PostgreSQL and passed to the agents.
+
+#### 5c. Parallel Agents (fan-out)
+- Three agents — `code_quality`, `bug_logic`, `security` — run in parallel.
+- Each agent receives its relevant static tool output + code chunks and returns structured findings via OpenAI function calling (`AgentFindings` schema).
+- Each chunk runs in a thread pool (max 4 concurrent per agent).
+- The `bug_logic` agent additionally receives surrounding file context (imported files).
+- A failing chunk or agent is reported under "Review notes" — other agents continue.
+- Each finding includes: `file`, `line`, `severity`, `category`, `message`, `suggestion`, `tool_ref`, `confidence`.
+
+#### 5d. `orchestrator` (fan-in)
+1. **Tool-ref verification** (`findings.py:verify_tool_refs`): clears `tool_ref` claims the static tools did not actually produce (blocks LLMs from inventing evidence).
+2. **Validation** (`findings.py:validate_findings`): drops hallucinated findings — file not in the PR, line not in a diff hunk, low confidence without tool evidence.
+3. **Deterministic de-duplication** (`orchestrator.py:_dedupe`): same file + line + same category or similar wording (SequenceMatcher > 0.55) → merge into one; the best finding (by `rank_key`: tool evidence > category priority > severity > confidence) survives.
+4. **LLM reconciliation** (`orchestrator.py:_llm_reconcile`): the top 60 findings are sent to the LLM to merge duplicates, resolve conflicts, assign final severity, and write an overall summary.
+5. **Severity rules** (`findings.py:apply_severity_rules`): agreement boost (2+ agents → +0.1 confidence, +1 severity level), severity capping (low confidence without tool evidence → capped at medium).
+6. **Anchor to diff lines** (`diff_utils.py:snap_line`): each finding is snapped to the nearest valid diff line (±3 lines tolerance) for inline commenting.
+
+### 6. GitHub Posting (`app/github_integration.py`)
+
+- Authenticates as the GitHub App (App ID + private key → installation token).
+- **Inline comments**: groups findings by (file, line), posts as one PR review using `create_review`. Each comment carries a hidden fingerprint (`<!-- pr-agent:fp=... -->`) based on the source line text, so the same issue is never re-posted even if its line number shifts.
+- **Summary comment**: creates or **edits in place** a single comment per PR (identified by a hidden `<!-- pr-agent:summary:review -->` marker) with a findings table, severity counts, and review notes.
+- If inline posting fails (e.g. line not in the diff), the summary is still posted.
+
+### 7. Persistence (`app/db_service.py`)
+
+- Review, findings, PR metadata, changed files, and static analysis output are saved to PostgreSQL.
+- Viewable at `/dashboard` (review history) and `/dashboard/review/{id}` (findings detail).
 
 ## Error Handling
-- A failed agent chunk or static tool is reported under "Review notes" in the summary; other agents continue.
-- If the reconcile LLM call fails, the deterministic de-duplication result is used.
-- If the database is not configured, reviews are still posted (nothing is persisted).
-- PRs larger than the limits (100 files, 200 KB per file, 8 chunks per agent) are truncated.
+
+| Scenario | Behaviour |
+|----------|-----------|
+| An agent chunk fails | Error logged; other chunks and agents continue; noted in "Review notes" |
+| A static tool crashes | Caught; other tools run; noted in "Review notes" |
+| LLM reconciliation fails | Falls back to the deterministic de-duplication result |
+| Database not configured | Reviews still run and are posted to GitHub (nothing is persisted) |
+| PR too large | Capped at 100 files, 200 KB/file, 8 chunks/agent; excess is truncated |
+| Worker crash during a job | Job re-queued automatically after `JOB_TIMEOUT_SECONDS`; up to `JOB_MAX_ATTEMPTS` retries |
+| Newer push arrives mid-review | Stale result discarded; queued jobs for the old commit are superseded |
+| Inline comment posting fails | Summary comment is still posted |

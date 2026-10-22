@@ -1,7 +1,6 @@
 # Proposal Addendum
 
-Also fix: Project Goal 7 was empty. Suggested text:
-**7. Provide a measurable, reproducible evaluation of multi-agent vs. single-prompt review.**
+> **Project Goal 7.** Provide a measurable, reproducible evaluation of multi-agent vs. single-prompt review.
 
 ---
 
@@ -64,12 +63,14 @@ Same model and temperature for all runs. Run each PR 3 times and report the mean
 ## 3. Conflict Resolution, Deduplication and Severity
 
 ### 3.1 Common finding schema
-Every agent returns:
+Every agent returns a list of `Finding` objects (Pydantic schema in `app/schemas.py`):
 ```json
-{"file": "", "line": 0, "end_line": 0, "category": "quality|bug|security",
- "title": "", "description": "", "suggestion": "",
- "confidence": 0.0, "tool_evidence": "ruff:E501 | semgrep:rule-id | null"}
+{"file": "", "line": 0, "severity": "critical|high|medium|low|info",
+ "category": "quality|bug|security", "message": "", "suggestion": "",
+ "tool_ref": "ruff F401 | semgrep <rule-id> | null",
+ "confidence": 0.0}
 ```
+The system adds `agent`, `agents`, and `resolution_note` fields during merging.
 
 ### 3.2 Validation (before merging)
 - Drop any finding whose line is not within a changed diff hunk. This removes hallucinated line numbers.

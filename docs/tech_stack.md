@@ -1,33 +1,88 @@
 # Tech Stack
 
-Technology stack used for the PR Review Multi-Agent System.
+Technology stack used by the PR Review Multi-Agent System.
 
 ## Core Language & Frameworks
-* **Language:** Python 3.x
-* **Web Framework:** FastAPI (webhook receiver, JSON API, HTML dashboard)
-* **Server:** Uvicorn (ASGI)
-* **Validation/Schemas:** Pydantic
+
+| Technology | Purpose |
+|-----------|---------|
+| **Python 3.x** | Core language |
+| **FastAPI** | Web framework: webhook receiver, JSON API, HTML dashboard |
+| **Uvicorn** | ASGI server |
+| **Pydantic** | Validation, schemas, and structured LLM output (function calling) |
 
 ## AI & Agent Orchestration
-* **Framework:** LangGraph (parallel fan-out/fan-in agent workflow and shared state)
-* **LLM Provider:** OpenAI via `langchain-openai` (`ChatOpenAI`, model set by `OPENAI_MODEL`, default `gpt-4o-mini`, temperature 0, structured output via function calling)
+
+| Technology | Purpose |
+|-----------|---------|
+| **LangGraph** | Parallel fan-out/fan-in agent workflow and shared state graph |
+| **LangChain Core** | Base abstractions (callbacks, structured output) |
+| **langchain-openai** (`ChatOpenAI`) | LLM provider interface; model set by `OPENAI_MODEL` (default `gpt-4o-mini`), temperature 0, structured output via function calling |
 
 ## Integrations & APIs
-* **Platform API:** PyGithub (GitHub App auth, fetching files/tree, posting reviews and comments)
-* **Webhook Tunneling:** ngrok (exposes local server during development)
+
+| Technology | Purpose |
+|-----------|---------|
+| **PyGithub** | GitHub App auth (JWT from App ID + private key), fetch files/tree, post reviews and comments |
+| **ngrok** | Exposes local server to the internet during development |
 
 ## Static Analysis
-* **Python linting:** Ruff
-* **JavaScript linting:** ESLint 9 (via `npx`, built-in ruleset; skipped if Node is unavailable)
-* **Security scanning:** Semgrep (`--config=auto`)
+
+| Tool | Languages | Notes |
+|------|----------|-------|
+| **Ruff** | Python | Fast Python linter, run via `python -m ruff` |
+| **ESLint 9** | JavaScript | Via `npx --yes eslint@9` with a built-in ruleset; skipped if Node/npx is unavailable |
+| **Semgrep** | Python, JS, and more | `--config=auto` (needs network access); skipped if not installed |
 
 ## Database & Persistence
-* **Database:** PostgreSQL (Render-compatible, SSL auto-enabled for render.com URLs)
-* **ORM:** SQLAlchemy with `psycopg2-binary` / `psycopg[binary]` drivers
-* **Tables:** `pull_requests`, `pr_reviews`, `review_findings`, `pr_files`, `static_analysis_results`
+
+| Technology | Purpose |
+|-----------|---------|
+| **PostgreSQL** | Primary database (Render-compatible, SSL auto-enabled for render.com URLs) |
+| **SQLAlchemy** | ORM with `psycopg2-binary` / `psycopg[binary]` drivers |
+| **Alembic** | Database schema migrations (run as a one-off admin process, never at app startup) |
+
+### Database Tables
+
+| Table | Contents |
+|-------|----------|
+| `pull_requests` | PR metadata (repo, number, title, author, URL) |
+| `pr_reviews` | Review results (feedback per agent, summary, status, commit SHA) |
+| `review_findings` | Individual de-duplicated findings (file, line, severity, category, message, tool_ref) |
+| `pr_files` | Changed file snapshots (diff patch + full content at commit) |
+| `static_analysis_results` | Raw output from Ruff / ESLint / Semgrep per PR commit |
+| `review_jobs` | Durable job queue (payload, status, attempts, timestamps) |
 
 ## Security & Environment
-* **Environment Management:** `python-dotenv`
-* **Webhook verification:** HMAC SHA-256 (`X-Hub-Signature-256`)
-* **GitHub App auth:** `cryptography` / PyGithub (JWT from App ID + private key)
-* **Secret redaction:** regex-based (`app/security.py`)
+
+| Technology | Purpose |
+|-----------|---------|
+| **python-dotenv** | Environment variable management |
+| **HMAC SHA-256** | Webhook verification (`X-Hub-Signature-256`) |
+| **cryptography** | GitHub App JWT signing (App ID + private key) |
+| **Regex-based secret redaction** | Detects and redacts API keys, passwords, private keys, and database URLs before storage or LLM use |
+
+## Testing
+
+| Technology | Purpose |
+|-----------|---------|
+| **pytest** | Test runner for offline unit tests (`tests/`) |
+
+## Deployment
+
+| Technology | Purpose |
+|-----------|---------|
+| **Procfile** | Process types for Heroku-style platforms: `release` (migrations), `web` (server), `worker` (optional) |
+| **Render** | Supported as a deployment target (PostgreSQL SSL auto-detection) |
+
+## Key Python Dependencies
+
+```
+fastapi==0.115.6          uvicorn==0.34.0
+langgraph==1.2.11         langchain-core==1.6.3         langchain-openai==1.6.2
+pydantic==2.13.5          python-dotenv==1.0.1          httpx==0.28.1
+ruff==0.16.8              semgrep==1.177.0
+PyGithub==2.10.0          cryptography==50.0.1
+sqlalchemy==2.0.36        psycopg2-binary==2.9.13       psycopg[binary]==3.3.6
+alembic==1.20.0
+```

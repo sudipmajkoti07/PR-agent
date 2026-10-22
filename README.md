@@ -3,119 +3,231 @@
 A multi-agent framework that automates code review on GitHub pull requests using LangGraph, FastAPI and OpenAI.
 
 ## Overview
-This project is a GitHub App. It listens to `pull_request` webhooks (`opened`, `synchronize`, `reopened`, and `closed` when the PR was **merged**), fetches the changed code, runs static analysis (Ruff, ESLint, Semgrep), and runs three specialized LLM agents in parallel:
 
-| Agent | Focus | Static tools |
-|-------|-------|--------------|
-| `code_quality` | style, readability, maintainability, duplication | ruff, eslint |
-| `bug_logic` | bugs, edge cases, error handling (also gets imported/related files as context) | ruff, eslint, semgrep |
-| `security` | vulnerabilities, injection, hard-coded secrets, authn/authz | semgrep |
+PR Agent is a **GitHub App** that listens to `pull_request` webhooks (`opened`, `synchronize`, `reopened`, and `closed` when the PR was **merged**), fetches the changed code, runs static analysis (Ruff, ESLint, Semgrep), and dispatches three specialized LLM agents in parallel:
 
-An orchestrator node then de-duplicates findings, resolves conflicts, assigns final severity (`critical` > `high` > `medium` > `low` > `info`), and posts **inline comments** on changed lines (one PR review) plus a **summary comment** with a findings table that is edited in place on every push. If inline posting fails, the summary is still posted. Everything is stored in PostgreSQL and viewable in a built-in dashboard.
+| Agent | Focus | Static Tools |
+|-------|-------|-------------|
+| `code_quality` | Style, readability, maintainability, duplication | Ruff, ESLint |
+| `bug_logic` | Bugs, edge cases, error handling (also gets imported/related files as context) | Ruff, ESLint, Semgrep |
+| `security` | Vulnerabilities, injection, hard-coded secrets, authn/authz | Semgrep |
+
+An orchestrator node then de-duplicates findings, resolves conflicts, assigns final severity (`critical` > `high` > `medium` > `low` > `info`), and posts **inline comments** on changed lines (one PR review) plus a **summary comment** with a findings table that is edited in place on every push. Everything is stored in PostgreSQL and viewable in a built-in dashboard.
+
+## Architecture
+
+```
+GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
+                                   │
+                               worker loop
+                                   │
+   ┌───────────────────────────────┼───────────────────────────────┐
+   │                           fetch_code                          │
+   │              (PyGithub: diff + full content + related files)  │
+   │                               │                               │
+   │                        static_analysis                        │
+   │                    (Ruff, ESLint, Semgrep)                    │
+   │                     ╱         │         ╲                     │
+   │          code_quality     bug_logic     security              │
+   │             (LLM)         (LLM)         (LLM)                │
+   │                     ╲         │         ╱                     │
+   │                        orchestrator                           │
+   │          (dedupe → LLM reconcile → severity rules)            │
+   └───────────────────────────────┼───────────────────────────────┘
+                                   │
+                     post review (inline + summary)
+                                   │
+                          save to PostgreSQL
+```
 
 ## Features
-- HMAC signature verification of webhooks; reviews run in a background task (responds within GitHub's 10s limit).
-- Secret redaction (`app/security.py`) of code before it is stored or sent to the LLM.
-- Large PRs are split into chunks (max 8 per agent); lock files, binaries and minified files are skipped.
-- Findings are snapped to valid diff lines so inline comments can be posted.
-- **Diff-hunk validation & confidence scoring (`app/findings.py`)**:
-  - Drops hallucinated findings (files or line numbers outside the changed diff hunks);
-  - Verifies cited `tool_ref` claims against real static analysis output to block fake tool evidence;
-  - Filters out low-confidence findings (`MIN_CONFIDENCE`, default 0.5) unless backed by static analysis;
-  - Conflict resolution: tool evidence wins, followed by category priority (`security` > `bug` > `quality`);
-  - Agreement boost: findings flagged by 2+ specialist agents gain confidence (+0.1) and are raised one severity level;
+
+- **HMAC webhook verification** — verifies `X-Hub-Signature-256` on every request.
+- **Background processing** — reviews run in a background worker; the webhook responds within GitHub's 10-second limit.
+- **Durable job queue** — the `review_jobs` table survives restarts; failed jobs are retried (`JOB_MAX_ATTEMPTS`); stale jobs left by crashed workers are re-queued after `JOB_TIMEOUT_SECONDS`.
+- **Graceful shutdown** — on `SIGTERM`/`SIGINT` the worker finishes its current job, then exits.
+- **Secret redaction** — likely secrets in code are redacted before storage or LLM use (`app/security.py`).
+- **Large-PR handling** — code is split into chunks (max 8 per agent); lock files, binaries, and minified files are skipped; PRs are capped at 100 files / 200 KB per file.
+- **Diff-hunk validation & confidence scoring** (`app/findings.py`):
+  - Drops hallucinated findings (files or line numbers outside the changed diff hunks).
+  - Verifies cited `tool_ref` claims against real static analysis output to block fake tool evidence.
+  - Filters out low-confidence findings (`MIN_CONFIDENCE`, default 0.5) unless backed by static analysis.
+  - Conflict resolution: tool evidence wins, followed by category priority (`security` > `bug` > `quality`).
+  - Agreement boost: findings flagged by 2+ specialist agents gain confidence (+0.1) and are raised one severity level.
   - Severity capping: speculative findings without tool evidence are capped at `medium`.
-- Agents are declared in `app/agents/registry.py`; add an `AgentSpec` to add an agent, or set `ENABLED_AGENTS` to run a subset.
-- A failing agent or static tool never fails the whole review; problems are listed under "Review notes".
-- Durable job queue (`review_jobs` table): the webhook only enqueues; a separate worker runs reviews, retries failures (`JOB_MAX_ATTEMPTS`) and re-queues jobs left behind by a crashed worker, so a restart never loses a review.
-- Graceful shutdown: on SIGTERM/SIGINT the worker finishes its current job, then exits.
-- Idempotent on every push (`synchronize`):
-  - the summary is **one comment per PR, edited in place** (hidden marker), showing the reviewed commit;
-  - inline comments are fingerprinted by file + the text of the flagged line, so an issue already commented is **not re-posted**, even if its line number moved or the LLM re-worded it;
-  - a commit that already has a posted review is skipped (webhook redelivery, `reopened` without new commits);
-  - queued jobs for the same PR are **superseded** by a newer push, and a review that finishes after the PR head moved on is not posted.
-  Limitation: if a new issue appears on a line that already carries a bot comment, it is in the summary but not added inline.
-- Logs are a stdout event stream (`LOG_LEVEL`, `LOG_FORMAT=text|json`).
-- Schema changes run as a one-off admin process with Alembic (`alembic upgrade head`), never at app startup.
+- **Pluggable agents** — agents are declared in `app/agents/registry.py`; add an `AgentSpec` to add an agent, or set `ENABLED_AGENTS` to run a subset.
+- **Fault-tolerant** — a failing agent or static tool never fails the whole review; problems are listed under "Review notes".
+- **Idempotent on every push** (`synchronize`):
+  - The summary is **one comment per PR, edited in place** (hidden HTML marker), showing the reviewed commit.
+  - Inline comments are fingerprinted by file + the text of the flagged source line, so an issue already commented is **not re-posted**, even if its line number moved or the LLM re-worded it.
+  - A commit that already has a posted review is skipped (webhook redelivery, `reopened` without new commits).
+  - Queued jobs for the same PR are **superseded** by a newer push, and a review that finishes after the PR head moved on is not posted.
+- **Post-merge reviews** — a merged PR (`closed` + `merged: true`) gets a full review with a "Post-merge review" prefix.
+- **Structured logging** — stdout event stream (`LOG_LEVEL`, `LOG_FORMAT=text|json`).
+- **Database migrations** — schema changes run as a one-off admin process with Alembic (`alembic upgrade head`), never at app startup.
+- **Evaluation harness** — benchmarks the multi-agent system against a single-prompt baseline on labelled PRs (recall, precision, duplication, line accuracy, latency, cost): see [`eval/README.md`](eval/README.md).
 
 ## Project Structure
+
 ```
 app/
-  main.py               FastAPI app: /webhook, /health, /reviews
-  dashboard.py          HTML dashboard: /dashboard, /dashboard/review/{id}
+  main.py                FastAPI app: /webhook, /health, /reviews, lifespan (inline worker)
+  dashboard.py           HTML dashboard: /dashboard, /dashboard/review/{id}
+  review_service.py      Runs one review: agents → post to GitHub → store
+  worker.py              Worker process: `python -m app.worker`
+  job_queue.py           Database-backed job queue (enqueue / claim / retry / recover / supersede)
   agents/
-    orchestrator.py     LangGraph workflow (fetch -> static analysis -> agents -> orchestrator)
-    registry.py         AgentSpec definitions + ENABLED_AGENTS
-    tools.py            Ruff / ESLint / Semgrep runners
-    context.py          Resolves imported files for extra context
-  github_integration.py PyGithub: fetch files, post review/comments
-  diff_utils.py         Diff line mapping for inline comments
-  security.py           Secret redaction
-  schemas.py            Pydantic models (Finding, AgentFindings, ReconciledReview)
-  models.py             SQLAlchemy tables
-  db_service.py         Database read/write helpers
-  database.py           Engine / session setup
-  job_queue.py          Database-backed job queue (enqueue / claim / retry / recover)
-  review_service.py     Runs one review: agents -> post to GitHub -> store
-  worker.py             Worker process: `python -m app.worker`
-  logging_config.py     Stdout logging setup
-alembic/                Database migrations (admin process)
-Procfile                release (migrate) / web / worker process types
-docs/                   Flow, requirements, tech stack, proposal
-eval/                   Evaluation harness: single-prompt baseline vs multi-agent (see eval/README.md)
-tests/                  Offline tests (`pytest tests/`)
+    orchestrator.py      LangGraph workflow (fetch → static analysis → agents → orchestrator)
+    registry.py          AgentSpec definitions + ENABLED_AGENTS
+    tools.py             Ruff / ESLint / Semgrep runners
+    context.py           Resolves imported files (Python/JS) for extra context
+  github_integration.py  PyGithub: fetch files, post review/comments, idempotent upsert
+  diff_utils.py          Diff hunk parsing, line mapping, snap-to-diff for inline comments
+  findings.py            Validation, tool-ref verification, confidence filtering, severity rules
+  security.py            Regex-based secret redaction
+  schemas.py             Pydantic models (Finding, AgentFindings, ReconciledReview)
+  models.py              SQLAlchemy tables (PullRequest, PRReview, ReviewFinding, PRFile, StaticAnalysisResult, ReviewJob)
+  db_service.py          Database read/write helpers
+  database.py            Engine / session setup
+  logging_config.py      Stdout logging setup (text / JSON format)
+alembic/                 Database migrations (admin process)
+Procfile                 release (migrate) / web / worker process types
+docs/                    Flow, requirements, tech stack, proposal
+eval/                    Evaluation harness (see eval/README.md)
+  baseline.py            Single-prompt baseline reviewer
+  dataset.py             Dataset loader for eval
+  fetch_pr.py            Fetches real PRs into the dataset
+  make_sample.py         Creates synthetic smoke-test PRs
+  run_eval.py            Main eval runner (run / validate / report)
+  judging.py             LLM-assisted judging helpers
+  metrics.py             Precision, recall, duplication, line accuracy, latency, cost
+  dataset/               Ground-truth labels and PR snapshots
+tests/                   Offline tests (`pytest tests/`)
 ```
 
 ## Setup Instructions
 
 ### 1. GitHub App Creation
-1. Go to your GitHub Developer Settings and create a new **GitHub App**.
+
+1. Go to your GitHub **Developer Settings → GitHub Apps** and create a new GitHub App.
 2. **Permissions:** Grant **Read & write** for `Pull requests` and **Read** for `Contents`.
 3. **Events:** Subscribe to `Pull request`.
 4. Generate a **Private Key**, download it (e.g., `mypragent.YYYY-MM-DD.private-key.pem`), and save it to the root of this project (it is git-ignored; never commit it).
 
 ### 2. Environment Variables
-Copy `.env.example` to `.env`:
 
-```env
-GITHUB_WEBHOOK_SECRET=your_webhook_secret_here
-GITHUB_APP_ID=your_github_app_id
-GITHUB_PRIVATE_KEY_PATH=mypragent.YYYY-MM-DD.private-key.pem
-DATABASE_URL=postgresql://user:password@host/pr_agent
-OPENAI_API_KEY=your_openai_api_key
-OPENAI_MODEL=gpt-4o-mini
-```
+Copy `.env.example` to `.env` and fill in the values:
 
-Optional:
-- `GITHUB_PRIVATE_KEY` - the key contents (use instead of the path, e.g. for deployment).
-- `ENABLED_AGENTS` - comma-separated subset, e.g. `code_quality,security`.
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `GITHUB_WEBHOOK_SECRET` | Yes | — | Webhook HMAC secret set in the GitHub App |
+| `GITHUB_APP_ID` | Yes | — | GitHub App ID |
+| `GITHUB_PRIVATE_KEY_PATH` | Yes* | `github_app_key.pem` | Path to the `.pem` private key file |
+| `GITHUB_PRIVATE_KEY` | Yes* | — | Private key contents (alternative to the path; use for deployment) |
+| `DATABASE_URL` | Yes | — | PostgreSQL connection string |
+| `OPENAI_API_KEY` | Yes | — | OpenAI API key |
+| `OPENAI_MODEL` | No | `gpt-4o-mini` | Model name for all LLM calls |
+| `ENABLED_AGENTS` | No | all three | Comma-separated subset, e.g. `code_quality,security` |
+| `LOG_LEVEL` | No | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
+| `LOG_FORMAT` | No | `text` | `text` or `json` |
+| `INLINE_WORKER` | No | `true` | Worker runs inside the web service; set `false` to run separately |
+| `JOB_MAX_ATTEMPTS` | No | `3` | Max retries before a job is marked failed |
+| `JOB_TIMEOUT_SECONDS` | No | `900` | Running jobs older than this are re-queued |
+| `WORKER_POLL_SECONDS` | No | `2` | Worker poll interval |
+| `MIN_CONFIDENCE` | No | `0.5` | Drop findings below this confidence (unless backed by static analysis) |
+| `VALIDATE_DIFF_LINES` | No | `true` | Drop findings on lines outside the diff hunks |
+
+*One of `GITHUB_PRIVATE_KEY_PATH` or `GITHUB_PRIVATE_KEY` is required.
 
 ### 3. Running Locally
-1. Install dependencies: `pip install -r requirements.txt` (ESLint additionally needs Node/`npx`; it is skipped if unavailable).
-2. Apply database migrations (one-off admin process): `alembic upgrade head`
-3. Start the server: `uvicorn app.main:app --reload` — the review worker runs inside this same service by default (`INLINE_WORKER=true`), so no second service is needed.
-4. *(Optional, to scale out)* set `INLINE_WORKER=false` on the web service and run `python -m app.worker` as a separate process.
-5. Expose it with ngrok: `ngrok http 8000`
-6. Set your GitHub App's **Webhook URL** to `https://<id>.ngrok-free.app/webhook`.
 
-On a single web service (e.g. Render), use the start command `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT`. On Heroku-style platforms the `Procfile` defines `release` (migrations), `web` and an optional `worker`.
+```bash
+# 1. Create and activate a virtual environment
+python -m venv venv
+source venv/bin/activate        # or venv\Scripts\activate on Windows
 
-### 4. Testing
+# 2. Install dependencies
+pip install -r requirements.txt
+# ESLint additionally needs Node/npx; it is skipped if unavailable.
+
+# 3. Apply database migrations (one-off admin process)
+alembic upgrade head
+
+# 4. Start the server (includes the inline worker by default)
+uvicorn app.main:app --reload
+```
+
+The review worker runs inside the web service by default (`INLINE_WORKER=true`), so no second process is needed.
+
+To **scale out**, set `INLINE_WORKER=false` on the web service and run the worker separately:
+
+```bash
+python -m app.worker
+```
+
+#### Exposing Locally with ngrok
+
+```bash
+ngrok http 8000
+# Then set your GitHub App's Webhook URL to https://<id>.ngrok-free.app/webhook
+```
+
+### 4. Deployment
+
+**Single-service** (e.g. Render):
+```bash
+alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT
+```
+
+**Heroku-style** (uses the `Procfile`):
+- `release`: runs `alembic upgrade head` (migrations)
+- `web`: starts the FastAPI server
+- `worker`: optional separate worker process
+
+### 5. Testing
+
+```bash
+# Install dev dependencies
+pip install -r requirements-dev.txt
+
+# Run all tests (offline, no API key needed)
+pytest tests/
+
+# Run a specific test file
+pytest tests/test_findings.py -v
+```
+
+### 6. Trying It Out
+
 1. Install the GitHub App on a test repository.
 2. Open (or push to) a Pull Request.
-3. The server receives the webhook, analyzes the code and posts the review automatically.
+3. The server receives the webhook, analyzes the code, and posts the review automatically.
 
 ## Endpoints
+
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/webhook` | GitHub webhook receiver |
-| GET | `/health` | Health + database connectivity |
-| GET | `/reviews?limit=20` | Recent reviews (JSON) |
-| GET | `/dashboard` | Review history (HTML) |
-| GET | `/dashboard/review/{id}` | Findings and summary of a review |
+| `POST` | `/webhook` | GitHub webhook receiver (HMAC-verified) |
+| `GET` | `/health` | Health check + database connectivity status |
+| `GET` | `/reviews?limit=20` | Recent reviews (JSON) |
+| `GET` | `/dashboard` | Review history (HTML) |
+| `GET` | `/dashboard/review/{id}` | Findings and summary of a single review |
 
 ## Documentation
-See the `/docs` folder for detailed flow, requirements and tech stack.
+
+See the [`docs/`](docs/) folder for detailed documentation:
+
+| Document | Contents |
+|----------|----------|
+| [`flow.md`](docs/flow.md) | End-to-end pipeline: webhook → agents → posting |
+| [`product_requirements.md`](docs/product_requirements.md) | PRD: problem statement, features, future enhancements |
+| [`tech_stack.md`](docs/tech_stack.md) | All technologies, tools, and infrastructure |
+| [`proposal_addendum.md`](docs/proposal_addendum.md) | Timeline, evaluation design, conflict resolution and severity rubric |
 
 ## Evaluation
+
 Benchmark the multi-agent system against a single-prompt baseline on a labelled PR set (recall, precision, duplication, line accuracy, latency, cost): see [`eval/README.md`](eval/README.md).
+
+## License
+
+This project is proprietary.
