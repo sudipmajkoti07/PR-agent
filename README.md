@@ -11,17 +11,30 @@ This project is a GitHub App. It listens to `pull_request` webhooks (`opened`, `
 | `bug_logic` | bugs, edge cases, error handling (also gets imported/related files as context) | ruff, eslint, semgrep |
 | `security` | vulnerabilities, injection, hard-coded secrets, authn/authz | semgrep |
 
-An orchestrator node then de-duplicates findings, resolves conflicts, assigns final severity (`critical` > `high` > `medium` > `low` > `info`), and posts a **PR review** with **inline comments** on changed lines plus a summary table. If inline posting fails, it falls back to a plain summary comment. Everything is stored in PostgreSQL and viewable in a built-in dashboard.
+An orchestrator node then de-duplicates findings, resolves conflicts, assigns final severity (`critical` > `high` > `medium` > `low` > `info`), and posts **inline comments** on changed lines (one PR review) plus a **summary comment** with a findings table that is edited in place on every push. If inline posting fails, the summary is still posted. Everything is stored in PostgreSQL and viewable in a built-in dashboard.
 
 ## Features
 - HMAC signature verification of webhooks; reviews run in a background task (responds within GitHub's 10s limit).
 - Secret redaction (`app/security.py`) of code before it is stored or sent to the LLM.
 - Large PRs are split into chunks (max 8 per agent); lock files, binaries and minified files are skipped.
 - Findings are snapped to valid diff lines so inline comments can be posted.
+- **Diff-hunk validation & confidence scoring (`app/findings.py`)**:
+  - Drops hallucinated findings (files or line numbers outside the changed diff hunks);
+  - Verifies cited `tool_ref` claims against real static analysis output to block fake tool evidence;
+  - Filters out low-confidence findings (`MIN_CONFIDENCE`, default 0.5) unless backed by static analysis;
+  - Conflict resolution: tool evidence wins, followed by category priority (`security` > `bug` > `quality`);
+  - Agreement boost: findings flagged by 2+ specialist agents gain confidence (+0.1) and are raised one severity level;
+  - Severity capping: speculative findings without tool evidence are capped at `medium`.
 - Agents are declared in `app/agents/registry.py`; add an `AgentSpec` to add an agent, or set `ENABLED_AGENTS` to run a subset.
 - A failing agent or static tool never fails the whole review; problems are listed under "Review notes".
 - Durable job queue (`review_jobs` table): the webhook only enqueues; a separate worker runs reviews, retries failures (`JOB_MAX_ATTEMPTS`) and re-queues jobs left behind by a crashed worker, so a restart never loses a review.
 - Graceful shutdown: on SIGTERM/SIGINT the worker finishes its current job, then exits.
+- Idempotent on every push (`synchronize`):
+  - the summary is **one comment per PR, edited in place** (hidden marker), showing the reviewed commit;
+  - inline comments are fingerprinted by file + the text of the flagged line, so an issue already commented is **not re-posted**, even if its line number moved or the LLM re-worded it;
+  - a commit that already has a posted review is skipped (webhook redelivery, `reopened` without new commits);
+  - queued jobs for the same PR are **superseded** by a newer push, and a review that finishes after the PR head moved on is not posted.
+  Limitation: if a new issue appears on a line that already carries a bot comment, it is in the summary but not added inline.
 - Logs are a stdout event stream (`LOG_LEVEL`, `LOG_FORMAT=text|json`).
 - Schema changes run as a one-off admin process with Alembic (`alembic upgrade head`), never at app startup.
 

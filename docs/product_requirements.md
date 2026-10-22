@@ -20,13 +20,14 @@ Manual code review is time-consuming. Single-prompt AI reviewers tend to produce
 4. **Static Analysis Grounding:** Ruff (Python), ESLint (JavaScript) and Semgrep results are fed to the agents; findings can cite the rule (`tool_ref`).
 5. **Parallel Agents:** `code_quality`, `bug_logic`, `security` run in parallel; configurable through `app/agents/registry.py` and `ENABLED_AGENTS`.
 6. **Orchestrator:** Deduplicates findings, resolves conflicts via LLM, assigns severity (critical/high/medium/low/info) and an overall summary.
-7. **Inline Comments + Summary:** Findings are anchored to diff lines and posted as a PR review; falls back to a summary comment.
+7. **Inline Comments + Summary:** Findings are anchored to diff lines and posted as one PR review; the summary table is a single comment edited in place; if inline posting fails the summary is still posted.
 8. **Secret Redaction:** Likely secrets are redacted before storage or LLM use.
 9. **Data Persistence:** PostgreSQL stores PRs, reviews, findings, changed files and static analysis output.
 10. **Dashboard:** `/dashboard` lists review history; `/dashboard/review/{id}` shows findings and the posted summary. JSON endpoints: `/reviews`, `/health`.
+11. **Idempotent re-review on `synchronize`:** summary comment updated in place, already-posted inline comments are not repeated (line-text fingerprint), duplicate deliveries of the same commit are skipped, and superseded/stale reviews are not posted.
+12. **Evaluation harness:** `eval/` benchmarks the multi-agent system against a single-prompt baseline.
 
 ## Future Enhancements
-* Idempotency/updating of earlier review comments on `synchronize`.
+* Resolving/minimizing outdated inline comments automatically (needs the GraphQL API); today GitHub marks them outdated when the code changes.
 * Confidence scores and embedding-based semantic de-duplication.
-* Evaluation harness comparing multi-agent vs. single-prompt review (see `proposal_addendum.md`).
 * Docker deployment.

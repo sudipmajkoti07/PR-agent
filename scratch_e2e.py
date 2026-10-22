@@ -39,7 +39,7 @@ payload = {"action": "opened", "repository": {"full_name": "test/repo"},
            "pull_request": {"number": 998, "title": "demo", "user": {"login": "u"},
                             "html_url": "https://github.com/test/repo/pull/998", "head": {"sha": "abc123def"}}}
 posted = {}
-def fake_post(payload, summary, inline):
+def fake_post(payload, summary, inline, **kwargs):
     posted["summary"], posted["inline"] = summary, inline
     return True
 with patch.object(o, "fetch_pr_files", return_value=files), \

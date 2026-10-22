@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 from typing import List, Optional
 from github import GithubIntegration, Github, GithubException
 
@@ -134,30 +135,90 @@ def post_pr_comment(payload: dict, comment_body: str):
     logger.info("Posted comment to PR #%s on %s.", pr.number, repo.full_name)
 
 
-def post_pr_review(payload: dict, summary: str, inline_comments: List[dict]) -> bool:
-    """Posts a PR review with inline comments + summary.
+def get_head_sha(payload: dict) -> Optional[str]:
+    """Current head commit of the PR on GitHub (None if it cannot be determined)."""
+    try:
+        _, pr = _get_repo_and_pr(payload)
+        return pr.head.sha if pr else None
+    except Exception as e:
+        logger.warning("Could not read current PR head: %s", e)
+        return None
 
-    inline_comments: [{"path": str, "line": int, "body": str}].
-    Returns True if inline comments were posted. Falls back to a plain summary comment.
+
+# --------------------------------------------------------------------------- idempotent posting
+# Hidden HTML markers let us recognise our own comments on later pushes without storing state.
+FINGERPRINT_RE = re.compile(r"<!-- pr-agent:fp=([0-9a-f]{12}) -->")
+
+
+def _fp_marker(fingerprint: str) -> str:
+    return f"<!-- pr-agent:fp={fingerprint} -->"
+
+
+def _summary_marker(key: str) -> str:
+    return f"<!-- pr-agent:summary:{key} -->"
+
+
+def existing_fingerprints(pr) -> set:
+    """Fingerprints of inline comments this app already posted on the PR."""
+    seen = set()
+    for c in pr.get_review_comments():
+        seen.update(FINGERPRINT_RE.findall(c.body or ""))
+    return seen
+
+
+def upsert_summary(pr, summary: str, key: str, head_sha: Optional[str]) -> None:
+    """Creates the summary comment, or edits the existing one in place (one per PR and key)."""
+    marker = _summary_marker(key)
+    footer = f"\n\n<sub>Reviewed commit `{head_sha[:7]}`</sub>" if head_sha else ""
+    body = f"{summary.rstrip()}{footer}\n{marker}\n"
+    for c in pr.get_issue_comments():
+        if marker in (c.body or ""):
+            c.edit(body)
+            logger.info("Updated summary comment on PR #%s.", pr.number)
+            return
+    pr.create_issue_comment(body)
+    logger.info("Posted summary comment on PR #%s.", pr.number)
+
+
+def post_pr_review(payload: dict, summary: str, inline_comments: List[dict], summary_key: str = "review") -> bool:
+    """Posts the review to the PR idempotently, so repeated pushes/deliveries do not pile up comments.
+
+    - Inline comments: [{"path", "line", "body", "fingerprint"}]. A comment whose fingerprint is already
+      on the PR (same file + same source line text) is skipped; only new ones go out as one PR review.
+    - Summary: a single comment per PR (per `summary_key`) that is edited in place on every push.
+
+    Returns True if all inline comments are on the PR (new or already there), False if there were none
+    or inline posting failed (the summary comment is posted either way).
     """
     repo, pr = _get_repo_and_pr(payload)
     if not pr:
         return False
     head_sha = payload["pull_request"].get("head", {}).get("sha")
 
+    inline_ok = False
     if inline_comments:
         try:
-            commit = repo.get_commit(head_sha)
-            comments = [
-                {"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]}
-                for c in inline_comments
-            ]
-            pr.create_review(commit=commit, body=summary, event="COMMENT", comments=comments)
-            logger.info("Posted review with %d inline comments on PR #%s.", len(comments), pr.number)
-            return True
+            seen = existing_fingerprints(pr)
+            fresh = [c for c in inline_comments if not c.get("fingerprint") or c["fingerprint"] not in seen]
+            if fresh:
+                commit = repo.get_commit(head_sha)
+                comments = [
+                    {
+                        "path": c["path"], "line": c["line"], "side": "RIGHT",
+                        "body": c["body"] + (f"\n\n{_fp_marker(c['fingerprint'])}" if c.get("fingerprint") else ""),
+                    }
+                    for c in fresh
+                ]
+                pr.create_review(
+                    commit=commit, event="COMMENT", comments=comments,
+                    body=f"🤖 PR Agent: {len(fresh)} new inline comment(s). The full review is in the summary comment.",
+                )
+            logger.info("Inline comments on PR #%s: %d new, %d already posted.",
+                        pr.number, len(fresh), len(inline_comments) - len(fresh))
+            inline_ok = True
         except GithubException as e:
-            logger.warning("Inline review failed (%s); falling back to summary comment: %s", e.status, e.data)
+            logger.warning("Inline review failed (%s); posting summary only: %s", e.status, e.data)
 
-    pr.create_issue_comment(summary)
-    logger.info("Posted summary comment on PR #%s.", pr.number)
-    return False
+    upsert_summary(pr, summary, summary_key, head_sha)
+    return inline_ok
+

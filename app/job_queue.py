@@ -24,11 +24,37 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# Actions that review the PR's current head; a newer one makes an older, not-yet-started one pointless.
+# ('merged' is excluded: a post-merge review is wanted in addition to the last push's review.)
+COALESCE_ACTIONS = ("opened", "synchronize", "reopened")
+
+
 def enqueue_review(db: Session, payload: dict, action: Optional[str] = None) -> ReviewJob:
+    repo_name = payload.get("repository", {}).get("full_name")
+    pr_number = payload.get("pull_request", {}).get("number")
+    action = action or payload.get("action")
+
+    if action in COALESCE_ACTIONS and repo_name and pr_number is not None:
+        superseded = (
+            db.query(ReviewJob)
+            .filter(
+                ReviewJob.repo_name == repo_name,
+                ReviewJob.pr_number == pr_number,
+                ReviewJob.status == "queued",
+                ReviewJob.action.in_(COALESCE_ACTIONS),
+            )
+            .update(
+                {"status": "superseded", "finished_at": _now(), "last_error": "superseded by a newer push"},
+                synchronize_session=False,
+            )
+        )
+        if superseded:
+            logger.info("Superseded %d queued job(s) for %s#%s.", superseded, repo_name, pr_number)
+
     job = ReviewJob(
-        repo_name=payload.get("repository", {}).get("full_name"),
-        pr_number=payload.get("pull_request", {}).get("number"),
-        action=action or payload.get("action"),
+        repo_name=repo_name,
+        pr_number=pr_number,
+        action=action,
         payload=json.dumps(payload),
         status="queued",
     )

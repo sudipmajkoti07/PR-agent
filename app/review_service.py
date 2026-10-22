@@ -2,8 +2,8 @@ import logging
 
 from app.agents.orchestrator import run_pr_review
 from app.database import SessionLocal
-from app.db_service import save_pr_review, save_findings
-from app.github_integration import post_pr_review
+from app.db_service import save_pr_review, save_findings, has_posted_review
+from app.github_integration import post_pr_review, get_head_sha
 
 logger = logging.getLogger(__name__)
 
@@ -27,8 +27,36 @@ def process_pr_review(payload: dict) -> None:
 
     logger.info("Review started for PR %s: #%s - %s on %s", action, pr_number, pr_title, repo_name)
 
+    is_merged_review = action == "merged"
+
+    # Idempotency 1: this exact commit was already reviewed and posted (webhook redelivery,
+    # `reopened` without new commits, a job re-queued after the review had been posted).
+    if SessionLocal and commit_sha and repo_name and pr_number is not None:
+        db = SessionLocal()
+        try:
+            already = has_posted_review(db, repo_name, pr_number, commit_sha, merged=is_merged_review)
+        except Exception:
+            db.rollback()
+            logger.exception("Could not check for an existing review; continuing.")
+            already = False
+        finally:
+            db.close()
+        if already:
+            logger.info("PR #%s commit %s already has a posted %s review; skipping.",
+                        pr_number, commit_sha[:7], action)
+            return
+
     # Run the review process (LangGraph)
     review_result = run_pr_review(payload)
+
+    # Idempotency 2: the author pushed again while this review was running. A newer job exists for the
+    # new head, so posting this one would only add stale comments.
+    if not is_merged_review and commit_sha:
+        current_head = get_head_sha(payload)
+        if current_head and current_head != commit_sha:
+            logger.info("PR #%s moved on (%s -> %s) during the review; not posting the stale result.",
+                        pr_number, commit_sha[:7], current_head[:7])
+            return
 
     summary_report = review_result.get("final_summary", "Review failed to generate.")
     if action == "merged":
@@ -45,7 +73,10 @@ def process_pr_review(payload: dict) -> None:
     review_status = "posted"
     posted_inline = False
     try:
-        posted_inline = post_pr_review(payload, summary_report, inline_comments)
+        posted_inline = post_pr_review(
+            payload, summary_report, inline_comments,
+            summary_key="merged" if is_merged_review else "review",
+        )
     except Exception:
         logger.exception("Error posting PR review for #%s", pr_number)
         review_status = "failed_to_post"

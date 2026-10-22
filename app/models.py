@@ -98,7 +98,7 @@ class ReviewJob(Base):
     pr_number = Column(Integer, nullable=True)
     action = Column(String(50), nullable=True)
     payload = Column(Text, nullable=False)  # JSON webhook payload
-    status = Column(String(20), nullable=False, default="queued", index=True)  # queued|running|done|failed
+    status = Column(String(20), nullable=False, default="queued", index=True)  # queued|running|done|failed|superseded
     attempts = Column(Integer, nullable=False, default=0)
     last_error = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)

@@ -16,7 +16,8 @@ End-to-end flow of the PR Agent, from a developer opening a Pull Request to the 
    - `orchestrator` (fan-in) - de-duplicates findings (same file/line + similar wording or category), asks the LLM to resolve conflicts, assign final severity and write an overall summary, then anchors findings to valid diff lines.
 4. **GitHub poster** (`app/github_integration.py`)
    - Authenticates as the GitHub App (App ID + private key -> installation token).
-   - Posts one PR review with inline comments and a summary table; falls back to a plain PR comment if inline posting fails.
+   - Posts only inline comments not already on the PR (matched by a hidden fingerprint of file + flagged line text) as one PR review, and creates or **edits in place** the single summary comment (hidden marker). If inline posting fails, the summary is still posted.
+   - Before running, `review_service` skips a commit that already has a posted review; after running, it skips posting if the PR head moved on. The queue also supersedes older queued jobs of the same PR when a newer push arrives.
 5. **Persistence** - review, findings and PR metadata are saved to PostgreSQL and shown in `/dashboard`.
 
 ```

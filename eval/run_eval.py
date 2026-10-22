@@ -22,8 +22,11 @@ load_dotenv()
 from eval import dataset, judging, metrics  # noqa: E402
 
 RESULTS_ROOT = Path(__file__).parent / "results"
-SYSTEMS = ("baseline", "multi_agent", "multi_agent_no_grounding")
-FINDING_KEYS = ("file", "line", "severity", "category", "message", "suggestion", "tool_ref", "agent", "resolution_note")
+SYSTEMS = ("baseline", "multi_agent", "multi_agent_no_grounding", "multi_agent_no_validation")
+FINDING_KEYS = (
+    "file", "line", "severity", "category", "message", "suggestion",
+    "tool_ref", "agent", "confidence", "agents", "resolution_note",
+)
 TARGETS = {  # from the proposal's success criteria
     "precision": 0.80, "duplication": 0.05, "line_accuracy": 0.90, "latency_median_s": 180,
 }
@@ -43,8 +46,10 @@ def run_system(system: str, pr: dict) -> dict:
         return res
     from app.agents.orchestrator import run_review_offline
     from app.agents.registry import enabled_agents
+    grounding = system != "multi_agent_no_grounding"
+    validate = False if system == "multi_agent_no_validation" else True
     res = run_review_offline(
-        pr["files"], pr.get("related_context", ""), grounding=(system != "multi_agent_no_grounding"),
+        pr["files"], pr.get("related_context", ""), grounding=grounding, validate=validate,
     )
     errors = res.get("agent_errors", [])
     return {

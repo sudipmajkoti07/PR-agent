@@ -1,3 +1,4 @@
+import hashlib
 import json
 import operator
 import os
@@ -18,6 +19,10 @@ from app.agents.tools import TOOLS
 from app.database import SessionLocal
 from app.db_service import save_pr_code, save_static_results
 from app.diff_utils import valid_right_lines, snap_line
+from app.findings import (
+    apply_severity_rules, confidence_of, has_tool_evidence, rank_key, validate_findings,
+    validation_enabled, verify_tool_refs,
+)
 from app.github_integration import fetch_pr_files, fetch_related_files
 from app.schemas import (
     AgentFindings, ReconciledReview, SEVERITY_ORDER, SEVERITY_ICON,
@@ -56,6 +61,8 @@ class AgentState(TypedDict, total=False):
     # Evaluation-only switches (absent in production webhook runs)
     offline: bool       # files supplied up-front: skip GitHub fetch and database writes
     grounding: bool     # False = ablation: agents get no static-analysis output
+    validate: bool      # False = ablation: no diff-line / confidence filtering of findings
+    validation_stats: Dict[str, int]
 
 
 # --------------------------------------------------------------------------- usage tracking
@@ -142,7 +149,7 @@ def _build_chunks(files: List[dict]) -> List[str]:
 
 
 def _sev_key(f: dict):
-    return (SEVERITY_ORDER.get(f.get("severity"), 9), f.get("file", ""), f.get("line") or 0)
+    return (SEVERITY_ORDER.get(f.get("severity"), 9), -confidence_of(f), f.get("file", ""), f.get("line") or 0)
 
 
 # --------------------------------------------------------------------------- graph nodes
@@ -289,7 +296,10 @@ def _agent_prompt(spec: AgentSpec, state: AgentState, chunk: str) -> str:
         "(e.g. 'ruff F401'). Discard static findings that are false positives.\n"
         "- Severity: critical = exploitable/data loss/crash in normal use; high = likely bug or "
         "serious vulnerability; medium = real problem with limited impact; low = minor; info = nit.\n"
-        f"- At most {MAX_FINDINGS_PER_CALL} findings, most important first. Return an empty list if the code is fine.\n\n"
+        f"- At most {MAX_FINDINGS_PER_CALL} findings, most important first. Return an empty list if the code is fine.\n"
+        "- Set `confidence` (0.0-1.0) honestly: below 0.5 if you are guessing or the issue is speculative, "
+        "0.8 or more only for an obvious defect or one backed by static analysis output. "
+        "Findings on lines outside the diff, and low-confidence findings without tool evidence, are discarded.\n\n"
         f"## Static analysis results\n{tool_text}\n\n"
         f"## PR code\n{chunk}{related}"
     )
@@ -331,9 +341,15 @@ def make_agent_node(spec: AgentSpec):
 
 # --------------------------------------------------------------------------- orchestrator
 def _dedupe(findings: List[dict]) -> List[dict]:
-    """Deterministic merge: same file+line with same category or similar wording -> one finding."""
+    """Deterministic merge: same file+line with same category or similar wording -> one finding.
+
+    The surviving finding is the best by `rank_key` (tool evidence > category priority > severity >
+    confidence). The merged finding records every contributing agent and the highest confidence.
+    """
     kept: List[dict] = []
-    for f in sorted(findings, key=_sev_key):  # highest severity first
+    for f in sorted(findings, key=rank_key):  # best (winner) first
+        f = dict(f)
+        f["agents"] = sorted({a for a in (f.get("agents") or [f.get("agent")]) if a})
         dup = None
         for k in kept:
             if k["file"] != f["file"] or k.get("line") != f.get("line"):
@@ -343,16 +359,19 @@ def _dedupe(findings: List[dict]) -> List[dict]:
                 dup = k
                 break
         if not dup:
-            kept.append(dict(f))
+            kept.append(f)
             continue
         notes = []
         if dup.get("severity") != f.get("severity"):
-            notes.append(f"severity conflict ({f.get('severity')} vs {dup.get('severity')}) resolved to {dup.get('severity')}")
+            why = "tool evidence" if has_tool_evidence(dup) and not has_tool_evidence(f) else "category priority / severity"
+            notes.append(f"severity conflict ({f.get('severity')} vs {dup.get('severity')}) resolved to {dup.get('severity')} by {why}")
         if dup.get("agent") != f.get("agent"):
             notes.append(f"also reported by {f.get('agent')}")
         if notes:
             prev = dup.get("resolution_note")
             dup["resolution_note"] = "; ".join(([prev] if prev else []) + notes)
+        dup["agents"] = sorted(set(dup["agents"]) | set(f["agents"]))
+        dup["confidence"] = max(confidence_of(dup), confidence_of(f))
         if not dup.get("tool_ref") and f.get("tool_ref"):
             dup["tool_ref"] = f["tool_ref"]
         if not dup.get("suggestion") and f.get("suggestion"):
@@ -397,14 +416,35 @@ def _inline_body(items: List[dict]) -> str:
         meta = []
         if f.get("tool_ref"):
             meta.append(f"tool: `{f['tool_ref']}`")
-        if f.get("agent"):
-            meta.append(f"agent: {f['agent']}")
+        agents = f.get("agents") or ([f["agent"]] if f.get("agent") else [])
+        if agents:
+            meta.append(f"agent: {', '.join(agents)}")
+        if f.get("confidence") is not None:
+            meta.append(f"confidence: {f['confidence']:.2f}")
         if f.get("resolution_note"):
             meta.append(f"note: {f['resolution_note']}")
         if meta:
             lines += ["", "_" + " · ".join(meta) + "_"]
         parts.append("\n".join(lines))
     return "\n\n---\n\n".join(parts)
+
+
+def _fingerprint(path: str, line: int, file_info: Optional[dict], message: str = "") -> str:
+    """Stable identity of an inline comment location across pushes.
+
+    Based on the file and the *text* of the flagged source line (not its number, which shifts as the
+    PR changes, and not the LLM's wording, which varies between runs). If the line text is
+    unavailable it falls back to the message so we never collide on an empty basis.
+    """
+    text = ""
+    src = (file_info or {}).get("content")
+    if src:
+        src_lines = src.splitlines()
+        if 1 <= line <= len(src_lines):
+            text = src_lines[line - 1].strip()
+    basis = text or " ".join((message or "").lower().split())
+    return hashlib.sha1(f"{path}|{basis}".encode("utf-8")).hexdigest()[:12]
+
 
 
 def _cell(text: str, limit: int = 220) -> str:
@@ -419,8 +459,14 @@ def orchestrator_node(state: AgentState):
     errors = list(state.get("agent_errors", []))
     changed = {f["filename"]: f for f in files}
 
-    # 1. deterministic de-duplication, then LLM-based conflict resolution + severity
-    merged = _dedupe(raw)
+    # 1. validate (hallucinated lines / low confidence) -> deterministic de-dup -> LLM reconcile -> severity rules
+    checked = verify_tool_refs(raw, state.get("static_results"))
+    checked, dropped = validate_findings(
+        checked, changed, enabled=state["validate"] if "validate" in state else validation_enabled(),
+    )
+    if dropped:
+        logger.info("Validation dropped findings: %s", dropped)
+    merged = _dedupe(checked)
     overall = ""
     if merged:
         candidates = merged[:MAX_RECONCILE_FINDINGS]
@@ -431,9 +477,15 @@ def orchestrator_node(state: AgentState):
             for rf in rec.findings:
                 d = rf.model_dump()
                 orig = by_loc.get((d["file"], d.get("line"), d.get("agent")))
-                if orig:  # keep the original agent/tool reference if the LLM dropped them
+                if orig:  # the LLM must not change evidence: restore tool reference, confidence, agents
                     d["tool_ref"] = d.get("tool_ref") or orig.get("tool_ref")
+                    d["confidence"] = orig.get("confidence")
+                    d["agents"] = orig.get("agents")
+                else:
+                    d["confidence"] = confidence_of(d)
+                    d["agents"] = [d["agent"]] if d.get("agent") else None
                 resolved.append(d)
+            resolved = verify_tool_refs(resolved, state.get("static_results"))
             # trust the orchestrator unless it returned nothing while serious findings existed
             serious = any(f["severity"] in ("critical", "high") for f in candidates)
             if resolved or not serious:
@@ -443,7 +495,7 @@ def orchestrator_node(state: AgentState):
             logger.warning("Reconcile LLM failed, using deterministic merge: %s", e)
             errors.append(f"orchestrator: LLM reconcile skipped ({type(e).__name__})")
 
-    final = sorted(merged, key=_sev_key)
+    final = sorted(apply_severity_rules(merged), key=_sev_key)
 
     # 2. anchor findings to diff lines for inline comments
     valid_cache = {name: valid_right_lines(f.get("patch")) for name, f in changed.items()}
@@ -456,7 +508,10 @@ def orchestrator_node(state: AgentState):
                 f["inline_line"] = snapped
                 grouped.setdefault((f["file"], snapped), []).append(f)
     inline_comments = [
-        {"path": path, "line": line, "body": _inline_body(items)}
+        {
+            "path": path, "line": line, "body": _inline_body(items),
+            "fingerprint": _fingerprint(path, line, changed.get(path), items[0].get("message", "")),
+        }
         for (path, line), items in grouped.items()
     ]
 
@@ -489,6 +544,9 @@ def orchestrator_node(state: AgentState):
     for tool, out in (state.get("static_results") or {}).items():
         if _is_tool_problem(out):
             notes.append(f"- ℹ️ {tool}: {out.splitlines()[0][:150]}")
+    if dropped:
+        labels = {"not_in_pr": "file not in the PR", "off_diff": "line not in the diff", "low_confidence": "low confidence, no tool evidence"}
+        notes.append("- ℹ️ Filtered out " + ", ".join(f"{n} ({labels.get(k, k)})" for k, n in sorted(dropped.items())) + ".")
     if notes:
         lines += ["", "<details><summary>Review notes</summary>", ""] + notes + ["", "</details>"]
     summary = "\n".join(lines) + "\n"
@@ -504,6 +562,7 @@ def orchestrator_node(state: AgentState):
 
     return {
         "final_findings": final,
+        "validation_stats": dropped,
         "inline_comments": inline_comments,
         "overall_summary": overall,
         "final_summary": summary,
@@ -555,16 +614,22 @@ def run_pr_review(payload: dict) -> dict:
     return result
 
 
-def run_review_offline(files: List[dict], related_context: str = "", grounding: bool = True) -> dict:
+def run_review_offline(
+    files: List[dict],
+    related_context: str = "",
+    grounding: bool = True,
+    validate: Optional[bool] = None,
+) -> dict:
     """Runs the full multi-agent graph on already-loaded files (evaluation harness).
 
     No GitHub access and no database writes. `files` use the same shape as fetch_pr_files:
     [{"filename", "status", "patch", "content"}]. Set grounding=False for the ablation that
-    withholds Ruff/ESLint/Semgrep output from the agents.
+    withholds Ruff/ESLint/Semgrep output from the agents. Set validate=False to disable
+    diff-line / confidence filtering.
     """
     started = time.time()
     USAGE.reset()
-    result = app_graph.invoke({
+    state_in = {
         "payload": {},
         "pr_data": {},
         "files": [dict(f) for f in files],
@@ -573,7 +638,10 @@ def run_review_offline(files: List[dict], related_context: str = "", grounding: 
         "grounding": grounding,
         "findings": [],
         "agent_errors": [],
-    })
+    }
+    if validate is not None:
+        state_in["validate"] = validate
+    result = app_graph.invoke(state_in)
     result["elapsed_seconds"] = round(time.time() - started, 2)
     result["usage"] = USAGE.snapshot()
     return result

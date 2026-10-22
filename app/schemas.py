@@ -1,5 +1,5 @@
-from typing import List, Optional, Literal
-from pydantic import BaseModel, Field
+from typing import Any, List, Optional, Literal
+from pydantic import BaseModel, Field, field_validator
 
 Severity = Literal["critical", "high", "medium", "low", "info"]
 
@@ -22,9 +22,26 @@ class Finding(BaseModel):
         description="Static analysis rule backing this finding, e.g. 'ruff F401' or 'semgrep <rule>'; null if none",
     )
     agent: Optional[str] = Field(default=None, description="Filled in by the system")
+    confidence: Optional[float] = Field(
+        default=None,
+        description=(
+            "0.0-1.0: how sure you are this is a real, actionable issue in the changed code. "
+            "Use below 0.5 if you are guessing; 0.8+ when backed by static analysis output or an obvious defect"
+        ),
+    )
+    agents: Optional[List[str]] = Field(default=None, description="Filled in by the system")
     resolution_note: Optional[str] = Field(
         default=None, description="Set only when conflicting/duplicate feedback was merged"
     )
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _tolerant_confidence(cls, v: Any) -> Optional[float]:
+        """A malformed confidence must never fail a whole agent chunk; it falls back to the default."""
+        try:
+            return max(0.0, min(1.0, float(v)))
+        except (TypeError, ValueError):
+            return None
 
 
 class AgentFindings(BaseModel):

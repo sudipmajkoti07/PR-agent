@@ -5,13 +5,15 @@ from app.models import PullRequest, PRReview, PRFile, StaticAnalysisResult, Revi
 def save_findings(db: Session, review_id: int, findings: List[dict], posted_inline: bool = False) -> None:
     """Stores the final de-duplicated findings of a review."""
     for f in findings:
+        agents = f.get("agents") or ([f["agent"]] if f.get("agent") else [])
+        agent_str = ", ".join(agents)[:50] if agents else None
         db.add(ReviewFinding(
             review_id=review_id,
             file=f.get("file") or "",
             line=f.get("line"),
             severity=f.get("severity") or "info",
             category=f.get("category"),
-            agent=f.get("agent"),
+            agent=agent_str,
             message=f.get("message") or "",
             suggestion=f.get("suggestion"),
             tool_ref=f.get("tool_ref"),
@@ -156,3 +158,18 @@ def get_reviews_for_pr(db: Session, repo_name: str, pr_number: int) -> List[PRRe
         PRReview.repo_name == repo_name,
         PRReview.pr_number == pr_number
     ).order_by(PRReview.created_at.desc()).all()
+
+def has_posted_review(db: Session, repo_name: str, pr_number: int, commit_sha: str, merged: bool = False) -> bool:
+    """True if this commit already has a successfully posted review.
+
+    Post-merge reviews (action 'merged') are tracked separately from normal ones, because a merged
+    PR is reviewed again on the same head commit by design.
+    """
+    q = db.query(PRReview.id).filter(
+        PRReview.repo_name == repo_name,
+        PRReview.pr_number == pr_number,
+        PRReview.commit_sha == commit_sha,
+        PRReview.status == "posted",
+    )
+    q = q.filter(PRReview.action == "merged") if merged else q.filter(PRReview.action != "merged")
+    return q.first() is not None
