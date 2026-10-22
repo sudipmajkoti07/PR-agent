@@ -1,0 +1,15 @@
+{
+ "id": "sample_js_01",
+ "language": "javascript",
+ "kind": "security",
+ "title": "Add user search and rendering utils",
+ "synthetic": true,
+ "files": [
+  {
+   "filename": "web/utils.js",
+   "status": "added",
+   "patch": "@@ -0,0 +1,17 @@\n+function findUser(users, id) {\n+  for (var i = 0; i <= users.length; i++) {\n+    if (users[i].id == id) {\n+      return users[i];\n+    }\n+  }\n+}\n+\n+function render(html) {\n+  document.getElementById(\"out\").innerHTML = html;\n+}\n+\n+function calculate(expr) {\n+  return eval(expr);\n+}\n+\n+module.exports = { findUser, render, calculate };",
+   "content": "function findUser(users, id) {\n  for (var i = 0; i <= users.length; i++) {\n    if (users[i].id == id) {\n      return users[i];\n    }\n  }\n}\n\nfunction render(html) {\n  document.getElementById(\"out\").innerHTML = html;\n}\n\nfunction calculate(expr) {\n  return eval(expr);\n}\n\nmodule.exports = { findUser, render, calculate };\n"
+  }
+ ]
+}

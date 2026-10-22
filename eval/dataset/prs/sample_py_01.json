@@ -1,0 +1,15 @@
+{
+ "id": "sample_py_01",
+ "language": "python",
+ "kind": "security",
+ "title": "Add user lookup and backup helpers",
+ "synthetic": true,
+ "files": [
+  {
+   "filename": "src/users.py",
+   "status": "added",
+   "patch": "@@ -0,0 +1,20 @@\n+import sqlite3\n+import subprocess\n+\n+\n+def get_user(conn, name):\n+    query = \"SELECT * FROM users WHERE name = '%s'\" % name\n+    return conn.execute(query).fetchone()\n+\n+\n+def average(values):\n+    return sum(values) / len(values)\n+\n+\n+def run_backup(path):\n+    subprocess.call(\"tar czf backup.tgz \" + path, shell=True)\n+\n+\n+def load_config(path):\n+    f = open(path)\n+    return f.read()",
+   "content": "import sqlite3\nimport subprocess\n\n\ndef get_user(conn, name):\n    query = \"SELECT * FROM users WHERE name = '%s'\" % name\n    return conn.execute(query).fetchone()\n\n\ndef average(values):\n    return sum(values) / len(values)\n\n\ndef run_backup(path):\n    subprocess.call(\"tar czf backup.tgz \" + path, shell=True)\n\n\ndef load_config(path):\n    f = open(path)\n    return f.read()\n"
+  }
+ ]
+}

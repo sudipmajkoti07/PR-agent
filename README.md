@@ -49,6 +49,8 @@ app/
 alembic/                Database migrations (admin process)
 Procfile                release (migrate) / web / worker process types
 docs/                   Flow, requirements, tech stack, proposal
+eval/                   Evaluation harness: single-prompt baseline vs multi-agent (see eval/README.md)
+tests/                  Offline tests (`pytest tests/`)
 ```
 
 ## Setup Instructions
@@ -101,3 +103,6 @@ On a single web service (e.g. Render), use the start command `alembic upgrade he
 
 ## Documentation
 See the `/docs` folder for detailed flow, requirements and tech stack.
+
+## Evaluation
+Benchmark the multi-agent system against a single-prompt baseline on a labelled PR set (recall, precision, duplication, line accuracy, latency, cost): see [`eval/README.md`](eval/README.md).

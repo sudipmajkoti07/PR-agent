@@ -1,0 +1,9 @@
+pr_id,file,line,category,severity
+sample_py_01,src/users.py,6,security,critical
+sample_py_01,src/users.py,11,bug,high
+sample_py_01,src/users.py,15,security,high
+sample_py_01,src/users.py,19,quality,medium
+sample_js_01,web/utils.js,2,bug,high
+sample_js_01,web/utils.js,10,security,high
+sample_js_01,web/utils.js,14,security,critical
+sample_js_01,web/utils.js,3,quality,low

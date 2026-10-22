@@ -1,0 +1,66 @@
+# Evaluation harness
+
+Benchmarks the **multi-agent** reviewer against a **single-prompt baseline** on a fixed, hand-labelled PR set
+(Week 7 of the plan, see [`docs/proposal_addendum.md`](../docs/proposal_addendum.md) section 2).
+
+| System | What it is |
+|--------|------------|
+| `baseline` | One LLM call, full diff, general review prompt, no tools ([`baseline.py`](baseline.py)) |
+| `multi_agent` | The production LangGraph pipeline (static analysis, 3 agents, orchestrator) replayed offline |
+| `multi_agent_no_grounding` | Optional ablation: same pipeline, but agents get no Ruff/ESLint/Semgrep output |
+
+All systems use the same model (`OPENAI_MODEL`), temperature 0, `Finding` schema and secret redaction.
+
+## Workflow
+
+```bash
+pip install -r requirements-dev.txt
+
+# 1. Build the dataset (20 PRs: 10 Python + 10 JS, 20-500 changed lines each)
+python -m eval.fetch_pr owner/repo#123 --id flask_1234 --language python --kind bugfix [--related]
+#    ...then label issues BEFORE running any system: add rows to eval/dataset/ground_truth.csv
+#    pr_id,file,line,category,severity      (category: quality|bug|security; line = NEW-file line in the diff)
+python -m eval.run_eval validate            # checks every labelled line really is a changed line
+
+# 2. Run (3 repetitions per PR; resumable with --resume DIR)
+python -m eval.run_eval run --systems baseline,multi_agent,multi_agent_no_grounding --runs 3
+
+# 3. Blind relevance judging: fill the `verdict` column of <results>/judging_sheet.csv
+#    (relevant | not_relevant | nitpick). Systems are hidden and findings are shuffled.
+python -m eval.run_eval report --run-dir eval/results/<timestamp>
+```
+
+`python -m eval.make_sample` creates two **synthetic** smoke-test PRs (`sample_*`) so you can try the harness
+before real PRs exist. Remove them with `python -m eval.make_sample --remove` before the real run.
+
+## Output (`eval/results/<timestamp>/`)
+
+| File | Content |
+|------|---------|
+| `results.json` | Every raw run: findings, latency, tokens, errors |
+| `judging_sheet.csv` / `judging_key.json` | Blind sheet to fill in / private key mapping items to systems |
+| `report.md`, `summary.json`, `comparison.png` | Metrics tables, success-criteria check, chart |
+
+## Metrics
+
+| Metric | Definition |
+|--------|-----------|
+| Recall (and per category) | Labelled issues matched by a finding on the same file within +-3 lines |
+| Precision (automatic) | Findings matching a labelled issue / findings. **Lower bound**: unlabelled-but-valid findings count as wrong |
+| Precision (human judged) | relevant / (relevant + not relevant) from the blind sheet; nitpicks reported separately. **Use this one** |
+| Duplication rate | Findings that near-duplicate an earlier finding of the same review / findings |
+| Line accuracy | Finding on a real changed line (exact), and within +-3 lines (what inline posting can still anchor) |
+| Latency | Seconds per review, mean/median/max, and median for PRs < 500 changed lines |
+| Cost | Input/output tokens and estimated USD per review (prices in [`metrics.py`](metrics.py); override with `EVAL_PRICE_IN` / `EVAL_PRICE_OUT` per 1M tokens) |
+
+## Caveats to state in the report
+
+- The baseline sees only the raw diff, as proposed, so it must infer line numbers from hunk headers while the
+  multi-agent system gets numbered full files. That difference is part of the comparison, but mention it.
+- Duplication uses similar criteria to the orchestrator's own de-duplication; the human-judged sheet is the
+  independent check.
+- Failed runs (baseline error, or every agent crashed) are excluded from metrics and reported as `failed`.
+- Only run 1 (`--judge-run`) is put on the judging sheet to keep labelling effort manageable.
+- Ruff/Semgrep/ESLint behaviour depends on the machine (Semgrep `--config=auto` needs network access).
+
+Tests for the metrics: `pytest tests/` (offline, no API key needed).

@@ -32,3 +32,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# Evaluation run outputs (raw results, judging sheets, reports)
+eval/results/

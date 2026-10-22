@@ -3,11 +3,13 @@ import operator
 import os
 import tempfile
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from typing import Annotated, Dict, List, Optional, TypedDict
 
+from langchain_core.callbacks import BaseCallbackHandler
 from langgraph.graph import StateGraph, START, END
 from langchain_openai import ChatOpenAI
 
@@ -51,6 +53,49 @@ class AgentState(TypedDict, total=False):
     code_quality_feedback: str
     bug_logic_feedback: str
     security_feedback: str
+    # Evaluation-only switches (absent in production webhook runs)
+    offline: bool       # files supplied up-front: skip GitHub fetch and database writes
+    grounding: bool     # False = ablation: agents get no static-analysis output
+
+
+# --------------------------------------------------------------------------- usage tracking
+class UsageTracker(BaseCallbackHandler):
+    """Thread-safe accumulator of LLM calls and token usage (for cost reporting)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        with self._lock:
+            self.calls = 0
+            self.input_tokens = 0
+            self.output_tokens = 0
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "llm_calls": self.calls,
+                "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+            }
+
+    def on_llm_end(self, response, **kwargs):
+        inp = out = 0
+        try:
+            msg = response.generations[0][0].message
+            meta = getattr(msg, "usage_metadata", None) or {}
+            inp, out = meta.get("input_tokens", 0), meta.get("output_tokens", 0)
+        except Exception:
+            usage = (response.llm_output or {}).get("token_usage", {})
+            inp, out = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
+        with self._lock:
+            self.calls += 1
+            self.input_tokens += inp or 0
+            self.output_tokens += out or 0
+
+
+USAGE = UsageTracker()
 
 
 # --------------------------------------------------------------------------- helpers
@@ -61,6 +106,7 @@ def _get_llm() -> ChatOpenAI:
         temperature=0,
         max_retries=2,
         timeout=90,
+        callbacks=[USAGE],
     )
 
 
@@ -101,6 +147,17 @@ def _sev_key(f: dict):
 
 # --------------------------------------------------------------------------- graph nodes
 def fetch_code_node(state: AgentState):
+    if state.get("offline"):
+        # Evaluation mode: files were supplied by the caller; nothing to fetch or persist.
+        files = state.get("files", [])
+        for f in files:  # same secret redaction as production
+            f["patch"] = redact_secrets(f.get("patch"))
+            f["content"] = redact_secrets(f.get("content"))
+        return {
+            "files": files,
+            "chunks": _build_chunks(files),
+            "related_context": redact_secrets(state.get("related_context") or "")[:MAX_RELATED_CHARS],
+        }
     logger.info("Fetching PR code base...")
     payload = state["payload"]
     pr_data = payload.get("pull_request", {})
@@ -159,9 +216,13 @@ def fetch_code_node(state: AgentState):
 
 
 def static_analysis_node(state: AgentState):
-    logger.info("Running static analysis (ruff, eslint, semgrep)...")
     files = state.get("files", [])
     results: Dict[str, str] = {}
+
+    if state.get("grounding") is False:
+        logger.info("Static analysis disabled (grounding ablation).")
+        return {"static_results": {name: "Static analysis disabled." for name in TOOLS}}
+    logger.info("Running static analysis (ruff, eslint, semgrep)...")
 
     if files:
         with tempfile.TemporaryDirectory() as tmp:
@@ -181,6 +242,9 @@ def static_analysis_node(state: AgentState):
                         results[name] = f"Error running {name}: {e}"
     else:
         results = {name: "No files to analyze." for name in TOOLS}
+
+    if state.get("offline"):
+        return {"static_results": results}
 
     # Store static tool results in PostgreSQL
     payload = state["payload"]
@@ -477,6 +541,7 @@ app_graph = build_graph()
 def run_pr_review(payload: dict) -> dict:
     """Entry point to trigger the LangGraph workflow with the full webhook payload."""
     started = time.time()
+    USAGE.reset()
     initial_state = {
         "payload": payload,
         "pr_data": payload.get("pull_request", {}),
@@ -485,5 +550,30 @@ def run_pr_review(payload: dict) -> dict:
     }
     result = app_graph.invoke(initial_state)
     result["elapsed_seconds"] = round(time.time() - started, 1)
+    result["usage"] = USAGE.snapshot()
     logger.info("Review finished in %ss.", result['elapsed_seconds'])
+    return result
+
+
+def run_review_offline(files: List[dict], related_context: str = "", grounding: bool = True) -> dict:
+    """Runs the full multi-agent graph on already-loaded files (evaluation harness).
+
+    No GitHub access and no database writes. `files` use the same shape as fetch_pr_files:
+    [{"filename", "status", "patch", "content"}]. Set grounding=False for the ablation that
+    withholds Ruff/ESLint/Semgrep output from the agents.
+    """
+    started = time.time()
+    USAGE.reset()
+    result = app_graph.invoke({
+        "payload": {},
+        "pr_data": {},
+        "files": [dict(f) for f in files],
+        "related_context": related_context,
+        "offline": True,
+        "grounding": grounding,
+        "findings": [],
+        "agent_errors": [],
+    })
+    result["elapsed_seconds"] = round(time.time() - started, 2)
+    result["usage"] = USAGE.snapshot()
     return result
