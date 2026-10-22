@@ -1,0 +1,219 @@
+"""Unit tests for the /webhook endpoint (signature verification, payload handling, routing).
+
+Tests:
+  * Webhook signature verification accepts valid signatures and rejects invalid ones.
+  * PR opened/synchronize/reopened events are accepted and enqueued.
+  * Non-PR events are ignored gracefully.
+  * Merged PRs are handled as a special action.
+  * Missing or malformed payloads return appropriate errors.
+"""
+import hashlib
+import hmac
+import json
+import os
+
+import pytest
+from fastapi.testclient import TestClient
+from unittest.mock import patch, MagicMock
+
+# Patch DATABASE_URL before app imports to avoid real database connections
+os.environ.setdefault("DATABASE_URL", "")
+os.environ.setdefault("GITHUB_WEBHOOK_SECRET", "test-secret-123")
+os.environ.setdefault("INLINE_WORKER", "false")
+
+
+def _sign(body: bytes, secret: str = "test-secret-123") -> str:
+    """Generate a valid GitHub webhook signature."""
+    sig = hmac.new(secret.encode("utf-8"), msg=body, digestmod=hashlib.sha256)
+    return "sha256=" + sig.hexdigest()
+
+
+def _pr_payload(action="opened", pr_number=42, repo="test/repo", sha="abc1234567890",
+                merged=False):
+    """Build a minimal PR webhook payload."""
+    return {
+        "action": action,
+        "repository": {"full_name": repo},
+        "pull_request": {
+            "number": pr_number,
+            "title": "Test PR",
+            "user": {"login": "testuser"},
+            "html_url": f"https://github.com/{repo}/pull/{pr_number}",
+            "head": {"sha": sha},
+            "merged": merged,
+        },
+        "installation": {"id": 12345},
+    }
+
+
+# ---- tests ------------------------------------------------------------------
+
+class TestSignatureVerification:
+    """Tests that webhook signature verification works correctly."""
+
+    def test_valid_signature_accepted(self, monkeypatch):
+        monkeypatch.setattr("app.main.GITHUB_WEBHOOK_SECRET", "test-secret-123")
+        from app.main import verify_signature
+        body = b'{"test": "payload"}'
+        sig = _sign(body)
+        assert verify_signature(body, sig) is True
+
+    def test_invalid_signature_rejected(self):
+        from app.main import verify_signature
+        body = b'{"test": "payload"}'
+        assert verify_signature(body, "sha256=0000000000invalid") is False
+
+    def test_missing_signature_rejected(self):
+        from app.main import verify_signature
+        body = b'{"test": "payload"}'
+        assert verify_signature(body, "") is False
+        assert verify_signature(body, None) is False
+
+    def test_tampered_body_rejected(self):
+        from app.main import verify_signature
+        body = b'{"test": "payload"}'
+        sig = _sign(body)
+        tampered = b'{"test": "TAMPERED"}'
+        assert verify_signature(tampered, sig) is False
+
+
+class TestWebhookEndpoint:
+    """Tests the /webhook POST endpoint."""
+
+    @pytest.fixture
+    def client(self, monkeypatch):
+        """TestClient with database and worker disabled."""
+        monkeypatch.setenv("INLINE_WORKER", "false")
+        # Patch SessionLocal to None so the webhook falls back to background_tasks
+        monkeypatch.setattr("app.main.SessionLocal", None)
+        # Disable webhook secret check for most tests
+        monkeypatch.setattr("app.main.GITHUB_WEBHOOK_SECRET", "")
+        # Patch the background review to just record the call
+        self.bg_calls = []
+        monkeypatch.setattr(
+            "app.main.process_pr_review_background",
+            lambda payload: self.bg_calls.append(payload),
+        )
+        from app.main import app
+        return TestClient(app)
+
+    def test_pr_opened_accepted(self, client):
+        payload = _pr_payload(action="opened")
+        resp = client.post(
+            "/webhook",
+            json=payload,
+            headers={"X-GitHub-Event": "pull_request"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "accepted"
+        assert data["action"] == "opened"
+        assert data["pr_number"] == 42
+
+    def test_pr_synchronize_accepted(self, client):
+        payload = _pr_payload(action="synchronize")
+        resp = client.post(
+            "/webhook",
+            json=payload,
+            headers={"X-GitHub-Event": "pull_request"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "accepted"
+        assert resp.json()["action"] == "synchronize"
+
+    def test_pr_reopened_accepted(self, client):
+        payload = _pr_payload(action="reopened")
+        resp = client.post(
+            "/webhook",
+            json=payload,
+            headers={"X-GitHub-Event": "pull_request"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "accepted"
+
+    def test_pr_merged_accepted(self, client):
+        payload = _pr_payload(action="closed", merged=True)
+        resp = client.post(
+            "/webhook",
+            json=payload,
+            headers={"X-GitHub-Event": "pull_request"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "accepted"
+        assert data["action"] == "merged"
+
+    def test_pr_closed_without_merge_ignored(self, client):
+        payload = _pr_payload(action="closed", merged=False)
+        resp = client.post(
+            "/webhook",
+            json=payload,
+            headers={"X-GitHub-Event": "pull_request"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "ignored"
+
+    def test_non_pr_event_ignored(self, client):
+        resp = client.post(
+            "/webhook",
+            json={"action": "created"},
+            headers={"X-GitHub-Event": "issues"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "ignored"
+
+    def test_pr_labeled_ignored(self, client):
+        payload = _pr_payload(action="labeled")
+        resp = client.post(
+            "/webhook",
+            json=payload,
+            headers={"X-GitHub-Event": "pull_request"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "ignored"
+
+    def test_signature_enforcement(self, client, monkeypatch):
+        """When GITHUB_WEBHOOK_SECRET is set, invalid signatures are rejected."""
+        monkeypatch.setattr("app.main.GITHUB_WEBHOOK_SECRET", "test-secret-123")
+        payload = _pr_payload(action="opened")
+        body = json.dumps(payload).encode("utf-8")
+
+        # No signature -> 403
+        resp = client.post(
+            "/webhook",
+            content=body,
+            headers={"X-GitHub-Event": "pull_request", "Content-Type": "application/json"},
+        )
+        assert resp.status_code == 403
+
+        # Valid signature -> 200
+        sig = _sign(body)
+        resp = client.post(
+            "/webhook",
+            content=body,
+            headers={
+                "X-GitHub-Event": "pull_request",
+                "Content-Type": "application/json",
+                "X-Hub-Signature-256": sig,
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "accepted"
+
+
+class TestHealthEndpoint:
+    """Tests the /health endpoint."""
+
+    @pytest.fixture
+    def client(self, monkeypatch):
+        monkeypatch.setenv("INLINE_WORKER", "false")
+        monkeypatch.setattr("app.main.SessionLocal", None)
+        from app.main import app
+        return TestClient(app)
+
+    def test_health_returns_ok(self, client):
+        resp = client.get("/health")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "ok"
+        assert "database_connected" in data

@@ -1,0 +1,253 @@
+"""Unit tests for the /dashboard HTML endpoints (no real database).
+
+Tests:
+  * Dashboard list page renders correctly with reviews.
+  * Dashboard list page handles empty state.
+  * Dashboard detail page renders review with findings.
+  * Dashboard detail page returns 404 for missing reviews.
+  * Severity pills render correctly.
+"""
+import pytest
+from unittest.mock import MagicMock, patch
+from datetime import datetime, timezone
+from fastapi.testclient import TestClient
+
+
+# ---- fakes ------------------------------------------------------------------
+
+class FakePullRequest:
+    def __init__(self, title="Test PR", pr_url="https://github.com/test/repo/pull/1"):
+        self.title = title
+        self.pr_url = pr_url
+
+
+class FakeReview:
+    def __init__(self, id, repo_name, pr_number, action="opened", status="posted",
+                 commit_sha="abc1234", summary_report="All good."):
+        self.id = id
+        self.repo_name = repo_name
+        self.pr_number = pr_number
+        self.action = action
+        self.status = status
+        self.commit_sha = commit_sha
+        self.summary_report = summary_report
+        self.created_at = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
+        self.pull_request = FakePullRequest()
+
+
+class FakeFinding:
+    def __init__(self, id, severity, file, line, category, agent, message,
+                 suggestion=None, tool_ref=None, resolution_note=None, posted_inline=False):
+        self.id = id
+        self.severity = severity
+        self.file = file
+        self.line = line
+        self.category = category
+        self.agent = agent
+        self.message = message
+        self.suggestion = suggestion
+        self.tool_ref = tool_ref
+        self.resolution_note = resolution_note
+        self.posted_inline = posted_inline
+
+
+SAMPLE_REVIEWS = [
+    FakeReview(1, "org/repo-a", 10, "opened", "posted"),
+    FakeReview(2, "org/repo-a", 11, "synchronize", "posted"),
+    FakeReview(3, "org/repo-b", 5, "merged", "posted",
+               summary_report="Post-merge review\n\nNo critical issues."),
+]
+
+SAMPLE_FINDINGS = [
+    FakeFinding(1, "critical", "src/app.py", 22, "security", "security",
+                "SQL injection via string format", suggestion="Use parameterized queries",
+                tool_ref="semgrep sql-injection", posted_inline=True),
+    FakeFinding(2, "high", "src/app.py", 35, "bug", "bug_logic",
+                "Division by zero when input is empty"),
+    FakeFinding(3, "medium", "src/utils.py", 10, "quality", "code_quality",
+                "Variable 'x' should have a more descriptive name",
+                resolution_note="also reported by bug_logic"),
+    FakeFinding(4, "low", "README.md", None, "quality", "code_quality",
+                "Typo in documentation"),
+]
+
+SAMPLE_COUNTS = {
+    1: {"critical": 1, "high": 1},
+    2: {"medium": 2},
+    3: {},
+}
+
+
+# ---- fixtures ---------------------------------------------------------------
+
+@pytest.fixture
+def client(monkeypatch):
+    """TestClient with mocked database queries."""
+    # Patch the db_service functions used by the dashboard
+    monkeypatch.setattr("app.dashboard.get_recent_reviews", lambda db, limit=50: SAMPLE_REVIEWS)
+    monkeypatch.setattr("app.dashboard.count_findings_by_review",
+                        lambda db, ids: {k: v for k, v in SAMPLE_COUNTS.items() if k in ids})
+    monkeypatch.setattr("app.dashboard.get_review", lambda db, rid: next(
+        (r for r in SAMPLE_REVIEWS if r.id == rid), None))
+    monkeypatch.setattr("app.dashboard.get_findings_for_review",
+                        lambda db, rid: SAMPLE_FINDINGS if rid == 1 else [])
+
+    # Patch get_db to yield a fake session
+    def fake_get_db():
+        yield MagicMock()
+
+    monkeypatch.setattr("app.dashboard.get_db", fake_get_db)
+    monkeypatch.setenv("INLINE_WORKER", "false")
+    monkeypatch.setattr("app.main.SessionLocal", None)
+
+    from app.main import app
+    return TestClient(app)
+
+
+# ---- tests ------------------------------------------------------------------
+
+class TestDashboardList:
+    """Tests the /dashboard listing page."""
+
+    def test_dashboard_renders_html(self, client):
+        resp = client.get("/dashboard")
+        assert resp.status_code == 200
+        assert "text/html" in resp.headers["content-type"]
+
+    def test_dashboard_contains_reviews(self, client):
+        resp = client.get("/dashboard")
+        html = resp.text
+        assert "org/repo-a" in html
+        assert "PR #10" in html
+        assert "PR #11" in html
+        assert "org/repo-b" in html
+        assert "PR #5" in html
+
+    def test_dashboard_shows_severity_pills(self, client):
+        resp = client.get("/dashboard")
+        html = resp.text
+        assert "critical" in html
+        assert "medium" in html
+
+    def test_dashboard_shows_status_pills(self, client):
+        resp = client.get("/dashboard")
+        html = resp.text
+        assert "posted" in html
+
+    def test_dashboard_shows_dates(self, client):
+        resp = client.get("/dashboard")
+        html = resp.text
+        assert "2026-10-22" in html
+
+    def test_dashboard_has_links_to_detail(self, client):
+        resp = client.get("/dashboard")
+        html = resp.text
+        assert "/dashboard/review/1" in html
+        assert "/dashboard/review/2" in html
+
+    def test_dashboard_empty_state(self, client, monkeypatch):
+        monkeypatch.setattr("app.dashboard.get_recent_reviews", lambda db, limit=50: [])
+        monkeypatch.setattr("app.dashboard.count_findings_by_review", lambda db, ids: {})
+        resp = client.get("/dashboard")
+        assert resp.status_code == 200
+        assert "No reviews yet" in resp.text
+
+
+class TestDashboardDetail:
+    """Tests the /dashboard/review/{id} detail page."""
+
+    def test_detail_renders_review(self, client):
+        resp = client.get("/dashboard/review/1")
+        assert resp.status_code == 200
+        html = resp.text
+        assert "org/repo-a" in html
+        assert "PR #10" in html
+
+    def test_detail_shows_findings(self, client):
+        resp = client.get("/dashboard/review/1")
+        html = resp.text
+        assert "SQL injection via string format" in html
+        assert "Division by zero" in html
+        assert "Variable" in html
+
+    def test_detail_shows_severity_icons(self, client):
+        resp = client.get("/dashboard/review/1")
+        html = resp.text
+        assert "critical" in html
+        assert "high" in html
+        assert "medium" in html
+
+    def test_detail_shows_suggestions(self, client):
+        resp = client.get("/dashboard/review/1")
+        html = resp.text
+        assert "Use parameterized queries" in html
+
+    def test_detail_shows_tool_ref(self, client):
+        resp = client.get("/dashboard/review/1")
+        html = resp.text
+        assert "semgrep sql-injection" in html
+
+    def test_detail_shows_resolution_note(self, client):
+        resp = client.get("/dashboard/review/1")
+        html = resp.text
+        assert "also reported by bug_logic" in html
+
+    def test_detail_shows_inline_indicator(self, client):
+        resp = client.get("/dashboard/review/1")
+        html = resp.text
+        assert "💬" in html
+
+    def test_detail_shows_summary_report(self, client):
+        resp = client.get("/dashboard/review/1")
+        html = resp.text
+        assert "All good." in html
+
+    def test_detail_shows_commit_sha(self, client):
+        resp = client.get("/dashboard/review/1")
+        html = resp.text
+        assert "abc1234" in html
+
+    def test_detail_shows_github_link(self, client):
+        resp = client.get("/dashboard/review/1")
+        html = resp.text
+        assert "open on GitHub" in html
+
+    def test_detail_shows_back_link(self, client):
+        resp = client.get("/dashboard/review/1")
+        html = resp.text
+        assert "/dashboard" in html
+        assert "All reviews" in html
+
+    def test_detail_empty_findings(self, client):
+        resp = client.get("/dashboard/review/2")
+        assert resp.status_code == 200
+        assert "No findings stored" in resp.text
+
+    def test_detail_404_missing_review(self, client):
+        resp = client.get("/dashboard/review/999")
+        assert resp.status_code == 404
+
+
+class TestSeverityPills:
+    """Tests the severity pill rendering helper."""
+
+    def test_sev_pills_with_counts(self):
+        from app.dashboard import _sev_pills
+        result = _sev_pills({"critical": 2, "low": 1})
+        assert "critical" in result
+        assert "low" in result
+        assert "2 critical" in result
+        assert "1 low" in result
+
+    def test_sev_pills_empty(self):
+        from app.dashboard import _sev_pills
+        result = _sev_pills({})
+        assert "no findings" in result
+
+    def test_sev_pills_order(self):
+        from app.dashboard import _sev_pills
+        result = _sev_pills({"low": 1, "critical": 1, "medium": 2})
+        crit_pos = result.index("critical")
+        med_pos = result.index("medium")
+        low_pos = result.index("low")
+        assert crit_pos < med_pos < low_pos
