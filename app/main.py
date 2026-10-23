@@ -31,6 +31,8 @@ INLINE_WORKER = os.getenv("INLINE_WORKER", "true").lower() in ("1", "true", "yes
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Schema changes are an admin process: run `alembic upgrade head` (never at app startup).
+    if not GITHUB_WEBHOOK_SECRET:
+        logger.error("GITHUB_WEBHOOK_SECRET is not set: every webhook request will be rejected.")
     stop = threading.Event()
     thread = None
     if INLINE_WORKER and SessionLocal:
@@ -102,8 +104,12 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks, db
     signature = request.headers.get("X-Hub-Signature-256")
     body = await request.body()
     
-    # Verify the request came from GitHub
-    if GITHUB_WEBHOOK_SECRET and not verify_signature(body, signature):
+    # Verify the request came from GitHub. Never accept unsigned requests: without a configured
+    # secret there is nothing to verify against, so the endpoint is closed.
+    if not GITHUB_WEBHOOK_SECRET:
+        logger.error("Rejected webhook: GITHUB_WEBHOOK_SECRET is not configured.")
+        raise HTTPException(status_code=503, detail="Webhook secret not configured")
+    if not verify_signature(body, signature):
         raise HTTPException(status_code=403, detail="Invalid signature")
 
     payload = await request.json()

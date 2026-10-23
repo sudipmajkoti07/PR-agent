@@ -8,7 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
-from typing import Annotated, Dict, List, Optional, TypedDict
+from typing import Annotated, Dict, List, Optional, Tuple, TypedDict
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langgraph.graph import StateGraph, START, END
@@ -23,7 +23,10 @@ from app.findings import (
     apply_severity_rules, confidence_of, has_tool_evidence, rank_key, validate_findings,
     validation_enabled, verify_tool_refs,
 )
-from app.github_integration import fetch_pr_files, fetch_related_files
+from app.github_integration import (
+    MAX_FILES, fetch_pr_files, fetch_related_files, fetch_repo_config_text,
+)
+from app.repo_config import RepoConfig, parse_config
 from app.schemas import (
     AgentFindings, ReconciledReview, SEVERITY_ORDER, SEVERITY_ICON,
 )
@@ -63,6 +66,10 @@ class AgentState(TypedDict, total=False):
     grounding: bool     # False = ablation: agents get no static-analysis output
     validate: bool      # False = ablation: no diff-line / confidence filtering of findings
     validation_stats: Dict[str, int]
+    # Per-repository settings (.pragent.yml) and review-coverage notes for the summary
+    repo_config: dict
+    coverage_warnings: List[str]   # code that was NOT reviewed (shown prominently)
+    config_notes: List[str]        # informational notes about applied config
 
 
 # --------------------------------------------------------------------------- usage tracking
@@ -130,22 +137,73 @@ def _file_block(f: dict) -> str:
     return "\n".join(parts)
 
 
-def _build_chunks(files: List[dict]) -> List[str]:
-    """Splits the PR code into chunks that fit an LLM context window."""
-    chunks, current, size = [], [], 0
+def _name_list(names: List[str], limit: int = 10) -> str:
+    shown = ", ".join(f"`{n}`" for n in names[:limit])
+    return shown + (f" and {len(names) - limit} more" if len(names) > limit else "")
+
+
+def _build_chunks(files: List[dict]) -> Tuple[List[str], List[str]]:
+    """Splits the PR code into chunks that fit an LLM context window.
+
+    Returns (chunks, warnings). `warnings` lists code that was cut (oversized files, chunks over
+    MAX_CHUNKS) so the summary comment can say the review is partial instead of failing silently.
+    """
+    chunks: List[str] = []
+    chunk_files: List[List[str]] = []
+    current: List[str] = []
+    current_files: List[str] = []
+    size = 0
+    truncated: List[str] = []
     for f in files:
-        block = _file_block(f)[:CHUNK_CHARS]
+        block = _file_block(f)
+        if len(block) > CHUNK_CHARS:
+            truncated.append(f["filename"])
+            block = block[:CHUNK_CHARS]
         if current and size + len(block) > CHUNK_CHARS:
             chunks.append("\n\n".join(current))
-            current, size = [], 0
+            chunk_files.append(current_files)
+            current, current_files, size = [], [], 0
         current.append(block)
+        current_files.append(f["filename"])
         size += len(block)
     if current:
         chunks.append("\n\n".join(current))
+        chunk_files.append(current_files)
+
+    warnings: List[str] = []
     if len(chunks) > MAX_CHUNKS:
-        logger.warning("PR too large: reviewing first %d of %d chunks.", MAX_CHUNKS, len(chunks))
+        skipped = [n for names in chunk_files[MAX_CHUNKS:] for n in names]
+        logger.warning("PR too large: reviewing first %d of %d chunks (%d files skipped).",
+                       MAX_CHUNKS, len(chunks), len(skipped))
+        warnings.append(
+            f"PR too large: {len(skipped)} of {len(files)} files were not reviewed ({_name_list(skipped)})."
+        )
         chunks = chunks[:MAX_CHUNKS]
-    return chunks
+        truncated = [n for n in truncated if n not in set(skipped)]
+    if truncated:
+        warnings.append(
+            f"Only the first ~{CHUNK_CHARS // 1000}k characters of these large files were reviewed: "
+            f"{_name_list(truncated)}."
+        )
+    return chunks, warnings
+
+
+def _apply_repo_config(files: List[dict], cfg: RepoConfig) -> Tuple[List[dict], List[str]]:
+    """Drops files matched by `exclude` and returns config notes for the summary."""
+    notes = list(cfg.warnings)
+    if cfg.exclude:
+        kept = [f for f in files if not cfg.is_excluded(f["filename"])]
+        if len(kept) < len(files):
+            skipped = [f["filename"] for f in files if cfg.is_excluded(f["filename"])]
+            notes.append(f"Skipped {len(skipped)} file(s) matched by `exclude` in .pragent.yml: {_name_list(skipped, 5)}.")
+        files = kept
+    if cfg.agents is not None:
+        active = [a.name for a in enabled_agents(cfg.agents)]
+        notes.append(
+            f"Agents enabled by .pragent.yml: {', '.join(active)}." if active
+            else "No review agents are enabled by .pragent.yml."
+        )
+    return files, notes
 
 
 def _sev_key(f: dict):
@@ -154,16 +212,20 @@ def _sev_key(f: dict):
 
 # --------------------------------------------------------------------------- graph nodes
 def fetch_code_node(state: AgentState):
+    cfg = RepoConfig.from_dict(state.get("repo_config"))
     if state.get("offline"):
         # Evaluation mode: files were supplied by the caller; nothing to fetch or persist.
-        files = state.get("files", [])
+        files, config_notes = _apply_repo_config(state.get("files", []), cfg)
         for f in files:  # same secret redaction as production
             f["patch"] = redact_secrets(f.get("patch"))
             f["content"] = redact_secrets(f.get("content"))
+        chunks, coverage = _build_chunks(files)
         return {
             "files": files,
-            "chunks": _build_chunks(files),
+            "chunks": chunks,
             "related_context": redact_secrets(state.get("related_context") or "")[:MAX_RELATED_CHARS],
+            "coverage_warnings": coverage,
+            "config_notes": config_notes,
         }
     logger.info("Fetching PR code base...")
     payload = state["payload"]
@@ -177,6 +239,12 @@ def fetch_code_node(state: AgentState):
     except Exception as e:
         logger.error("Error fetching PR files: %s", e)
         files = []
+    files, config_notes = _apply_repo_config(files, cfg)
+
+    coverage: List[str] = []
+    changed_total = pr_data.get("changed_files") or 0
+    if changed_total > MAX_FILES:
+        coverage.append(f"This PR changes {changed_total} files; only the first {MAX_FILES} were fetched for review.")
 
     # Never persist, log or send secrets from scanned code.
     for f in files:
@@ -202,7 +270,7 @@ def fetch_code_node(state: AgentState):
 
     # Surrounding file context (imported files not part of the PR)
     related_context = ""
-    if files and any(a.use_related_context for a in enabled_agents()):
+    if files and any(a.use_related_context for a in enabled_agents(cfg.agents)):
         try:
             related = fetch_related_files(payload, files)
             blocks = [
@@ -214,11 +282,14 @@ def fetch_code_node(state: AgentState):
         except Exception as e:
             logger.warning("Could not load related files: %s", e)
 
+    chunks, chunk_warnings = _build_chunks(files)
     return {
         "pr_data": pr_data,
         "files": files,
-        "chunks": _build_chunks(files),
+        "chunks": chunks,
         "related_context": related_context,
+        "coverage_warnings": coverage + chunk_warnings,
+        "config_notes": config_notes,
     }
 
 
@@ -497,6 +568,14 @@ def orchestrator_node(state: AgentState):
 
     final = sorted(apply_severity_rules(merged), key=_sev_key)
 
+    # per-repo minimum severity (.pragent.yml `min_severity`)
+    cfg = RepoConfig.from_dict(state.get("repo_config"))
+    config_notes = list(state.get("config_notes") or [])
+    hidden = [f for f in final if not cfg.keeps_severity(f["severity"])]
+    if hidden:
+        final = [f for f in final if cfg.keeps_severity(f["severity"])]
+        config_notes.append(f"Hid {len(hidden)} finding(s) below `min_severity: {cfg.min_severity}`.")
+
     # 2. anchor findings to diff lines for inline comments
     valid_cache = {name: valid_right_lines(f.get("patch")) for name, f in changed.items()}
     grouped: Dict[tuple, List[dict]] = {}
@@ -518,6 +597,11 @@ def orchestrator_node(state: AgentState):
     # 3. summary comment ordered by severity
     counts = {s: sum(1 for f in final if f["severity"] == s) for s in SEVERITY_ORDER}
     lines = ["## 🤖 PR Review Summary", ""]
+    coverage = state.get("coverage_warnings") or []
+    if coverage:
+        lines += ["> ⚠️ **Partial review** - some code was not reviewed:"]
+        lines += [f"> - {w}" for w in coverage]
+        lines.append("")
     if overall:
         lines += [overall, ""]
     if final:
@@ -541,6 +625,7 @@ def orchestrator_node(state: AgentState):
         lines.append("✅ No issues found.")
 
     notes = [f"- ⚠️ {e}" for e in errors]
+    notes += [f"- ℹ️ {n}" for n in config_notes]
     for tool, out in (state.get("static_results") or {}).items():
         if _is_tool_problem(out):
             notes.append(f"- ℹ️ {tool}: {out.splitlines()[0][:150]}")
@@ -562,6 +647,7 @@ def orchestrator_node(state: AgentState):
 
     return {
         "final_findings": final,
+        "config_notes": config_notes,
         "validation_stats": dropped,
         "inline_comments": inline_comments,
         "overall_summary": overall,
@@ -573,7 +659,8 @@ def orchestrator_node(state: AgentState):
 
 
 # --------------------------------------------------------------------------- graph
-def build_graph():
+def build_graph(agents: Optional[List[AgentSpec]] = None):
+    """Compiles the review graph for the given agents (default: all agents enabled on the server)."""
     workflow = StateGraph(AgentState)
     workflow.add_node("fetch_code", fetch_code_node)
     workflow.add_node("static_analysis", static_analysis_node)
@@ -582,7 +669,7 @@ def build_graph():
     workflow.add_edge(START, "fetch_code")
     workflow.add_edge("fetch_code", "static_analysis")
 
-    agents = enabled_agents()
+    agents = enabled_agents() if agents is None else agents
     for spec in agents:
         workflow.add_node(spec.name, make_agent_node(spec))
         workflow.add_edge("static_analysis", spec.name)   # parallel fan-out
@@ -596,18 +683,42 @@ def build_graph():
 
 app_graph = build_graph()
 
+# One compiled graph per distinct agent set (repositories can choose a subset in .pragent.yml).
+_GRAPHS: Dict[Tuple[str, ...], object] = {tuple(a.name for a in enabled_agents()): app_graph}
+_GRAPHS_LOCK = threading.Lock()
+
+
+def graph_for(cfg: RepoConfig):
+    agents = enabled_agents(cfg.agents)
+    key = tuple(a.name for a in agents)
+    with _GRAPHS_LOCK:
+        if key not in _GRAPHS:
+            _GRAPHS[key] = build_graph(agents)
+        return _GRAPHS[key]
+
+
+def load_repo_config(payload: dict) -> RepoConfig:
+    """Loads .pragent.yml for the PR's repository. Any failure falls back to defaults."""
+    try:
+        return parse_config(fetch_repo_config_text(payload))
+    except Exception as e:
+        logger.warning("Could not load .pragent.yml, using defaults: %s", e)
+        return RepoConfig()
+
 
 def run_pr_review(payload: dict) -> dict:
     """Entry point to trigger the LangGraph workflow with the full webhook payload."""
     started = time.time()
     USAGE.reset()
+    cfg = load_repo_config(payload)
     initial_state = {
         "payload": payload,
         "pr_data": payload.get("pull_request", {}),
+        "repo_config": cfg.to_dict(),
         "findings": [],
         "agent_errors": [],
     }
-    result = app_graph.invoke(initial_state)
+    result = graph_for(cfg).invoke(initial_state)
     result["elapsed_seconds"] = round(time.time() - started, 1)
     result["usage"] = USAGE.snapshot()
     logger.info("Review finished in %ss.", result['elapsed_seconds'])
@@ -619,19 +730,22 @@ def run_review_offline(
     related_context: str = "",
     grounding: bool = True,
     validate: Optional[bool] = None,
+    repo_config: Optional[RepoConfig] = None,
 ) -> dict:
     """Runs the full multi-agent graph on already-loaded files (evaluation harness).
 
     No GitHub access and no database writes. `files` use the same shape as fetch_pr_files:
     [{"filename", "status", "patch", "content"}]. Set grounding=False for the ablation that
     withholds Ruff/ESLint/Semgrep output from the agents. Set validate=False to disable
-    diff-line / confidence filtering.
+    diff-line / confidence filtering. `repo_config` simulates a repository's .pragent.yml.
     """
     started = time.time()
     USAGE.reset()
+    cfg = repo_config or RepoConfig()
     state_in = {
         "payload": {},
         "pr_data": {},
+        "repo_config": cfg.to_dict(),
         "files": [dict(f) for f in files],
         "related_context": related_context,
         "offline": True,
@@ -641,7 +755,7 @@ def run_review_offline(
     }
     if validate is not None:
         state_in["validate"] = validate
-    result = app_graph.invoke(state_in)
+    result = graph_for(cfg).invoke(state_in)
     result["elapsed_seconds"] = round(time.time() - started, 2)
     result["usage"] = USAGE.snapshot()
     return result

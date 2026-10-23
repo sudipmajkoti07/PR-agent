@@ -1,6 +1,6 @@
 import os
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Iterable, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -40,10 +40,18 @@ AGENTS = [
 ]
 
 
-def enabled_agents():
-    """Agents to run. Override with ENABLED_AGENTS=code_quality,security (comma separated)."""
+def enabled_agents(repo_agents: Optional[Iterable[str]] = None):
+    """Agents to run. Override with ENABLED_AGENTS=code_quality,security (comma separated).
+
+    `repo_agents` (from a repository's .pragent.yml) further restricts the server-wide set; it can
+    never enable an agent the server has disabled. None = no repository restriction.
+    """
     raw = os.getenv("ENABLED_AGENTS")
-    if not raw:
-        return list(AGENTS)
-    wanted = {n.strip() for n in raw.split(",") if n.strip()}
-    return [a for a in AGENTS if a.name in wanted]
+    agents = list(AGENTS)
+    if raw:
+        wanted = {n.strip() for n in raw.split(",") if n.strip()}
+        agents = [a for a in agents if a.name in wanted]
+    if repo_agents is not None:
+        repo_set = set(repo_agents)
+        agents = [a for a in agents if a.name in repo_set]
+    return agents

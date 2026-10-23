@@ -28,6 +28,25 @@ def _sign(body: bytes, secret: str = "test-secret-123") -> str:
     return "sha256=" + sig.hexdigest()
 
 
+_dumps = json.dumps
+
+
+class _SigningClient:
+    """TestClient wrapper that signs `json=` bodies like GitHub does."""
+
+    def __init__(self, client):
+        self._client = client
+
+    def post(self, url, json=None, headers=None, **kwargs):
+        if json is None:
+            return self._client.post(url, headers=headers, **kwargs)
+        body = _dumps(json).encode("utf-8")
+        headers = dict(headers or {})
+        headers["Content-Type"] = "application/json"
+        headers["X-Hub-Signature-256"] = _sign(body)
+        return self._client.post(url, content=body, headers=headers, **kwargs)
+
+
 def _pr_payload(action="opened", pr_number=42, repo="test/repo", sha="abc1234567890",
                 merged=False):
     """Build a minimal PR webhook payload."""
@@ -86,8 +105,8 @@ class TestWebhookEndpoint:
         monkeypatch.setenv("INLINE_WORKER", "false")
         # Patch SessionLocal to None so the webhook falls back to background_tasks
         monkeypatch.setattr("app.main.SessionLocal", None)
-        # Disable webhook secret check for most tests
-        monkeypatch.setattr("app.main.GITHUB_WEBHOOK_SECRET", "")
+        # Signatures are always required; requests in these tests are signed by _SigningClient
+        monkeypatch.setattr("app.main.GITHUB_WEBHOOK_SECRET", "test-secret-123")
         # Patch the background review to just record the call
         self.bg_calls = []
         monkeypatch.setattr(
@@ -95,7 +114,7 @@ class TestWebhookEndpoint:
             lambda payload: self.bg_calls.append(payload),
         )
         from app.main import app
-        return TestClient(app)
+        return _SigningClient(TestClient(app))
 
     def test_pr_opened_accepted(self, client):
         payload = _pr_payload(action="opened")
@@ -199,6 +218,17 @@ class TestWebhookEndpoint:
         )
         assert resp.status_code == 200
         assert resp.json()["status"] == "accepted"
+
+    def test_missing_secret_rejects_everything(self, client, monkeypatch):
+        """Without GITHUB_WEBHOOK_SECRET the endpoint must not accept any request, signed or not."""
+        monkeypatch.setattr("app.main.GITHUB_WEBHOOK_SECRET", "")
+        resp = client.post(
+            "/webhook",
+            json=_pr_payload(action="opened"),
+            headers={"X-GitHub-Event": "pull_request"},
+        )
+        assert resp.status_code == 503
+        assert self.bg_calls == []
 
 
 class TestHealthEndpoint:

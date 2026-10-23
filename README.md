@@ -57,6 +57,14 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   - Severity capping: speculative findings without tool evidence are capped at `medium`.
 - **Pluggable agents** — agents are declared in `app/agents/registry.py`; add an `AgentSpec` to add an agent, or set `ENABLED_AGENTS` to run a subset.
 - **Fault-tolerant** — a failing agent or static tool never fails the whole review; problems are listed under "Review notes".
+- **Per-repository config** — an optional `.pragent.yml` in the repo root (read from the PR's *base* branch, so a PR can't weaken its own review):
+  ```yaml
+  agents: [code_quality, security]   # subset of server-enabled agents (default: all)
+  min_severity: low                  # hide findings below this level (default: info)
+  exclude: ["docs/**", "*.md"]       # glob patterns of files not to review
+  ```
+- **Partial-review warning** — if a PR is too large (more than 100 files, oversized files, or more than 8 LLM chunks), the summary comment lists exactly which files were not (fully) reviewed.
+- **Strict webhook auth** — every request must carry a valid `X-Hub-Signature-256`; if `GITHUB_WEBHOOK_SECRET` is unset, all requests are rejected (503).
 - **Idempotent on every push** (`synchronize`):
   - The summary is **one comment per PR, edited in place** (hidden HTML marker), showing the reviewed commit.
   - Inline comments are fingerprinted by file + the text of the flagged source line, so an issue already commented is **not re-posted**, even if its line number moved or the LLM re-worded it.

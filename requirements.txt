@@ -14,3 +14,4 @@ sqlalchemy==2.0.36
 psycopg2-binary==2.9.13
 psycopg[binary]==3.3.6
 alembic==1.20.0
+PyYAML>=6.0

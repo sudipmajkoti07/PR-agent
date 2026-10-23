@@ -127,6 +127,31 @@ def fetch_related_files(payload: dict, files: List[dict]) -> List[dict]:
     return result
 
 
+def fetch_repo_config_text(payload: dict) -> Optional[str]:
+    """Raw `.pragent.yml` from the PR's BASE branch (None if absent).
+
+    Reading from the base, not the head, means a pull request cannot weaken its own review by
+    editing the config in the same PR.
+    """
+    from app.repo_config import CONFIG_FILENAMES
+
+    repo, _ = _get_repo_and_pr(payload)
+    if not repo:
+        return None
+    base = payload.get("pull_request", {}).get("base", {})
+    ref = base.get("sha") or base.get("ref") or repo.default_branch
+    for name in CONFIG_FILENAMES:
+        try:
+            blob = repo.get_contents(name, ref=ref)
+        except GithubException as e:
+            if e.status == 404:
+                continue
+            raise
+        if not isinstance(blob, list) and blob.size <= MAX_FILE_BYTES:
+            return blob.decoded_content.decode("utf-8")
+    return None
+
+
 def post_pr_comment(payload: dict, comment_body: str):
     repo, pr = _get_repo_and_pr(payload)
     if not pr:
