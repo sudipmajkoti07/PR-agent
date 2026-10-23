@@ -62,6 +62,12 @@ Technology stack used by the PR Review Multi-Agent System.
 | **cryptography** | GitHub App JWT signing (App ID + private key) |
 | **Regex-based secret redaction** | Detects and redacts API keys, passwords, private keys, and database URLs before storage or LLM use |
 
+## Configuration & Parsing
+
+| Technology | Purpose |
+|-----------|---------|
+| **PyYAML** | Safe parsing of repository `.pragent.yml` configuration |
+
 ## Testing
 
 | Technology | Purpose |
@@ -84,5 +90,5 @@ pydantic==2.13.5          python-dotenv==1.0.1          httpx==0.28.1
 ruff==0.16.8              semgrep==1.177.0
 PyGithub==2.10.0          cryptography==50.0.1
 sqlalchemy==2.0.36        psycopg2-binary==2.9.13       psycopg[binary]==3.3.6
-alembic==1.20.0
+alembic==1.20.0           PyYAML>=6.0
 ```

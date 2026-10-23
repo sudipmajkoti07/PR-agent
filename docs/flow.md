@@ -38,7 +38,9 @@ GitHub webhook ─→ POST /webhook ─→ verify HMAC ─→ enqueue job (Postg
 ### 1. Webhook Receipt (`app/main.py`)
 
 - **GitHub** sends an HTTP POST on `pull_request` events: `opened`, `synchronize`, `reopened`, or `closed` with `merged: true`.
-- **FastAPI** verifies the `X-Hub-Signature-256` HMAC.
+- **FastAPI** enforces strict HMAC verification:
+  - If `GITHUB_WEBHOOK_SECRET` is not configured, requests are rejected with **HTTP 503** ("Webhook secret not configured") so the server never accepts unsigned traffic.
+  - Verifies the `X-Hub-Signature-256` HMAC against the raw payload. Requests with invalid signatures are rejected with **HTTP 403**.
 - Ignores other events/actions (including PRs closed without merging).
 - If a database is configured, the payload is enqueued into the `review_jobs` table and the endpoint returns `accepted` immediately.
 - If no database is available, the review runs in-process as a `BackgroundTask` (fallback mode).
@@ -66,11 +68,22 @@ Before running the LangGraph workflow, two idempotency checks are performed:
 
 ### 5. LangGraph Workflow (`app/agents/orchestrator.py`)
 
+Before executing the graph, repository-level configuration is loaded:
+- **Per-repository config** (`app/repo_config.py`): Attempts to fetch `.pragent.yml` (or `.pragent.yaml`) from the PR's **base** branch via GitHub API (`fetch_repo_config_text`). Reading from the base branch prevents a PR from weakening its own review rules.
+  - Supports: `agents` (subset of server-enabled agents), `min_severity` (hide findings below this level), and `exclude` (glob patterns of files not to review).
+  - Malformed files or missing configs fall back to server defaults without failing the review.
+- Dynamic graph compilation caches a compiled LangGraph workflow matching the active agent subset.
+
 The graph has four sequential stages with a parallel fan-out/fan-in in the middle:
 
 #### 5a. `fetch_code`
 - Fetches changed files (diff patch + full content at head commit) via PyGithub.
+- Applies repository `exclude` glob patterns from `.pragent.yml` (e.g., `["docs/**", "*.md"]`), filtering out matching files and recording informational notes for the summary.
 - Skips lock files, binaries, and minified files.
+- **Coverage bounds & partial review tracking**:
+  - If the PR modifies more than 100 files (`MAX_FILES`), only the first 100 files are fetched, and a coverage warning is recorded.
+  - Files exceeding 40K characters are truncated to the first 40K characters and flagged in coverage warnings.
+  - Chunks exceeding the 8-chunk limit (`MAX_CHUNKS`) are skipped and flagged in coverage warnings.
 - **Redacts secrets** (API keys, passwords, private keys) before any storage or LLM use.
 - Stores files in PostgreSQL.
 - Loads **imported/related files** as context (Python `import` and JS `require`/`import` resolution via `app/agents/context.py`).
@@ -82,7 +95,7 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 - Results are stored in PostgreSQL and passed to the agents.
 
 #### 5c. Parallel Agents (fan-out)
-- Three agents — `code_quality`, `bug_logic`, `security` — run in parallel.
+- Configured agents (subset of `code_quality`, `bug_logic`, `security`) run in parallel.
 - Each agent receives its relevant static tool output + code chunks and returns structured findings via OpenAI function calling (`AgentFindings` schema).
 - Each chunk runs in a thread pool (max 4 concurrent per agent).
 - The `bug_logic` agent additionally receives surrounding file context (imported files).
@@ -95,13 +108,17 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 3. **Deterministic de-duplication** (`orchestrator.py:_dedupe`): same file + line + same category or similar wording (SequenceMatcher > 0.55) → merge into one; the best finding (by `rank_key`: tool evidence > category priority > severity > confidence) survives.
 4. **LLM reconciliation** (`orchestrator.py:_llm_reconcile`): the top 60 findings are sent to the LLM to merge duplicates, resolve conflicts, assign final severity, and write an overall summary.
 5. **Severity rules** (`findings.py:apply_severity_rules`): agreement boost (2+ agents → +0.1 confidence, +1 severity level), severity capping (low confidence without tool evidence → capped at medium).
-6. **Anchor to diff lines** (`diff_utils.py:snap_line`): each finding is snapped to the nearest valid diff line (±3 lines tolerance) for inline commenting.
+6. **Per-repo minimum severity filtering**: drops any findings below `min_severity` set in `.pragent.yml` (default `info`), adding an informational note to the summary.
+7. **Anchor to diff lines** (`diff_utils.py:snap_line`): each finding is snapped to the nearest valid diff line (±3 lines tolerance) for inline commenting.
 
 ### 6. GitHub Posting (`app/github_integration.py`)
 
 - Authenticates as the GitHub App (App ID + private key → installation token).
 - **Inline comments**: groups findings by (file, line), posts as one PR review using `create_review`. Each comment carries a hidden fingerprint (`<!-- pr-agent:fp=... -->`) based on the source line text, so the same issue is never re-posted even if its line number shifts.
-- **Summary comment**: creates or **edits in place** a single comment per PR (identified by a hidden `<!-- pr-agent:summary:review -->` marker) with a findings table, severity counts, and review notes.
+- **Summary comment**: creates or **edits in place** a single comment per PR (identified by a hidden `<!-- pr-agent:summary:review -->` marker) containing:
+  - An eye-catching `> ⚠️ **Partial review**` callout whenever files or chunks were truncated or omitted due to size limits.
+  - A findings table broken down by severity.
+  - Review notes (including static analysis tool issues, excluded files / applied `.pragent.yml` options, and agent errors).
 - If inline posting fails (e.g. line not in the diff), the summary is still posted.
 
 ### 7. Persistence (`app/db_service.py`)
@@ -113,11 +130,13 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 
 | Scenario | Behaviour |
 |----------|-----------|
+| Webhook secret not configured | Rejected immediately with HTTP 503; error logged |
+| Invalid/missing `.pragent.yml` | Logged as warning; review continues using server defaults |
 | An agent chunk fails | Error logged; other chunks and agents continue; noted in "Review notes" |
 | A static tool crashes | Caught; other tools run; noted in "Review notes" |
 | LLM reconciliation fails | Falls back to the deterministic de-duplication result |
 | Database not configured | Reviews still run and are posted to GitHub (nothing is persisted) |
-| PR too large | Capped at 100 files, 200 KB/file, 8 chunks/agent; excess is truncated |
+| PR too large / file too large | Capped at 100 files, 40K chars/file, 8 chunks/agent; partial review banner explicitly lists all skipped and truncated files in the summary comment |
 | Worker crash during a job | Job re-queued automatically after `JOB_TIMEOUT_SECONDS`; up to `JOB_MAX_ATTEMPTS` retries |
 | Newer push arrives mid-review | Stale result discarded; queued jobs for the old commit are superseded |
 | Inline comment posting fails | Summary comment is still posted |

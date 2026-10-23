@@ -89,12 +89,13 @@ app/
     registry.py          AgentSpec definitions + ENABLED_AGENTS
     tools.py             Ruff / ESLint / Semgrep runners
     context.py           Resolves imported files (Python/JS) for extra context
-  github_integration.py  PyGithub: fetch files, post review/comments, idempotent upsert
+  github_integration.py  PyGithub: fetch files, repo config, post review/comments, idempotent upsert
   diff_utils.py          Diff hunk parsing, line mapping, snap-to-diff for inline comments
   findings.py            Validation, tool-ref verification, confidence filtering, severity rules
   security.py            Regex-based secret redaction
   schemas.py             Pydantic models (Finding, AgentFindings, ReconciledReview)
   models.py              SQLAlchemy tables (PullRequest, PRReview, ReviewFinding, PRFile, StaticAnalysisResult, ReviewJob)
+  repo_config.py         Per-repo config parser (.pragent.yml: agents, min_severity, exclude)
   db_service.py          Database read/write helpers
   database.py            Engine / session setup
   logging_config.py      Stdout logging setup (text / JSON format)
