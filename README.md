@@ -8,9 +8,9 @@ PR Agent is a **GitHub App** that listens to `pull_request` webhooks (`opened`, 
 
 | Agent | Focus | Static Tools |
 |-------|-------|-------------|
-| `code_quality` | Style, readability, maintainability, duplication | Ruff, ESLint |
-| `bug_logic` | Bugs, edge cases, error handling (also gets imported/related files as context) | Ruff, ESLint, Semgrep |
-| `security` | Vulnerabilities, injection, hard-coded secrets, authn/authz | Semgrep |
+| `code_quality` | Maintainability, complexity, resource management, duplication, dead code, naming (skips trivial formatting/import-order nitpicks) | Ruff, ESLint |
+| `bug_logic` | Bugs, logic errors, off-by-one, null/None dereference, unclosed resources, unhandled exceptions/rejections, race conditions/thread-safety, type/division bugs, broken callers/contracts against related files | Ruff, ESLint, Semgrep |
+| `security` | Vulnerabilities, injection, hard-coded secrets, unsafe deserialization, authn/authz | Semgrep |
 
 An orchestrator node then de-duplicates findings, resolves conflicts, assigns final severity (`critical` > `high` > `medium` > `low` > `info`), and posts **inline comments** on changed lines (one PR review) plus a **summary comment** with a findings table that is edited in place on every push. Everything is stored in PostgreSQL and viewable in a built-in dashboard.
 
@@ -58,7 +58,8 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   - Agreement boost: findings flagged by 2+ specialist agents gain confidence (+0.1) and are raised one severity level.
   - Severity capping: speculative findings without tool evidence are capped at `medium`.
   - Inline comment cap: caps inline review comments at `MAX_INLINE_COMMENTS` (default 15, highest severity first); overflow stays in the summary table.
-- **Pluggable agents** — agents are declared in `app/agents/registry.py`; add an `AgentSpec` to add an agent, or set `ENABLED_AGENTS` to run a subset.
+- **Pluggable agents** — agents are declared in `app/agents/registry.py`; add an `AgentSpec` to add an agent, or set `ENABLED_AGENTS` to run a subset. Agent prompts explicitly suppress trivial nitpicks (e.g., import ordering or purely stylistic preferences) to keep feedback high-signal.
+- **Static analysis grounding** (`app/agents/tools.py`) — runs **Ruff** (`--ignore=I001` for Python), **ESLint 9** (for `.js/.jsx/.mjs/.cjs/.ts/.tsx` via local `eslint` binary or `npx --yes eslint@9`), and **Semgrep** (`--config=auto --metrics=off`) in parallel.
 - **Fault-tolerant** — a failing agent or static tool never fails the whole review; problems are listed under "Review notes".
 - **Per-repository config** — an optional `.pragent.yml` in the repo root (read from the PR's *base* branch, so a PR can't weaken its own review):
   ```yaml
@@ -74,23 +75,24 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   - A commit that already has a posted review is skipped (webhook redelivery, `reopened` without new commits).
   - Queued jobs for the same PR are **superseded** by a newer push, and a review that finishes after the PR head moved on is not posted.
 - **Post-merge reviews** — a merged PR (`closed` + `merged: true`) gets a full review with a "Post-merge review" prefix.
+- **Built-in dashboard** — `/dashboard` displays review history (filterable by `repo` and `status`) along with a live **Job Queue Status** table showing recent background jobs, attempt counts, and errors; `/dashboard/review/{id}` shows ordered findings and the posted summary.
 - **Structured logging** — stdout event stream (`LOG_LEVEL`, `LOG_FORMAT=text|json`).
 - **Database migrations** — schema changes run as a one-off admin process with Alembic (`alembic upgrade head`), never at app startup.
-- **Evaluation harness** — benchmarks the multi-agent system against a single-prompt baseline on labelled PRs (recall, precision, duplication, line accuracy, latency, cost): see [`eval/README.md`](eval/README.md).
+- **Evaluation harness** — benchmarks the multi-agent system against a single-prompt baseline and a no-grounding ablation on labelled PRs with cross-file `related_context` (recall, human-judged precision, duplication, line accuracy, latency, cost, peer inter-annotator agreement, and error analysis): see [`eval/README.md`](eval/README.md).
 
 ## Project Structure
 
 ```
 app/
   main.py                FastAPI app: /webhook, /health, /reviews, lifespan (inline worker)
-  dashboard.py           HTML dashboard: /dashboard, /dashboard/review/{id}
+  dashboard.py           HTML dashboard: /dashboard (filters + job queue), /dashboard/review/{id}
   review_service.py      Runs one review: agents → post to GitHub → store
   worker.py              Worker process: `python -m app.worker`
   job_queue.py           Database-backed job queue (enqueue / claim / retry / recover / supersede)
   agents/
     orchestrator.py      LangGraph workflow (fetch → static analysis → agents → orchestrator)
     registry.py          AgentSpec definitions + ENABLED_AGENTS
-    tools.py             Ruff / ESLint / Semgrep runners
+    tools.py             Ruff / ESLint (JS & TS) / Semgrep runners
     context.py           Resolves imported files (Python/JS) for extra context
   github_integration.py  PyGithub: fetch files, repo config, post review/comments, idempotent upsert
   diff_utils.py          Diff hunk parsing, line mapping, snap-to-diff for inline comments
@@ -99,7 +101,7 @@ app/
   schemas.py             Pydantic models (Finding, AgentFindings, ReconciledReview)
   models.py              SQLAlchemy tables (PullRequest, PRReview, ReviewFinding, PRFile, StaticAnalysisResult, ReviewJob)
   repo_config.py         Per-repo config parser (.pragent.yml: agents, min_severity, exclude)
-  db_service.py          Database read/write helpers
+  db_service.py          Database read/write helpers (reviews, findings, jobs, files, static results)
   database.py            Engine / session setup
   logging_config.py      Stdout logging setup (text / JSON format)
 alembic/                 Database migrations (admin process)
@@ -107,14 +109,14 @@ Procfile                 release (migrate) / web / worker process types
 docs/                    Flow, requirements, tech stack, proposal
 eval/                    Evaluation harness (see eval/README.md)
   baseline.py            Single-prompt baseline reviewer
-  dataset.py             Dataset loader for eval
+  dataset.py             Dataset loader for eval (ground truth, peer labels, PR snapshots)
   fetch_pr.py            Fetches real PRs into the dataset
   make_sample.py         Creates synthetic smoke-test PRs
   run_eval.py            Main eval runner (run / validate / report)
   judging.py             LLM-assisted judging helpers
-  metrics.py             Precision, recall, duplication, line accuracy, latency, cost
-  dataset/               Ground-truth labels and PR snapshots
-tests/                   Offline tests (`pytest tests/`)
+  metrics.py             Precision, recall, duplication, line accuracy, latency, cost, peer agreement
+  dataset/               Ground-truth labels, peer labels, and PR snapshots (with related_context)
+tests/                   Offline unit tests (`pytest tests/`)
 ```
 
 ## Setup Instructions
@@ -223,7 +225,7 @@ pytest tests/test_findings.py -v
 | `POST` | `/webhook` | GitHub webhook receiver (HMAC-verified) |
 | `GET` | `/health` | Health check + database connectivity status |
 | `GET` | `/reviews?limit=20` | Recent reviews (JSON) |
-| `GET` | `/dashboard` | Review history (HTML) |
+| `GET` | `/dashboard` | Review history & job queue status (HTML; supports `?repo=`, `?status=`, `?limit=`) |
 | `GET` | `/dashboard/review/{id}` | Findings and summary of a single review |
 
 ## Documentation

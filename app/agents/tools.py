@@ -8,7 +8,7 @@ TIMEOUT = 180
 
 ESLINT_CONFIG = """export default [
   {
-    files: ["**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"],
+    files: ["**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.tsx"],
     languageOptions: { ecmaVersion: "latest", sourceType: "module" },
     rules: {
       "no-unused-vars": "warn", "eqeqeq": "warn", "no-eval": "error",
@@ -22,7 +22,7 @@ ESLINT_CONFIG = """export default [
 ];
 """
 
-JS_EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs")
+JS_EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx")
 
 
 def _run(cmd: list, cwd: str) -> subprocess.CompletedProcess:
@@ -46,7 +46,7 @@ def run_ruff(directory_path: str) -> str:
         if not has_files(directory_path, (".py",)):
             return "No Python files to check."
         result = _run(
-            [sys.executable, "-m", "ruff", "check", "--output-format=concise", "--no-cache", "."],
+            [sys.executable, "-m", "ruff", "check", "--output-format=concise", "--no-cache", "--ignore=I001", "."],
             directory_path,
         )
         out = (result.stdout or "").strip()
@@ -62,12 +62,18 @@ def run_eslint(directory_path: str) -> str:
     try:
         if not has_files(directory_path, JS_EXTENSIONS):
             return "No JavaScript files to check."
+        eslint_bin = shutil.which("eslint") or shutil.which("eslint.cmd")
         npx = shutil.which("npx") or shutil.which("npx.cmd")
-        if not npx:
+        if not eslint_bin and not npx:
             return "ESLint not available (Node/npx not installed) - skipped."
         with open(os.path.join(directory_path, "eslint.config.mjs"), "w", encoding="utf-8") as f:
             f.write(ESLINT_CONFIG)
-        result = _run([npx, "--yes", "eslint@9", "--no-warn-ignored", "-f", "json", "."], directory_path)
+        cmd = (
+            [eslint_bin, "--no-warn-ignored", "-f", "json", "."]
+            if eslint_bin
+            else [npx, "--yes", "eslint@9", "--no-warn-ignored", "-f", "json", "."]
+        )
+        result = _run(cmd, directory_path)
         try:
             data = json.loads(result.stdout or "[]")
         except json.JSONDecodeError:
@@ -88,7 +94,7 @@ def run_semgrep(directory_path: str) -> str:
         exe = shutil.which("semgrep")
         if not exe:
             return "Semgrep not available in this environment (skipped)."
-        result = _run([exe, "scan", "--config=auto", "--json", "--quiet", "."], directory_path)
+        result = _run([exe, "scan", "--config=auto", "--metrics=off", "--json", "--quiet", "."], directory_path)
         try:
             data = json.loads(result.stdout or "{}")
         except json.JSONDecodeError:

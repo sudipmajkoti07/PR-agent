@@ -90,15 +90,15 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 - Splits the code into **chunks** (max 40K chars each, max 8 chunks per agent).
 
 #### 5b. `static_analysis`
-- Runs **Ruff** (Python), **ESLint** (JavaScript, via `npx eslint@9` with a built-in ruleset), and **Semgrep** (`--config=auto`) in parallel on a temporary copy of the files.
+- Runs **Ruff** (Python, `--output-format=concise --no-cache --ignore=I001` to ignore trivial import-order nitpicks), **ESLint 9** (JavaScript/TypeScript `.js/.jsx/.mjs/.cjs/.ts/.tsx`, via local `eslint` binary or `npx --yes eslint@9` with a built-in ruleset), and **Semgrep** (`--config=auto --metrics=off`) in parallel on a temporary copy of the files.
 - Each tool runs in its own thread; a crash in one tool never stops the others.
 - Results are stored in PostgreSQL and passed to the agents.
 
 #### 5c. Parallel Agents (fan-out)
 - Configured agents (subset of `code_quality`, `bug_logic`, `security`) run in parallel.
-- Each agent receives its relevant static tool output + code chunks and returns structured findings via OpenAI function calling (`AgentFindings` schema).
+- Each agent receives its relevant static tool output + code chunks and returns structured findings via OpenAI function calling (`AgentFindings` schema). Prompts instruct agents to skip trivial nitpicks (e.g., import ordering, minor formatting, purely stylistic preferences) and focus on actionable issues.
 - Each chunk runs in a thread pool (max 4 concurrent per agent).
-- The `bug_logic` agent additionally receives surrounding file context (imported files).
+- The `bug_logic` agent additionally receives surrounding file context (imported files) to detect broken callers or cross-file contract violations.
 - A failing chunk or agent is reported under "Review notes" — other agents continue.
 - Each finding includes: `file`, `line`, `severity`, `category`, `message`, `suggestion`, `tool_ref`, `confidence`.
 
@@ -124,7 +124,7 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 ### 7. Persistence (`app/db_service.py`)
 
 - Review, findings, PR metadata, changed files, and static analysis output are saved to PostgreSQL.
-- Viewable at `/dashboard` (review history) and `/dashboard/review/{id}` (findings detail).
+- Viewable at `/dashboard` (review history with `repo` and `status` filters, plus a **Job Queue Status** table showing recent background jobs, attempts, and errors) and `/dashboard/review/{id}` (findings detail and posted summary).
 
 ## Error Handling
 

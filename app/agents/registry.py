@@ -18,14 +18,14 @@ AGENTS = [
     AgentSpec(
         name="code_quality",
         role="senior code quality reviewer",
-        focus="style, readability, maintainability, complexity, naming, duplication, dead code",
+        focus="maintainability, complexity, resource management, duplication, dead code, naming; ignore trivial formatting or import-order nitpicks",
         tools=("ruff", "eslint"),
         default_category="quality",
     ),
     AgentSpec(
         name="bug_logic",
         role="senior bug and logic reviewer",
-        focus="bugs, logic errors, edge cases, error handling, race conditions, broken callers/contracts",
+        focus="bugs, logic errors, off-by-one, null/None dereference, unclosed resources, unhandled exceptions/rejections, race conditions/thread-safety, type/division bugs, broken callers/contracts against related files",
         tools=("ruff", "eslint", "semgrep"),
         use_related_context=True,
         default_category="bug",

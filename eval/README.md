@@ -32,6 +32,23 @@ python -m eval.run_eval report --run-dir eval/results/<timestamp>
 
 `python -m eval.make_sample` creates two **synthetic** smoke-test PRs (`sample_*`) so you can try the harness
 before real PRs exist. Remove them with `python -m eval.make_sample --remove` before the real run.
+PR snapshots in `eval/dataset/prs/*.json` can also include `related_context` (imported/surrounding files) so the `bug_logic` agent receives the same cross-file context offline as in production.
+
+## Latest Benchmark Results ([`eval/results/20261022-185035/report.md`](results/20261022-185035/report.md))
+
+35 ground-truth issues across 7 PRs (3 repetitions per PR = 21 runs per system):
+
+| Metric | `baseline` | `multi_agent` | `multi_agent_no_grounding` |
+|--------|------------|---------------|----------------------------|
+| **Recall (all categories)** | 47.6% | **70.5%** | 66.7% |
+| Recall (`quality` / `bug` / `security`) | 50.0% / 50.0% / 45.6% | **83.3% / 56.7% / 73.7%** | 66.7% / 56.7% / 71.9% |
+| **Precision (human judged)** | 90.0% | **96.8%** | 96.3% |
+| Duplication rate | 1.4% | **4.0%** | 2.2% |
+| Line accuracy (exact / within ±3 lines) | 100.0% / 100.0% | **100.0% / 100.0%** | 100.0% / 100.0% |
+| Median latency (PRs < 500 lines) | 4.6 s | **28.0 s** | 24.8 s |
+| Mean cost per review (est. USD) | \$0.0002 | **\$0.0018** | \$0.0017 |
+| Proposal success criteria | — | **5 / 5 PASS** | — |
+| Inter-annotator peer agreement (5 PRs) | Location F1: **98.1%**, Category agreement: **80.8%** | | |
 
 ## Output (`eval/results/<timestamp>/`)
 

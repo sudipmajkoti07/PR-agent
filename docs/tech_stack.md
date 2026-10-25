@@ -30,9 +30,9 @@ Technology stack used by the PR Review Multi-Agent System.
 
 | Tool | Languages | Notes |
 |------|----------|-------|
-| **Ruff** | Python | Fast Python linter, run via `python -m ruff` |
-| **ESLint 9** | JavaScript | Via `npx --yes eslint@9` with a built-in ruleset; skipped if Node/npx is unavailable |
-| **Semgrep** | Python, JS, and more | `--config=auto` (needs network access); skipped if not installed |
+| **Ruff** | Python | Fast Python linter, run via `python -m ruff check --output-format=concise --no-cache --ignore=I001` |
+| **ESLint 9** | JavaScript / TypeScript | Checks `.js/.jsx/.mjs/.cjs/.ts/.tsx` via local `eslint` binary or `npx --yes eslint@9` with a built-in ruleset; skipped if Node/npx is unavailable |
+| **Semgrep** | Python, JS, and more | `semgrep scan --config=auto --metrics=off` (needs network access); skipped if not installed |
 
 ## Database & Persistence
 
@@ -68,11 +68,12 @@ Technology stack used by the PR Review Multi-Agent System.
 |-----------|---------|
 | **PyYAML** | Safe parsing of repository `.pragent.yml` configuration |
 
-## Testing
+## Testing & Evaluation
 
 | Technology | Purpose |
 |-----------|---------|
 | **pytest** | Test runner for offline unit tests (`tests/`) |
+| **matplotlib** | Generates evaluation comparison charts (`eval/results/<run>/comparison.png`) |
 
 ## Deployment
 

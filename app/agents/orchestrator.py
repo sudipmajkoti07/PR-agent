@@ -363,6 +363,7 @@ def _agent_prompt(spec: AgentSpec, state: AgentState, chunk: str) -> str:
         f"Your ONLY focus: {spec.focus}.\n\n"
         "Rules:\n"
         "- Report only real, actionable issues in the code changed by this PR.\n"
+        "- Skip trivial nitpicks (e.g. import ordering, minor formatting, or purely stylistic preferences).\n"
         "- `file` must be the exact path shown. `line` must be a line number of the NEW file "
         "(use the line numbers shown); prefer lines that are part of the diff.\n"
         "- Ground findings in the static analysis results when possible and set `tool_ref` "

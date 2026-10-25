@@ -23,12 +23,12 @@ Manual code review is time-consuming. Single-prompt AI reviewers tend to produce
 ### Code Analysis
 4. **Code Fetching & Exclusions** — Changed files (diff + full content at head commit), skipping lock files, binaries, and minified files. Honors repository `exclude` glob patterns from `.pragent.yml`. PRs capped at 100 files, 200 KB per file.
 5. **Related File Context** — Imported files (Python `import`, JS `require`/`import`) resolved from the repo tree and loaded as surrounding context for the bug/logic agent.
-6. **Static Analysis Grounding** — Ruff (Python), ESLint 9 (JavaScript, built-in ruleset, via `npx`), and Semgrep (`--config=auto`) run in parallel. Results are fed to agents; findings can cite the rule via `tool_ref`.
+6. **Static Analysis Grounding** — Ruff (Python, `--ignore=I001`), ESLint 9 (JavaScript/TypeScript `.js/.jsx/.mjs/.cjs/.ts/.tsx`, built-in ruleset, via local `eslint` binary or `npx`), and Semgrep (`--config=auto --metrics=off`) run in parallel. Results are fed to agents; findings can cite the rule via `tool_ref`.
 7. **Secret Redaction** — Regex-based detection and redaction of API keys, passwords, private keys, and database URLs before any storage or LLM use.
 8. **Per-Repository Configuration (`.pragent.yml`)** — Read from the PR's *base* branch so pull requests cannot weaken their own review rules. Supports choosing a subset of `agents`, a `min_severity` threshold, and file `exclude` patterns. Safely falls back to defaults on parse errors.
 
 ### Multi-Agent Review
-9. **Parallel Specialist Agents** — `code_quality`, `bug_logic`, `security` run in parallel via LangGraph fan-out. Each produces structured findings (file, line, severity, category, message, suggestion, tool_ref, confidence).
+9. **Parallel Specialist Agents** — `code_quality` (maintainability, complexity, resource management, duplication, dead code, naming), `bug_logic` (bugs, logic errors, off-by-one, null/None dereference, unclosed resources, unhandled exceptions/rejections, race conditions, type/division bugs, broken contracts against related files), and `security` (vulnerabilities, injection, secrets, unsafe deserialization, authn/authz) run in parallel via LangGraph fan-out. Prompts explicitly suppress trivial formatting/import-order nitpicks. Each produces structured findings (file, line, severity, category, message, suggestion, tool_ref, confidence).
 10. **Pluggable Agent Registry** — Agents declared in `app/agents/registry.py` via `AgentSpec`. Add a new agent by adding an `AgentSpec`, set `ENABLED_AGENTS` on the server, or restrict agents per repository via `.pragent.yml`.
 11. **Large-PR Chunking & Partial-Review Warnings** — Code is split into chunks (max 40K chars each, max 8 per agent) to fit LLM context windows. When files or chunks exceed capacity (>100 files, >40K chars/file, or >8 chunks), the summary comment prominently flags a partial review notice listing all skipped or truncated files.
 12. **Fault Tolerance** — A failing agent chunk or static tool never fails the whole review; errors are reported under "Review notes" in the summary.
@@ -53,11 +53,11 @@ Manual code review is time-consuming. Single-prompt AI reviewers tend to produce
 21. **Graceful Shutdown** — On `SIGTERM`/`SIGINT`, the worker finishes the current job then exits.
 22. **Flexible Deployment** — Inline worker (single service) or separate web + worker processes. Procfile for Heroku-style platforms.
 23. **Database Persistence** — PostgreSQL stores PRs, reviews, findings, changed files, and static analysis output. Schema migrations via Alembic.
-24. **Dashboard** — `/dashboard` lists review history; `/dashboard/review/{id}` shows findings and the posted summary. JSON endpoints: `/reviews`, `/health`.
+24. **Dashboard** — `/dashboard` lists review history (filterable by `repo` and `status`) and displays a **Job Queue Status** table for monitoring background review jobs, attempts, and errors; `/dashboard/review/{id}` shows findings and the posted summary. JSON endpoints: `/reviews`, `/health`.
 25. **Structured Logging** — Stdout event stream with `LOG_LEVEL` and `LOG_FORMAT=text|json`.
 
 ### Evaluation
-26. **Evaluation Harness** — `eval/` benchmarks the multi-agent system against a single-prompt baseline and an optional no-grounding ablation on a fixed, hand-labelled PR set. Measures recall, precision (automatic + human-judged), duplication, line accuracy, latency, cost, inter-annotator peer agreement (`peer_ground_truth.csv`), and false-positive/miss error analysis.
+26. **Evaluation Harness** — `eval/` benchmarks the multi-agent system against a single-prompt baseline and an optional no-grounding ablation on a fixed, hand-labelled PR set (with cross-file `related_context` snapshots). Measures recall, precision (automatic + human-judged), duplication, line accuracy, latency, cost, inter-annotator peer agreement (`peer_ground_truth.csv`), and false-positive/miss error analysis.
 
 ## Future Enhancements
 * Resolving/minimizing outdated inline comments automatically (needs the GraphQL API); today GitHub marks them outdated when the code changes.

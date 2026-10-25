@@ -1,11 +1,12 @@
 import html
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.db_service import (
-    get_recent_reviews, get_review, get_findings_for_review, count_findings_by_review,
+    get_recent_reviews, get_recent_jobs, get_review, get_findings_for_review, count_findings_by_review,
 )
 from app.schemas import SEVERITY_ORDER, SEVERITY_ICON
 
@@ -32,6 +33,9 @@ margin-right:4px;border:1px solid var(--line)}
 .mut{color:var(--mut)}code{background:#0d1328;padding:2px 6px;border-radius:6px;font-size:13px}
 .back{display:inline-block;margin-bottom:18px}.sec{margin:26px 0 12px;font-size:18px}
 .summary{white-space:pre-wrap;padding:18px;line-height:1.55;font-size:14px}
+.filters{display:flex;gap:10px;margin-bottom:18px;flex-wrap:wrap}
+.filters input,.filters select,.filters button{background:var(--card);color:var(--txt);border:1px solid var(--line);
+border-radius:8px;padding:8px 12px;font-size:13px}.filters button{background:#232f5b;cursor:pointer;font-weight:600}
 """
 
 
@@ -54,10 +58,19 @@ def _sev_pills(counts: dict) -> str:
 
 
 @router.get("/dashboard", response_class=HTMLResponse)
-def dashboard(limit: int = 50, db: Session = Depends(get_db)):
+def dashboard(
+    limit: int = 50,
+    repo: Optional[str] = None,
+    status: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
     if not db:
         raise HTTPException(status_code=503, detail="Database unavailable")
     reviews = get_recent_reviews(db, limit=limit)
+    if repo:
+        reviews = [r for r in reviews if repo.lower() in (r.repo_name or "").lower()]
+    if status:
+        reviews = [r for r in reviews if (r.status or "") == status]
     counts = count_findings_by_review(db, [r.id for r in reviews])
     rows = "".join(
         f"<tr><td><a href='/dashboard/review/{r.id}'>#{r.id}</a></td>"
@@ -69,10 +82,39 @@ def dashboard(limit: int = 50, db: Session = Depends(get_db)):
         f"<td class='mut'>{r.created_at.strftime('%Y-%m-%d %H:%M') if r.created_at else ''}</td></tr>"
         for r in reviews
     ) or "<tr><td colspan='7' class='mut'>No reviews yet.</td></tr>"
+
+    try:
+        jobs = get_recent_jobs(db, limit=10)
+        if repo:
+            jobs = [j for j in jobs if repo.lower() in (j.repo_name or "").lower()]
+    except Exception:
+        jobs = []
+    job_rows = "".join(
+        f"<tr><td>#{j.id}</td><td>{html.escape(j.repo_name or '')}</td><td>PR #{j.pr_number or ''}</td>"
+        f"<td>{html.escape(j.action or '')}</td>"
+        f"<td><span class='pill {'ok' if j.status == 'done' else ('bad' if j.status == 'failed' else 'info')}'>"
+        f"{html.escape(j.status or '')}</span></td>"
+        f"<td>{j.attempts or 0}</td>"
+        f"<td class='mut'>{html.escape((j.last_error or '')[:80])}</td></tr>"
+        for j in jobs
+    ) or "<tr><td colspan='7' class='mut'>No queued jobs recorded.</td></tr>"
+
+    filter_bar = (
+        "<form class='filters' method='get' action='/dashboard'>"
+        f"<input type='text' name='repo' placeholder='Filter by repo (e.g. org/repo)' value='{html.escape(repo or '')}'>"
+        "<select name='status'><option value=''>All statuses</option>"
+        f"<option value='posted'{' selected' if status == 'posted' else ''}>posted</option>"
+        f"<option value='failed_to_post'{' selected' if status == 'failed_to_post' else ''}>failed_to_post</option>"
+        "</select><button type='submit'>Filter</button></form>"
+    )
     body = (
         "<h1>PR Review History</h1><div class='sub'>Multi-agent reviews stored in PostgreSQL</div>"
+        f"{filter_bar}"
         "<div class='card'><table><thead><tr><th>Review</th><th>Repository</th><th>PR</th><th>Event</th>"
         f"<th>Findings</th><th>Status</th><th>Date</th></tr></thead><tbody>{rows}</tbody></table></div>"
+        "<h2 class='sec'>Job Queue Status</h2>"
+        "<div class='card'><table><thead><tr><th>Job</th><th>Repository</th><th>PR</th><th>Action</th>"
+        f"<th>Status</th><th>Attempts</th><th>Last Error</th></tr></thead><tbody>{job_rows}</tbody></table></div>"
     )
     return _page("PR Review History", body)
 

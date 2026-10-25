@@ -1,6 +1,6 @@
 from typing import Optional, List
 from sqlalchemy.orm import Session
-from app.models import PullRequest, PRReview, PRFile, StaticAnalysisResult, ReviewFinding
+from app.models import PullRequest, PRReview, PRFile, StaticAnalysisResult, ReviewFinding, ReviewJob
 
 def save_findings(db: Session, review_id: int, findings: List[dict], posted_inline: bool = False) -> None:
     """Stores the final de-duplicated findings of a review."""
@@ -148,9 +148,24 @@ def save_pr_review(
     db.refresh(review)
     return review
 
-def get_recent_reviews(db: Session, limit: int = 20) -> List[PRReview]:
-    """Retrieves recent reviews ordered by created date."""
-    return db.query(PRReview).order_by(PRReview.created_at.desc()).limit(limit).all()
+def get_recent_reviews(
+    db: Session,
+    limit: int = 20,
+    repo: Optional[str] = None,
+    status: Optional[str] = None,
+) -> List[PRReview]:
+    """Retrieves recent reviews ordered by created date, optionally filtered by repo or status."""
+    q = db.query(PRReview)
+    if repo:
+        q = q.filter(PRReview.repo_name.ilike(f"%{repo}%"))
+    if status:
+        q = q.filter(PRReview.status == status)
+    return q.order_by(PRReview.created_at.desc()).limit(limit).all()
+
+
+def get_recent_jobs(db: Session, limit: int = 10) -> List[ReviewJob]:
+    """Retrieves recent background queue jobs ordered by id desc."""
+    return db.query(ReviewJob).order_by(ReviewJob.id.desc()).limit(limit).all()
 
 def get_reviews_for_pr(db: Session, repo_name: str, pr_number: int) -> List[PRReview]:
     """Retrieves all review entries for a given repository and pull request number."""
