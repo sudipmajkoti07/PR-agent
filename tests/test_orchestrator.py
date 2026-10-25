@@ -288,6 +288,61 @@ class TestDeduplication:
         result = _dedupe([f1, f2])
         assert len(result) == 2
 
+    def test_nearby_lines_with_similar_message_merged(self):
+        """Findings within +-3 lines in the same file with similar wording are merged."""
+        from app.agents.orchestrator import _dedupe
+
+        f1 = {"file": "a.py", "line": 5, "severity": "high", "category": "security",
+               "message": "SQL injection via string formatting in query", "agent": "security", "confidence": 0.9}
+        f2 = {"file": "a.py", "line": 7, "severity": "medium", "category": "bug",
+               "message": "Possible SQL injection via string formatting", "agent": "bug_logic", "confidence": 0.8}
+
+        result = _dedupe([f1, f2])
+        assert len(result) == 1
+        assert set(result[0]["agents"]) == {"bug_logic", "security"}
+
+    def test_conflict_without_tool_evidence_flags_needs_human_review(self):
+        """Conflicting severities in the same category without tool evidence flag needs_human_review."""
+        from app.agents.orchestrator import _dedupe
+
+        f1 = {"file": "a.py", "line": 5, "severity": "high", "category": "bug",
+               "message": "Null dereference on user object", "agent": "bug_logic", "confidence": 0.8}
+        f2 = {"file": "a.py", "line": 5, "severity": "low", "category": "logic",
+               "message": "Possible null dereference on user", "agent": "code_quality", "confidence": 0.7}
+
+        result = _dedupe([f1, f2])
+        assert len(result) == 1
+        assert result[0].get("needs_human_review") is True
+
+    def test_inline_comments_capped_at_max(self, monkeypatch, mock_tools):
+        """Inline comments are capped at MAX_INLINE_COMMENTS and overflow goes to the summary."""
+        import app.agents.orchestrator as orch
+        monkeypatch.setattr(orch, "MAX_INLINE_COMMENTS", 2)
+
+        def fake_get_llm():
+            mock = MagicMock()
+
+            def make_structured(schema, **kwargs):
+                inner = MagicMock()
+                if schema == AgentFindings:
+                    inner.invoke.return_value = AgentFindings(findings=[
+                        Finding(file="src/app.py", line=2, severity="critical", category="security", message="SQL injection vulnerability", confidence=0.9),
+                        Finding(file="src/app.py", line=5, severity="high", category="bug", message="Division by zero in calculation", confidence=0.85),
+                        Finding(file="src/app.py", line=9, severity="low", category="style", message="Variable naming convention", confidence=0.8),
+                    ])
+                else:
+                    inner.invoke.side_effect = RuntimeError("skip reconcile")
+                return inner
+
+            mock.with_structured_output.side_effect = make_structured
+            return mock
+
+        monkeypatch.setattr(orch, "_get_llm", fake_get_llm)
+        result = orch.run_review_offline(SAMPLE_FILES)
+        assert len(result["final_findings"]) == 3
+        assert len(result["inline_comments"]) == 2
+        assert "Inline comments capped at 2" in result["final_summary"]
+
 
 class TestGraphStructure:
     """Tests the LangGraph workflow structure."""

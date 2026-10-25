@@ -105,11 +105,11 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 #### 5d. `orchestrator` (fan-in)
 1. **Tool-ref verification** (`findings.py:verify_tool_refs`): clears `tool_ref` claims the static tools did not actually produce (blocks LLMs from inventing evidence).
 2. **Validation** (`findings.py:validate_findings`): drops hallucinated findings — file not in the PR, line not in a diff hunk, low confidence without tool evidence.
-3. **Deterministic de-duplication** (`orchestrator.py:_dedupe`): same file + line + same category or similar wording (SequenceMatcher > 0.55) → merge into one; the best finding (by `rank_key`: tool evidence > category priority > severity > confidence) survives.
-4. **LLM reconciliation** (`orchestrator.py:_llm_reconcile`): the top 60 findings are sent to the LLM to merge duplicates, resolve conflicts, assign final severity, and write an overall summary.
-5. **Severity rules** (`findings.py:apply_severity_rules`): agreement boost (2+ agents → +0.1 confidence, +1 severity level), severity capping (low confidence without tool evidence → capped at medium).
+3. **Deterministic de-duplication** (`orchestrator.py:_dedupe`): same file + same line (same category) or within ±3 lines with similar wording (`SequenceMatcher > 0.55`) → merge into one; the best finding (by `rank_key`: tool evidence > category priority > severity > confidence) survives. Unresolved ties without tool evidence are flagged as `needs human review`.
+4. **LLM reconciliation** (`orchestrator.py:_llm_reconcile`): the top 60 findings are sent to the LLM to merge duplicates, resolve conflicts, assign final severity, and write an overall summary. Original evidence (`tool_ref`, `confidence`, `agents`, and unresolved `needs_human_review` flags) is preserved across reconciliation.
+5. **Severity rules** (`findings.py:apply_severity_rules`): enforces tool-rule base severity (Semgrep `ERROR` $\ge$ `high`, Ruff style rules = `low`), agreement boost (2+ agents → +0.1 confidence, +1 severity level), and severity capping (low confidence without tool evidence → capped at `medium`).
 6. **Per-repo minimum severity filtering**: drops any findings below `min_severity` set in `.pragent.yml` (default `info`), adding an informational note to the summary.
-7. **Anchor to diff lines** (`diff_utils.py:snap_line`): each finding is snapped to the nearest valid diff line (±3 lines tolerance) for inline commenting.
+7. **Anchor to diff lines** (`diff_utils.py:snap_line`): each finding is snapped to the nearest valid diff line (±3 lines tolerance) for inline commenting, capped at `MAX_INLINE_COMMENTS` (default 15, highest priority first; overflow remains in the summary table).
 
 ### 6. GitHub Posting (`app/github_integration.py`)
 

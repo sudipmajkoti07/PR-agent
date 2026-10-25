@@ -52,6 +52,8 @@ before real PRs exist. Remove them with `python -m eval.make_sample --remove` be
 | Line accuracy | Finding on a real changed line (exact), and within +-3 lines (what inline posting can still anchor) |
 | Latency | Seconds per review, mean/median/max, and median for PRs < 500 changed lines |
 | Cost | Input/output tokens and estimated USD per review (prices in [`metrics.py`](metrics.py); override with `EVAL_PRICE_IN` / `EVAL_PRICE_OUT` per 1M tokens) |
+| Inter-annotator agreement | Location (F1 within +-3 lines) and category agreement between `ground_truth.csv` and `peer_ground_truth.csv` on re-labelled PRs |
+| Error analysis | Per-system breakdown of missed ground-truth issues (false negatives) and judged `not_relevant` findings (false positives) |
 
 ## Caveats to state in the report
 

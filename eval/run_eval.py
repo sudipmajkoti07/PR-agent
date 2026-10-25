@@ -156,8 +156,13 @@ def build_summary(out_dir: Path, judge_run: int) -> dict:
     if verdicts:
         for s, jp in judging.judged_precision(records, verdicts, judge_run).items():
             summary.setdefault(s, {}).update(jp)
-    return {"systems": systems, "summary": summary, "per_pr": metrics.per_pr_table(evaluated),
-            "truth_total": sum(len(v) for v in truth.values()), "judged": bool(verdicts)}
+    peer = dataset.load_peer_ground_truth()
+    return {
+        "systems": systems, "summary": summary, "per_pr": metrics.per_pr_table(evaluated),
+        "truth_total": sum(len(v) for v in truth.values()), "judged": bool(verdicts),
+        "peer_agreement": metrics.peer_agreement(truth, peer),
+        "error_analysis": metrics.error_analysis(records, truth, verdicts, judge_run),
+    }
 
 
 def write_report(out_dir: Path, judge_run: int = 1) -> None:
@@ -221,6 +226,31 @@ def write_report(out_dir: Path, judge_run: int = 1) -> None:
         lines += ["", "## Proposal success criteria (multi_agent)", "", "| Criterion | Result | Value |", "|---|---|---|"]
         for name, ok, val in checks:
             lines.append(f"| {name} | {'n/a' if ok is None else ('PASS' if ok else 'FAIL')} | {val} |")
+
+    pa = data.get("peer_agreement")
+    if pa:
+        lines += [
+            "", "## Inter-annotator agreement (peer re-labelling)", "",
+            f"- Re-labelled PRs: **{pa['prs_relabeled']}** ({pa['primary_issues']} primary issues vs {pa['peer_issues']} peer issues, {pa['matched_issues']} matched within +-3 lines)",
+            f"- Location agreement (F1): **{_pct(pa['location_agreement'])}**",
+            f"- Category agreement on matched issues: **{_pct(pa['category_agreement'])}**",
+        ]
+
+    ea = data.get("error_analysis") or {}
+    if ea:
+        lines += ["", "## Error analysis (false positives & misses)", ""]
+        for s in systems:
+            info = ea.get(s) or {}
+            misses = info.get("misses") or []
+            fps = info.get("false_positives") or []
+            miss_str = ", ".join(f"`{m['pr_id']}:{m['file']}:{m['line']}` ({m['category']})" for m in misses[:8]) or "none"
+            fp_str = ", ".join(f"`{f['pr_id']}:{f['file']}:{f['line']}` ({f['message'][:60]})" for f in fps[:8]) or "none"
+            lines += [
+                f"### `{s}`",
+                f"- **Missed ground-truth issues ({len(misses)} across all runs):** {miss_str}",
+                f"- **Judged false positives ({len(fps)} in run {judge_run}):** {fp_str}",
+                "",
+            ]
 
     lines += ["", "> Automatic precision treats every finding that does not match a labelled issue as wrong, so it is a "
               "lower bound; the human-judged figure from the blind sheet is the one to report. Line accuracy 'exact' "

@@ -18,6 +18,7 @@ from app.diff_utils import valid_right_lines
 DATASET_DIR = Path(__file__).parent / "dataset"
 PRS_DIR = DATASET_DIR / "prs"
 GROUND_TRUTH_CSV = DATASET_DIR / "ground_truth.csv"
+PEER_TRUTH_CSV = DATASET_DIR / "peer_ground_truth.csv"
 CATEGORIES = ("quality", "bug", "security")
 
 
@@ -36,11 +37,11 @@ def load_prs(ids: Optional[List[str]] = None) -> List[dict]:
     return prs
 
 
-def load_ground_truth() -> Dict[str, List[dict]]:
+def _load_csv(path: Path) -> Dict[str, List[dict]]:
     truth: Dict[str, List[dict]] = defaultdict(list)
-    if not GROUND_TRUTH_CSV.exists():
+    if not path.exists():
         return truth
-    with GROUND_TRUTH_CSV.open(newline="", encoding="utf-8") as fh:
+    with path.open(newline="", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
             if not (row.get("pr_id") or "").strip():
                 continue
@@ -51,6 +52,14 @@ def load_ground_truth() -> Dict[str, List[dict]]:
                 "severity": (row.get("severity") or "").strip().lower(),
             })
     return truth
+
+
+def load_ground_truth() -> Dict[str, List[dict]]:
+    return _load_csv(GROUND_TRUTH_CSV)
+
+
+def load_peer_ground_truth() -> Dict[str, List[dict]]:
+    return _load_csv(PEER_TRUTH_CSV)
 
 
 def validate() -> List[str]:

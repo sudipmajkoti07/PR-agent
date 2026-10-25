@@ -37,11 +37,11 @@ Manual code review is time-consuming. Single-prompt AI reviewers tend to produce
 13. **Tool-Ref Verification** — `tool_ref` claims are verified against real static analysis output; fake references are cleared to prevent LLMs from bypassing the confidence filter.
 14. **Diff-Hunk Validation** — Findings on files or lines outside the changed diff hunks are dropped (anti-hallucination).
 15. **Confidence Scoring** — Findings below `MIN_CONFIDENCE` (default 0.5) without tool evidence are dropped.
-16. **Deduplication** — Deterministic merge of same file + line + same/similar category; then LLM reconciliation for conflict resolution and final severity assignment.
-17. **Severity Rules & Thresholds** — Agreement boost: findings from 2+ agents gain +0.1 confidence and +1 severity level. Severity capping: low-confidence findings without tool evidence are capped at `medium`. Findings below the repository's `min_severity` setting are filtered out.
+16. **Deduplication & Conflict Flagging** — Deterministic merge of same file + same line (same category) or within ±3 lines with similar wording; then LLM reconciliation for conflict resolution and final severity assignment. Preserves multi-agent attribution across reconciliation and flags unresolved ties without tool evidence as `needs human review`.
+17. **Severity Rules & Thresholds** — Tool-rule base severity (Semgrep `ERROR` $\ge$ `high`, Ruff style rules = `low`). Agreement boost: findings from 2+ agents gain +0.1 confidence and +1 severity level. Severity capping: low-confidence findings without tool evidence are capped at `medium`. Findings below the repository's `min_severity` setting are filtered out.
 
 ### GitHub Interaction
-18. **Inline Comments + Summary** — Findings anchored to diff lines posted as one PR review. Summary table as a single comment edited in place on every push, highlighting partial-review warnings, counts, and applied repo config notes. If inline posting fails, the summary is still posted.
+18. **Inline Comments + Summary** — Findings anchored to diff lines posted as one PR review (capped at `MAX_INLINE_COMMENTS`, default 15, with overflow in the summary). Summary table as a single comment edited in place on every push, highlighting partial-review warnings, counts, `needs human review` flags, and applied repo config notes. If inline posting fails, the summary is still posted.
 19. **Idempotent Re-Review** — On `synchronize`:
     - Summary comment updated in place (hidden HTML marker).
     - Already-posted inline comments are not repeated (fingerprint based on file + source line text).
@@ -57,12 +57,11 @@ Manual code review is time-consuming. Single-prompt AI reviewers tend to produce
 25. **Structured Logging** — Stdout event stream with `LOG_LEVEL` and `LOG_FORMAT=text|json`.
 
 ### Evaluation
-26. **Evaluation Harness** — `eval/` benchmarks the multi-agent system against a single-prompt baseline and an optional no-grounding ablation on a fixed, hand-labelled PR set. Measures recall, precision (automatic + human-judged), duplication, line accuracy, latency, and cost.
+26. **Evaluation Harness** — `eval/` benchmarks the multi-agent system against a single-prompt baseline and an optional no-grounding ablation on a fixed, hand-labelled PR set. Measures recall, precision (automatic + human-judged), duplication, line accuracy, latency, cost, inter-annotator peer agreement (`peer_ground_truth.csv`), and false-positive/miss error analysis.
 
 ## Future Enhancements
 * Resolving/minimizing outdated inline comments automatically (needs the GraphQL API); today GitHub marks them outdated when the code changes.
 * Embedding-based semantic de-duplication (cosine similarity ≥ 0.85 for near-duplicate findings).
-* Docker and `docker-compose` deployment for one-command setup.
 * Support for additional LLM providers (Anthropic, Google Gemini).
 * Configurable rulesets for static analysis tools.
 * PR-level caching to avoid re-running unchanged files.

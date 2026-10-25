@@ -139,14 +139,50 @@ def validate_findings(findings: List[dict], changed: Dict[str, dict], enabled: b
     return kept, dict(dropped)
 
 
-def apply_severity_rules(findings: List[dict]) -> List[dict]:
+_RUFF_STYLE_RE = re.compile(r"\b(?:E|W|I|N|D|Q|COM|UP)\d+\b")
+
+
+def _is_semgrep_error(f: dict, semgrep_out: Optional[str]) -> bool:
+    ref = (f.get("tool_ref") or "").lower()
+    if "semgrep" not in ref:
+        return False
+    if "[error]" in ref:
+        return True
+    if semgrep_out:
+        fname = (f.get("file") or "").replace("\\", "/")
+        tokens = [t for t in re.split(r"[\s:,/\[\]]+", ref) if t and t != "semgrep"]
+        tokens += [t.rsplit(".", 1)[-1] for t in tokens if "." in t]
+        for ln in semgrep_out.replace("\\", "/").splitlines():
+            if fname and fname in ln and "[ERROR]" in ln:
+                ln_low = ln.lower()
+                if not tokens or any(t in ln_low for t in tokens):
+                    return True
+        return False
+    return norm_category(f.get("category")) == "security"
+
+
+def apply_severity_rules(
+    findings: List[dict], static_results: Optional[Dict[str, str]] = None,
+) -> List[dict]:
     """Final, deterministic adjustments after de-duplication and LLM reconciliation (applied once)."""
     out = []
+    semgrep_out = (static_results or {}).get("semgrep")
     for original in findings:
         f = dict(original)
         conf = confidence_of(f)
         sev = f.get("severity") if f.get("severity") in SEVERITY_ASCENDING else "medium"
         agents = sorted({a for a in (f.get("agents") or [f.get("agent")]) if a})
+        ref = (f.get("tool_ref") or "").strip()
+
+        # Tool-rule base severity (proposal 3.5): Semgrep ERROR >= high; Ruff style rule = low.
+        if ref and "ruff" in ref.lower() and _RUFF_STYLE_RE.search(ref):
+            if SEVERITY_ASCENDING.index(sev) > SEVERITY_ASCENDING.index("low"):
+                sev = "low"
+                _note(f, f"base severity low: Ruff style rule ({ref})")
+        elif _is_semgrep_error(f, semgrep_out):
+            if SEVERITY_ASCENDING.index(sev) < SEVERITY_ASCENDING.index("high"):
+                sev = "high"
+                _note(f, "base severity high: Semgrep ERROR rule")
 
         if len(agents) >= 2 and not f.get("boosted"):
             conf = min(1.0, conf + AGREEMENT_BOOST)

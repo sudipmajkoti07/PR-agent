@@ -52,9 +52,12 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   - Drops hallucinated findings (files or line numbers outside the changed diff hunks).
   - Verifies cited `tool_ref` claims against real static analysis output to block fake tool evidence.
   - Filters out low-confidence findings (`MIN_CONFIDENCE`, default 0.5) unless backed by static analysis.
-  - Conflict resolution: tool evidence wins, followed by category priority (`security` > `bug` > `quality`).
+  - Conflict resolution: tool evidence wins, followed by category priority (`security` > `bug` > `quality`). Unresolved ties without tool evidence are flagged as `needs human review`.
+  - Near-duplicate merging: merges findings on the same line (same category) or within ±3 lines with similar wording.
+  - Tool-rule base severity: Semgrep `ERROR` rules default to at least `high`; Ruff style rules (`E/W/I/N/D/Q/COM/UP`) default to `low`.
   - Agreement boost: findings flagged by 2+ specialist agents gain confidence (+0.1) and are raised one severity level.
   - Severity capping: speculative findings without tool evidence are capped at `medium`.
+  - Inline comment cap: caps inline review comments at `MAX_INLINE_COMMENTS` (default 15, highest severity first); overflow stays in the summary table.
 - **Pluggable agents** — agents are declared in `app/agents/registry.py`; add an `AgentSpec` to add an agent, or set `ENABLED_AGENTS` to run a subset.
 - **Fault-tolerant** — a failing agent or static tool never fails the whole review; problems are listed under "Review notes".
 - **Per-repository config** — an optional `.pragent.yml` in the repo root (read from the PR's *base* branch, so a PR can't weaken its own review):
@@ -145,6 +148,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `WORKER_POLL_SECONDS` | No | `2` | Worker poll interval |
 | `MIN_CONFIDENCE` | No | `0.5` | Drop findings below this confidence (unless backed by static analysis) |
 | `VALIDATE_DIFF_LINES` | No | `true` | Drop findings on lines outside the diff hunks |
+| `MAX_INLINE_COMMENTS` | No | `15` | Cap inline comments per review (overflow stays in the summary table) |
 
 *One of `GITHUB_PRIVATE_KEY_PATH` or `GITHUB_PRIVATE_KEY` is required.
 

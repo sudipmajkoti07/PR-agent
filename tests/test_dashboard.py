@@ -92,15 +92,17 @@ def client(monkeypatch):
     monkeypatch.setattr("app.dashboard.get_findings_for_review",
                         lambda db, rid: SAMPLE_FINDINGS if rid == 1 else [])
 
-    # Patch get_db to yield a fake session
+    # Override FastAPI get_db dependency to yield a fake session (never touch a real DB)
     def fake_get_db():
         yield MagicMock()
 
+    from app.database import get_db
+    from app.main import app
     monkeypatch.setattr("app.dashboard.get_db", fake_get_db)
     monkeypatch.setenv("INLINE_WORKER", "false")
     monkeypatch.setattr("app.main.SessionLocal", None)
-
-    from app.main import app
+    monkeypatch.setattr("app.database.SessionLocal", None)
+    monkeypatch.setitem(app.dependency_overrides, get_db, fake_get_db)
     return TestClient(app)
 
 

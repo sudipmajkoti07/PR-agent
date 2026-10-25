@@ -15,7 +15,7 @@
 | 5 | Orchestrator: parallel dispatch, merge, dedupe, conflict resolution, severity | Consolidated review object |
 | 6 | Post inline and summary comments, idempotency for `synchronize`, error handling, minimal dashboard | End-to-end working on a live test repo |
 | 7 | Evaluation: run baseline and multi-agent on the PR set, label, compute metrics | Results tables and charts |
-| 8 | Fixes, Docker deployment, docs, demo video, final report | Final repo, report, demo |
+| 8 | Fixes, cloud deployment (Render / Procfile), docs, demo video, final report | Final repo, report, demo |
 
 **Buffer:** Weeks 6 to 8 absorb slippage. If behind, cut the dashboard to a plain list view. Do not cut evaluation.
 

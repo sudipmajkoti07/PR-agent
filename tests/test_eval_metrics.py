@@ -100,3 +100,23 @@ def test_report_end_to_end(tmp_path, monkeypatch):
     md = (tmp_path / "report.md").read_text(encoding="utf-8")
     assert "baseline" in md and "multi_agent" in md and "Recall higher than baseline" in md
     assert json.loads((tmp_path / "summary.json").read_text())["summary"]["multi_agent"]["recall"] == 1.0
+
+
+def test_peer_agreement_and_error_analysis():
+    truth = {"p1": TRUTH}
+    peer = {"p1": [
+        {"file": "a.py", "line": 4, "category": "security", "severity": "high"},
+        {"file": "a.py", "line": 9, "category": "bug", "severity": "medium"},
+    ]}
+    pa = metrics.peer_agreement(truth, peer)
+    assert pa["prs_relabeled"] == 1
+    assert pa["location_agreement"] == 1.0
+    assert pa["category_agreement"] == 1.0
+
+    recs = [{"pr_id": "p1", "system": "multi_agent", "run": 1, "findings": [F(3, "sqli"), F(5, "false alarm")]}]
+    verdicts = {("multi_agent", "p1", 1, 0): "relevant", ("multi_agent", "p1", 1, 1): "not_relevant"}
+    ea = metrics.error_analysis(recs, truth, verdicts, 1)
+    assert len(ea["multi_agent"]["misses"]) == 1
+    assert ea["multi_agent"]["misses"][0]["line"] == 9
+    assert len(ea["multi_agent"]["false_positives"]) == 1
+    assert ea["multi_agent"]["false_positives"][0]["line"] == 5

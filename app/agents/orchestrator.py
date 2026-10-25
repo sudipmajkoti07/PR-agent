@@ -20,8 +20,8 @@ from app.database import SessionLocal
 from app.db_service import save_pr_code, save_static_results
 from app.diff_utils import valid_right_lines, snap_line
 from app.findings import (
-    apply_severity_rules, confidence_of, has_tool_evidence, rank_key, validate_findings,
-    validation_enabled, verify_tool_refs,
+    apply_severity_rules, confidence_of, has_tool_evidence, norm_category, rank_key,
+    validate_findings, validation_enabled, verify_tool_refs,
 )
 from app.github_integration import (
     MAX_FILES, fetch_pr_files, fetch_related_files, fetch_repo_config_text,
@@ -40,6 +40,8 @@ MAX_STATIC_CHARS = 8_000
 MAX_RELATED_CHARS = 15_000
 MAX_FINDINGS_PER_CALL = 15
 MAX_RECONCILE_FINDINGS = 60
+DEDUPE_LINE_WINDOW = 3        # merge near-duplicate findings within +-3 lines (proposal 3.3)
+MAX_INLINE_COMMENTS = int(os.getenv("MAX_INLINE_COMMENTS", "15"))  # cap inline comments (proposal 3.6)
 
 
 # --------------------------------------------------------------------------- state
@@ -412,10 +414,11 @@ def make_agent_node(spec: AgentSpec):
 
 # --------------------------------------------------------------------------- orchestrator
 def _dedupe(findings: List[dict]) -> List[dict]:
-    """Deterministic merge: same file+line with same category or similar wording -> one finding.
+    """Deterministic merge: same file+line (same category) or within +-3 lines (similar wording) -> one finding.
 
     The surviving finding is the best by `rank_key` (tool evidence > category priority > severity >
     confidence). The merged finding records every contributing agent and the highest confidence.
+    Unresolved ties without tool evidence are flagged with `needs_human_review`.
     """
     kept: List[dict] = []
     for f in sorted(findings, key=rank_key):  # best (winner) first
@@ -423,10 +426,17 @@ def _dedupe(findings: List[dict]) -> List[dict]:
         f["agents"] = sorted({a for a in (f.get("agents") or [f.get("agent")]) if a})
         dup = None
         for k in kept:
-            if k["file"] != f["file"] or k.get("line") != f.get("line"):
+            if k["file"] != f["file"]:
                 continue
-            similar = SequenceMatcher(None, k["message"].lower(), f["message"].lower()).ratio() > 0.55
-            if k.get("category") == f.get("category") or similar:
+            kl, fl = k.get("line"), f.get("line")
+            same_line = kl is not None and kl == fl
+            near_line = kl is not None and fl is not None and abs(kl - fl) <= DEDUPE_LINE_WINDOW
+            both_unanchored = kl is None and fl is None
+            if not (same_line or near_line or both_unanchored):
+                continue
+            similar = SequenceMatcher(None, (k.get("message") or "").lower(), (f.get("message") or "").lower()).ratio() > 0.55
+            same_cat = k.get("category") == f.get("category") or norm_category(k.get("category")) == norm_category(f.get("category"))
+            if (same_line and same_cat) or similar:
                 dup = k
                 break
         if not dup:
@@ -434,7 +444,14 @@ def _dedupe(findings: List[dict]) -> List[dict]:
             continue
         notes = []
         if dup.get("severity") != f.get("severity"):
-            why = "tool evidence" if has_tool_evidence(dup) and not has_tool_evidence(f) else "category priority / severity"
+            if has_tool_evidence(dup) and not has_tool_evidence(f):
+                why = "tool evidence"
+            elif norm_category(dup.get("category")) != norm_category(f.get("category")):
+                why = "category priority"
+            else:
+                why = "category priority / severity"
+                if not has_tool_evidence(dup) and not has_tool_evidence(f):
+                    dup["needs_human_review"] = True
             notes.append(f"severity conflict ({f.get('severity')} vs {dup.get('severity')}) resolved to {dup.get('severity')} by {why}")
         if dup.get("agent") != f.get("agent"):
             notes.append(f"also reported by {f.get('agent')}")
@@ -548,10 +565,27 @@ def orchestrator_node(state: AgentState):
             for rf in rec.findings:
                 d = rf.model_dump()
                 orig = by_loc.get((d["file"], d.get("line"), d.get("agent")))
+                if orig is None:
+                    # Fallback if LLM merged agents or shifted line within +-3 lines
+                    for c in candidates:
+                        if c["file"] != d["file"]:
+                            continue
+                        cl, dl = c.get("line"), d.get("line")
+                        if cl == dl or (
+                            cl is not None and dl is not None and abs(cl - dl) <= DEDUPE_LINE_WINDOW
+                            and SequenceMatcher(None, (c.get("message") or "").lower(), (d.get("message") or "").lower()).ratio() > 0.45
+                        ):
+                            orig = c
+                            break
                 if orig:  # the LLM must not change evidence: restore tool reference, confidence, agents
+                    llm_resolved = bool(d.get("resolution_note"))
                     d["tool_ref"] = d.get("tool_ref") or orig.get("tool_ref")
                     d["confidence"] = orig.get("confidence")
                     d["agents"] = orig.get("agents")
+                    if orig.get("resolution_note") and not llm_resolved:
+                        d["resolution_note"] = orig.get("resolution_note")
+                    if orig.get("needs_human_review") and not llm_resolved:
+                        d["needs_human_review"] = True
                 else:
                     d["confidence"] = confidence_of(d)
                     d["agents"] = [d["agent"]] if d.get("agent") else None
@@ -565,8 +599,17 @@ def orchestrator_node(state: AgentState):
         except Exception as e:
             logger.warning("Reconcile LLM failed, using deterministic merge: %s", e)
             errors.append(f"orchestrator: LLM reconcile skipped ({type(e).__name__})")
+            for f in merged:
+                if f.get("needs_human_review") and "needs human review" not in (f.get("resolution_note") or ""):
+                    prev = f.get("resolution_note")
+                    f["resolution_note"] = f"{prev}; needs human review" if prev else "needs human review"
 
-    final = sorted(apply_severity_rules(merged), key=_sev_key)
+    for f in merged:
+        if f.get("needs_human_review") and "needs human review" not in (f.get("resolution_note") or ""):
+            prev = f.get("resolution_note")
+            f["resolution_note"] = f"{prev}; needs human review" if prev else "needs human review"
+
+    final = sorted(apply_severity_rules(merged, state.get("static_results")), key=_sev_key)
 
     # per-repo minimum severity (.pragent.yml `min_severity`)
     cfg = RepoConfig.from_dict(state.get("repo_config"))
@@ -576,16 +619,21 @@ def orchestrator_node(state: AgentState):
         final = [f for f in final if cfg.keeps_severity(f["severity"])]
         config_notes.append(f"Hid {len(hidden)} finding(s) below `min_severity: {cfg.min_severity}`.")
 
-    # 2. anchor findings to diff lines for inline comments
+    # 2. anchor findings to diff lines for inline comments (capped at MAX_INLINE_COMMENTS)
     valid_cache = {name: valid_right_lines(f.get("patch")) for name, f in changed.items()}
     grouped: Dict[tuple, List[dict]] = {}
+    inline_overflow = 0
     for f in final:
         f["inline_line"] = None
         if f["file"] in changed:
             snapped = snap_line(f.get("line"), valid_cache[f["file"]])
             if snapped is not None:
-                f["inline_line"] = snapped
-                grouped.setdefault((f["file"], snapped), []).append(f)
+                loc_key = (f["file"], snapped)
+                if loc_key in grouped or len(grouped) < MAX_INLINE_COMMENTS:
+                    f["inline_line"] = snapped
+                    grouped.setdefault(loc_key, []).append(f)
+                else:
+                    inline_overflow += 1
     inline_comments = [
         {
             "path": path, "line": line, "body": _inline_body(items),
@@ -612,9 +660,10 @@ def orchestrator_node(state: AgentState):
         for i, f in enumerate(final, 1):
             loc = f"`{f['file']}" + (f":{f['line']}`" if f.get("line") else "`")
             inline = " 💬" if f.get("inline_line") is not None else ""
+            human_flag = " ⚠️ _needs human review_" if f.get("needs_human_review") or "needs human review" in (f.get("resolution_note") or "") else ""
             lines.append(
                 f"| {i} | {SEVERITY_ICON[f['severity']]} {f['severity']} | {loc}{inline} | "
-                f"{_cell(f.get('category'), 30)} | {_cell(f['message'])} |"
+                f"{_cell(f.get('category'), 30)} | {_cell(f['message'])}{human_flag} |"
             )
         lines += ["", "_💬 = also posted as an inline comment on the changed line._"]
     elif not files:
@@ -626,6 +675,17 @@ def orchestrator_node(state: AgentState):
 
     notes = [f"- ⚠️ {e}" for e in errors]
     notes += [f"- ℹ️ {n}" for n in config_notes]
+    if inline_overflow:
+        notes.append(
+            f"- ℹ️ Inline comments capped at {MAX_INLINE_COMMENTS}; "
+            f"{inline_overflow} additional finding(s) are listed in the summary table."
+        )
+    human_review_count = sum(
+        1 for f in final
+        if f.get("needs_human_review") or "needs human review" in (f.get("resolution_note") or "")
+    )
+    if human_review_count:
+        notes.append(f"- ⚠️ {human_review_count} finding(s) had conflicting agent severities without tool evidence (needs human review).")
     for tool, out in (state.get("static_results") or {}).items():
         if _is_tool_problem(out):
             notes.append(f"- ℹ️ {tool}: {out.splitlines()[0][:150]}")

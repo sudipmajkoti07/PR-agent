@@ -105,6 +105,7 @@ class TestWebhookEndpoint:
         monkeypatch.setenv("INLINE_WORKER", "false")
         # Patch SessionLocal to None so the webhook falls back to background_tasks
         monkeypatch.setattr("app.main.SessionLocal", None)
+        monkeypatch.setattr("app.database.SessionLocal", None)
         # Signatures are always required; requests in these tests are signed by _SigningClient
         monkeypatch.setattr("app.main.GITHUB_WEBHOOK_SECRET", "test-secret-123")
         # Patch the background review to just record the call
@@ -238,6 +239,7 @@ class TestHealthEndpoint:
     def client(self, monkeypatch):
         monkeypatch.setenv("INLINE_WORKER", "false")
         monkeypatch.setattr("app.main.SessionLocal", None)
+        monkeypatch.setattr("app.database.SessionLocal", None)
         from app.main import app
         return TestClient(app)
 

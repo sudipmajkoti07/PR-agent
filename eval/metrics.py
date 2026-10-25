@@ -187,3 +187,79 @@ def per_pr_table(runs: List[dict]) -> Dict[str, Dict[str, dict]]:
             "truth_n": truth_n,
         }
     return table
+
+
+def peer_agreement(
+    truth: Dict[str, List[dict]], peer: Dict[str, List[dict]], tol: int = LINE_TOLERANCE,
+) -> Optional[dict]:
+    """Computes inter-annotator agreement across PRs re-labelled by a peer (proposal section 2)."""
+    if not peer:
+        return None
+    pr_ids = sorted(set(peer) & set(truth))
+    if not pr_ids:
+        return None
+    n_primary = n_peer = n_matched = n_cat_agree = 0
+    for pid in pr_ids:
+        t_items, p_items = truth[pid], peer[pid]
+        n_primary += len(t_items)
+        n_peer += len(p_items)
+        pairs = match_ground_truth(p_items, t_items, tol=tol)
+        n_matched += len(pairs)
+        for ti, pi in pairs:
+            if norm_category(t_items[ti].get("category")) == norm_category(p_items[pi].get("category")):
+                n_cat_agree += 1
+    denom = n_primary + n_peer
+    return {
+        "prs_relabeled": len(pr_ids),
+        "primary_issues": n_primary,
+        "peer_issues": n_peer,
+        "matched_issues": n_matched,
+        "location_agreement": (2 * n_matched / denom) if denom else None,
+        "category_agreement": (n_cat_agree / n_matched) if n_matched else None,
+    }
+
+
+def error_analysis(
+    records: List[dict],
+    truth: Dict[str, List[dict]],
+    verdicts: Optional[Dict[tuple, str]] = None,
+    judge_run: int = 1,
+) -> dict:
+    """Summarizes false negatives (missed ground-truth issues) and judged false positives per system."""
+    systems = sorted({r["system"] for r in records})
+    out: Dict[str, dict] = {}
+    for s in systems:
+        s_recs = [r for r in records if r["system"] == s and not r.get("failed")]
+        by_pr: Dict[str, List[dict]] = defaultdict(list)
+        for r in s_recs:
+            by_pr[r["pr_id"]].append(r)
+
+        misses = []
+        for pr_id, gt_list in sorted(truth.items()):
+            pr_runs = by_pr.get(pr_id, [])
+            if not pr_runs:
+                continue
+            for ti, gt in enumerate(gt_list):
+                hits = sum(
+                    1 for r in pr_runs
+                    if any(m_ti == ti for m_ti, _ in match_ground_truth(r.get("findings") or [], gt_list))
+                )
+                if hits == 0:
+                    misses.append({
+                        "pr_id": pr_id, "file": gt["file"], "line": gt["line"],
+                        "category": gt["category"], "severity": gt.get("severity", ""),
+                    })
+
+        fps = []
+        if verdicts:
+            for r in s_recs:
+                if r.get("run") != judge_run:
+                    continue
+                for idx, f in enumerate(r.get("findings") or []):
+                    if verdicts.get((s, r["pr_id"], r["run"], idx)) == "not_relevant":
+                        fps.append({
+                            "pr_id": r["pr_id"], "file": f.get("file"), "line": f.get("line"),
+                            "category": norm_category(f.get("category")), "message": f.get("message", ""),
+                        })
+        out[s] = {"misses": misses, "false_positives": fps}
+    return out

@@ -118,3 +118,19 @@ def test_rank_key_priorities():
     # Among non-tool: category priority security > bug > quality
     assert rank_key(security_no_tool) < rank_key(bug_high)
     assert rank_key(bug_high) < rank_key(quality_high)
+
+
+def test_apply_severity_rules_enforces_tool_base_severity():
+    semgrep_finding = {
+        "file": "src/app.py", "line": 7, "severity": "medium", "category": "security",
+        "confidence": 0.9, "tool_ref": "semgrep [ERROR] sql-injection",
+    }
+    ruff_style = {
+        "file": "src/app.py", "line": 3, "severity": "high", "category": "quality",
+        "confidence": 0.9, "tool_ref": "ruff E501",
+    }
+    res = apply_severity_rules([semgrep_finding, ruff_style])
+    assert res[0]["severity"] == "high"
+    assert "Semgrep ERROR" in res[0].get("resolution_note", "")
+    assert res[1]["severity"] == "low"
+    assert "Ruff style rule" in res[1].get("resolution_note", "")
