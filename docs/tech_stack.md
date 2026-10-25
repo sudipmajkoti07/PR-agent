@@ -40,15 +40,15 @@ Technology stack used by the PR Review Multi-Agent System.
 |-----------|---------|
 | **PostgreSQL** | Primary database (Render-compatible, SSL auto-enabled for render.com URLs) |
 | **SQLAlchemy** | ORM with `psycopg2-binary` / `psycopg[binary]` drivers |
-| **Alembic** | Database schema migrations (run as a one-off admin process, never at app startup) |
+| **Alembic** | Database schema migrations (`0001_baseline`, `0002_review_jobs`, `0003_telemetry_columns`; run as a one-off admin process, never at app startup) |
 
 ### Database Tables
 
 | Table | Contents |
 |-------|----------|
 | `pull_requests` | PR metadata (repo, number, title, author, URL) |
-| `pr_reviews` | Review results (feedback per agent, summary, status, commit SHA) |
-| `review_findings` | Individual de-duplicated findings (file, line, severity, category, message, tool_ref) |
+| `pr_reviews` | Review results & telemetry (feedback per agent, summary, status, commit SHA, `elapsed_seconds`, `llm_calls`, `input_tokens`, `output_tokens`) |
+| `review_findings` | Individual de-duplicated findings (file, line, severity, category, multi-agent `agent`, `confidence`, message, suggestion, `tool_ref`, `resolution_note`, `needs_human_review`, `posted_inline`) |
 | `pr_files` | Changed file snapshots (diff patch + full content at commit) |
 | `static_analysis_results` | Raw output from Ruff / ESLint / Semgrep per PR commit |
 | `review_jobs` | Durable job queue (payload, status, attempts, timestamps) |
@@ -60,7 +60,7 @@ Technology stack used by the PR Review Multi-Agent System.
 | **python-dotenv** | Environment variable management |
 | **HMAC SHA-256** | Webhook verification (`X-Hub-Signature-256`) |
 | **cryptography** | GitHub App JWT signing (App ID + private key) |
-| **Regex-based secret redaction** | Detects and redacts API keys, passwords, private keys, and database URLs before storage or LLM use |
+| **Regex-based secret redaction** | Detects and redacts API keys, passwords, private keys, and database URLs before storage or LLM use (`redact_secrets`), while tracking changed secret lines (`redacted_secret_lines`) for Semgrep `hardcoded-secret` synthesis |
 
 ## Configuration & Parsing
 

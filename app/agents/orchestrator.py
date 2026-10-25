@@ -1,3 +1,4 @@
+import contextvars
 import hashlib
 import json
 import operator
@@ -30,7 +31,7 @@ from app.repo_config import RepoConfig, parse_config
 from app.schemas import (
     AgentFindings, ReconciledReview, SEVERITY_ORDER, SEVERITY_ICON,
 )
-from app.security import redact_secrets
+from app.security import redact_secrets, redacted_secret_lines
 
 logger = logging.getLogger(__name__)
 
@@ -75,25 +76,45 @@ class AgentState(TypedDict, total=False):
 
 
 # --------------------------------------------------------------------------- usage tracking
+_USAGE_CTX: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("_USAGE_CTX", default=None)
+
+
 class UsageTracker(BaseCallbackHandler):
-    """Thread-safe accumulator of LLM calls and token usage (for cost reporting)."""
+    """Thread- and context-safe accumulator of LLM calls and token usage (for cost reporting)."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self.reset()
+        self._default = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
+
+    def _bucket(self) -> dict:
+        bucket = _USAGE_CTX.get()
+        return bucket if bucket is not None else self._default
+
+    @property
+    def calls(self) -> int:
+        return self._bucket()["calls"]
+
+    @property
+    def input_tokens(self) -> int:
+        return self._bucket()["input_tokens"]
+
+    @property
+    def output_tokens(self) -> int:
+        return self._bucket()["output_tokens"]
 
     def reset(self):
         with self._lock:
-            self.calls = 0
-            self.input_tokens = 0
-            self.output_tokens = 0
+            bucket = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
+            _USAGE_CTX.set(bucket)
+            self._default = bucket
 
     def snapshot(self) -> dict:
         with self._lock:
+            b = self._bucket()
             return {
-                "llm_calls": self.calls,
-                "input_tokens": self.input_tokens,
-                "output_tokens": self.output_tokens,
+                "llm_calls": b["calls"],
+                "input_tokens": b["input_tokens"],
+                "output_tokens": b["output_tokens"],
             }
 
     def on_llm_end(self, response, **kwargs):
@@ -106,9 +127,10 @@ class UsageTracker(BaseCallbackHandler):
             usage = (response.llm_output or {}).get("token_usage", {})
             inp, out = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
         with self._lock:
-            self.calls += 1
-            self.input_tokens += inp or 0
-            self.output_tokens += out or 0
+            b = self._bucket()
+            b["calls"] += 1
+            b["input_tokens"] += inp or 0
+            b["output_tokens"] += out or 0
 
 
 USAGE = UsageTracker()
@@ -212,15 +234,28 @@ def _sev_key(f: dict):
     return (SEVERITY_ORDER.get(f.get("severity"), 9), -confidence_of(f), f.get("file", ""), f.get("line") or 0)
 
 
+def _redact_files(files: List[dict]) -> None:
+    """Redacts secrets in-place while recording which changed lines contained hardcoded secrets."""
+    for f in files:
+        raw_content = f.get("content")
+        secret_lines = redacted_secret_lines(raw_content)
+        if secret_lines and f.get("patch"):
+            valid = valid_right_lines(f.get("patch"))
+            if valid:
+                secret_lines = [ln for ln in secret_lines if ln in valid]
+        if secret_lines:
+            f["redacted_lines"] = secret_lines
+        f["patch"] = redact_secrets(f.get("patch"))
+        f["content"] = redact_secrets(raw_content)
+
+
 # --------------------------------------------------------------------------- graph nodes
 def fetch_code_node(state: AgentState):
     cfg = RepoConfig.from_dict(state.get("repo_config"))
     if state.get("offline"):
         # Evaluation mode: files were supplied by the caller; nothing to fetch or persist.
         files, config_notes = _apply_repo_config(state.get("files", []), cfg)
-        for f in files:  # same secret redaction as production
-            f["patch"] = redact_secrets(f.get("patch"))
-            f["content"] = redact_secrets(f.get("content"))
+        _redact_files(files)
         chunks, coverage = _build_chunks(files)
         return {
             "files": files,
@@ -249,9 +284,7 @@ def fetch_code_node(state: AgentState):
         coverage.append(f"This PR changes {changed_total} files; only the first {MAX_FILES} were fetched for review.")
 
     # Never persist, log or send secrets from scanned code.
-    for f in files:
-        f["patch"] = redact_secrets(f.get("patch"))
-        f["content"] = redact_secrets(f.get("content"))
+    _redact_files(files)
 
     # Store code base info in PostgreSQL
     if SessionLocal and files:
@@ -320,6 +353,18 @@ def static_analysis_node(state: AgentState):
                         results[name] = redact_secrets(fut.result())
                     except Exception as e:  # a tool crash must not fail the review
                         results[name] = f"Error running {name}: {e}"
+            redacted_alerts = [
+                f"{f['filename']}:{ln}: [ERROR] hardcoded-secret - "
+                "Hardcoded secret or credential assigned in source code (value redacted as [REDACTED])"
+                for f in files
+                for ln in (f.get("redacted_lines") or [])
+            ]
+            if redacted_alerts and "semgrep" in results:
+                existing = results["semgrep"]
+                if not existing or existing == "No Semgrep issues found." or _is_tool_problem(existing):
+                    results["semgrep"] = "\n".join(redacted_alerts)
+                else:
+                    results["semgrep"] = existing + "\n" + "\n".join(redacted_alerts)
     else:
         results = {name: "No files to analyze." for name in TOOLS}
 
@@ -368,6 +413,8 @@ def _agent_prompt(spec: AgentSpec, state: AgentState, chunk: str) -> str:
         "(use the line numbers shown); prefer lines that are part of the diff.\n"
         "- Ground findings in the static analysis results when possible and set `tool_ref` "
         "(e.g. 'ruff F401'). Discard static findings that are false positives.\n"
+        "- `[REDACTED]` in the PR code indicates a literal hardcoded secret or credential that was "
+        "redacted by the pre-scanner; report hardcoded secrets in changed lines as security issues.\n"
         "- Severity: critical = exploitable/data loss/crash in normal use; high = likely bug or "
         "serious vulnerability; medium = real problem with limited impact; low = minor; info = nit.\n"
         f"- At most {MAX_FINDINGS_PER_CALL} findings, most important first. Return an empty list if the code is fine.\n"
@@ -402,7 +449,10 @@ def make_agent_node(spec: AgentSpec):
         findings: List[dict] = []
         errors: List[str] = []
         with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
-            futures = [pool.submit(_run_agent_chunk, spec, state, c) for c in chunks]
+            futures = [
+                pool.submit(contextvars.copy_context().run, _run_agent_chunk, spec, state, c)
+                for c in chunks
+            ]
             for fut in futures:
                 try:
                     findings.extend(fut.result())
@@ -582,7 +632,20 @@ def orchestrator_node(state: AgentState):
                     llm_resolved = bool(d.get("resolution_note"))
                     d["tool_ref"] = d.get("tool_ref") or orig.get("tool_ref")
                     d["confidence"] = orig.get("confidence")
-                    d["agents"] = orig.get("agents")
+                    merged_agents = set(orig.get("agents") or ([orig["agent"]] if orig.get("agent") else []))
+                    for c in candidates:
+                        if c["file"] != d["file"] or c is orig:
+                            continue
+                        cl, dl = c.get("line"), d.get("line")
+                        if cl == dl and norm_category(c.get("category")) == norm_category(d.get("category")) or (
+                            cl is not None and dl is not None and abs(cl - dl) <= DEDUPE_LINE_WINDOW
+                            and SequenceMatcher(None, (c.get("message") or "").lower(), (d.get("message") or "").lower()).ratio() > 0.55
+                        ):
+                            merged_agents.update(c.get("agents") or ([c["agent"]] if c.get("agent") else []))
+                            d["confidence"] = max(confidence_of(d), confidence_of(c))
+                            if not d.get("tool_ref") and c.get("tool_ref"):
+                                d["tool_ref"] = c["tool_ref"]
+                    d["agents"] = sorted(merged_agents) if merged_agents else orig.get("agents")
                     if orig.get("resolution_note") and not llm_resolved:
                         d["resolution_note"] = orig.get("resolution_note")
                     if orig.get("needs_human_review") and not llm_resolved:
@@ -698,7 +761,10 @@ def orchestrator_node(state: AgentState):
     summary = "\n".join(lines) + "\n"
 
     def agent_feedback(agent: str) -> str:
-        items = [f for f in final if f.get("agent") == agent]
+        items = [
+            f for f in final
+            if f.get("agent") == agent or agent in (f.get("agents") or ())
+        ]
         if not items:
             return "- No issues found."
         return "\n".join(

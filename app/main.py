@@ -5,6 +5,7 @@ import logging
 import threading
 from contextlib import asynccontextmanager
 
+from typing import Optional
 from fastapi import FastAPI, Request, HTTPException, Depends, BackgroundTasks
 from sqlalchemy.orm import Session
 from dotenv import load_dotenv
@@ -35,7 +36,8 @@ async def lifespan(app: FastAPI):
         logger.error("GITHUB_WEBHOOK_SECRET is not set: every webhook request will be rejected.")
     stop = threading.Event()
     thread = None
-    if INLINE_WORKER and SessionLocal:
+    inline_enabled = INLINE_WORKER and os.getenv("INLINE_WORKER", "true").lower() in ("1", "true", "yes")
+    if inline_enabled and SessionLocal:
         from app.worker import run_worker
         thread = threading.Thread(target=run_worker, args=(stop,), name="inline-worker", daemon=True)
         thread.start()
@@ -80,11 +82,16 @@ def health_check(db: Session = Depends(get_db)):
     return {"status": "ok", "database_connected": db_connected}
 
 @app.get("/reviews")
-def list_reviews(limit: int = 20, db: Session = Depends(get_db)):
+def list_reviews(
+    limit: int = 20,
+    repo: Optional[str] = None,
+    status: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
     """Endpoint to inspect recent reviews stored in the database."""
     if not db:
         raise HTTPException(status_code=503, detail="Database session unavailable")
-    reviews = get_recent_reviews(db, limit=limit)
+    reviews = get_recent_reviews(db, limit=limit, repo=repo, status=status)
     return [
         {
             "id": r.id,
@@ -93,6 +100,10 @@ def list_reviews(limit: int = 20, db: Session = Depends(get_db)):
             "action": r.action,
             "commit_sha": r.commit_sha,
             "status": r.status,
+            "elapsed_seconds": getattr(r, "elapsed_seconds", None),
+            "llm_calls": getattr(r, "llm_calls", None),
+            "input_tokens": getattr(r, "input_tokens", None),
+            "output_tokens": getattr(r, "output_tokens", None),
             "summary_report": r.summary_report,
             "created_at": r.created_at.isoformat() if r.created_at else None
         }
@@ -112,7 +123,10 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks, db
     if not verify_signature(body, signature):
         raise HTTPException(status_code=403, detail="Invalid signature")
 
-    payload = await request.json()
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
     event_type = request.headers.get("X-GitHub-Event")
 
     if event_type == "pull_request":

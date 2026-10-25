@@ -46,20 +46,20 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
 - **Background processing** — reviews run in a background worker; the webhook responds within GitHub's 10-second limit.
 - **Durable job queue** — the `review_jobs` table survives restarts; failed jobs are retried (`JOB_MAX_ATTEMPTS`); stale jobs left by crashed workers are re-queued after `JOB_TIMEOUT_SECONDS`.
 - **Graceful shutdown** — on `SIGTERM`/`SIGINT` the worker finishes its current job, then exits.
-- **Secret redaction** — likely secrets in code are redacted before storage or LLM use (`app/security.py`).
+- **Secret redaction & pre-scan grounding** — likely secrets in code are redacted before storage or LLM use (`app/security.py:redact_secrets`), while changed lines containing redacted literals are tracked (`redacted_secret_lines`) and synthesized into Semgrep `[ERROR] hardcoded-secret` findings so pre-redaction never hides hardcoded credentials from static analysis or security agents.
 - **Large-PR handling** — code is split into chunks (max 8 per agent); lock files, binaries, and minified files are skipped; PRs are capped at 100 files / 200 KB per file.
 - **Diff-hunk validation & confidence scoring** (`app/findings.py`):
-  - Drops hallucinated findings (files or line numbers outside the changed diff hunks).
-  - Verifies cited `tool_ref` claims against real static analysis output to block fake tool evidence.
+  - Drops hallucinated findings (files or line numbers outside the changed diff hunks, after normalizing `\` and `./` file paths).
+  - Verifies cited `tool_ref` claims against real static analysis output (handling bracketed/shortened rule IDs) to block fake tool evidence.
   - Filters out low-confidence findings (`MIN_CONFIDENCE`, default 0.5) unless backed by static analysis.
   - Conflict resolution: tool evidence wins, followed by category priority (`security` > `bug` > `quality`). Unresolved ties without tool evidence are flagged as `needs human review`.
-  - Near-duplicate merging: merges findings on the same line (same category) or within ±3 lines with similar wording.
+  - Near-duplicate merging: merges findings on the same line (same category) or within ±3 lines with similar wording, preserving all contributing `agents`, highest `confidence`, and `tool_ref` across both deterministic deduplication and LLM reconciliation.
   - Tool-rule base severity: Semgrep `ERROR` rules default to at least `high`; Ruff style rules (`E/W/I/N/D/Q/COM/UP`) default to `low`.
   - Agreement boost: findings flagged by 2+ specialist agents gain confidence (+0.1) and are raised one severity level.
   - Severity capping: speculative findings without tool evidence are capped at `medium`.
   - Inline comment cap: caps inline review comments at `MAX_INLINE_COMMENTS` (default 15, highest severity first); overflow stays in the summary table.
 - **Pluggable agents** — agents are declared in `app/agents/registry.py`; add an `AgentSpec` to add an agent, or set `ENABLED_AGENTS` to run a subset. Agent prompts explicitly suppress trivial nitpicks (e.g., import ordering or purely stylistic preferences) to keep feedback high-signal.
-- **Static analysis grounding** (`app/agents/tools.py`) — runs **Ruff** (`--ignore=I001` for Python), **ESLint 9** (for `.js/.jsx/.mjs/.cjs/.ts/.tsx` via local `eslint` binary or `npx --yes eslint@9`), and **Semgrep** (`--config=auto --metrics=off`) in parallel.
+- **Static analysis grounding** (`app/agents/tools.py`) — runs **Ruff** (`--ignore=I001` for Python), **ESLint 9** (for `.js/.jsx/.mjs/.cjs/.ts/.tsx` via local `eslint` binary or `npx --yes eslint@9`), and **Semgrep** (`--config=auto --metrics=off`) in parallel with normalized `/` file paths across platforms.
 - **Fault-tolerant** — a failing agent or static tool never fails the whole review; problems are listed under "Review notes".
 - **Per-repository config** — an optional `.pragent.yml` in the repo root (read from the PR's *base* branch, so a PR can't weaken its own review):
   ```yaml
@@ -68,16 +68,17 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   exclude: ["docs/**", "*.md"]       # glob patterns of files not to review
   ```
 - **Partial-review warning** — if a PR is too large (more than 100 files, oversized files, or more than 8 LLM chunks), the summary comment lists exactly which files were not (fully) reviewed.
-- **Strict webhook auth** — every request must carry a valid `X-Hub-Signature-256`; if `GITHUB_WEBHOOK_SECRET` is unset, all requests are rejected (503).
+- **Strict webhook auth & validation** — every request must carry a valid `X-Hub-Signature-256`; if `GITHUB_WEBHOOK_SECRET` is unset, all requests are rejected (503); invalid signatures return 403 and malformed JSON payloads return 400.
 - **Idempotent on every push** (`synchronize`):
   - The summary is **one comment per PR, edited in place** (hidden HTML marker), showing the reviewed commit.
   - Inline comments are fingerprinted by file + the text of the flagged source line, so an issue already commented is **not re-posted**, even if its line number moved or the LLM re-worded it.
   - A commit that already has a posted review is skipped (webhook redelivery, `reopened` without new commits).
   - Queued jobs for the same PR are **superseded** by a newer push, and a review that finishes after the PR head moved on is not posted.
 - **Post-merge reviews** — a merged PR (`closed` + `merged: true`) gets a full review with a "Post-merge review" prefix.
-- **Built-in dashboard** — `/dashboard` displays review history (filterable by `repo` and `status`) along with a live **Job Queue Status** table showing recent background jobs, attempt counts, and errors; `/dashboard/review/{id}` shows ordered findings and the posted summary.
+- **Review telemetry & persistence** — thread- and context-safe `UsageTracker` (`contextvars`) records per-review `elapsed_seconds`, `llm_calls`, `input_tokens`, and `output_tokens` on `pr_reviews`, while `review_findings` stores per-finding `confidence`, `needs_human_review`, and multi-agent attribution.
+- **Built-in dashboard** — `/dashboard` displays review history (with latency/token telemetry and `repo`/`status` filters) along with a live **Job Queue Status** table (filtered by `repo`) showing recent background jobs, attempt counts, and errors; `/dashboard/review/{id}` shows review telemetry, findings ordered by severity and confidence (with confidence scores and `⚠️ needs human review` badges), and the posted summary.
 - **Structured logging** — stdout event stream (`LOG_LEVEL`, `LOG_FORMAT=text|json`).
-- **Database migrations** — schema changes run as a one-off admin process with Alembic (`alembic upgrade head`), never at app startup.
+- **Database migrations** — schema changes run as a one-off admin process with Alembic (`alembic upgrade head`, migrations `0001`–`0003`), never at app startup.
 - **Evaluation harness** — benchmarks the multi-agent system against a single-prompt baseline and a no-grounding ablation on labelled PRs with cross-file `related_context` (recall, human-judged precision, duplication, line accuracy, latency, cost, peer inter-annotator agreement, and error analysis): see [`eval/README.md`](eval/README.md).
 
 ## Project Structure
@@ -85,26 +86,26 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
 ```
 app/
   main.py                FastAPI app: /webhook, /health, /reviews, lifespan (inline worker)
-  dashboard.py           HTML dashboard: /dashboard (filters + job queue), /dashboard/review/{id}
-  review_service.py      Runs one review: agents → post to GitHub → store
+  dashboard.py           HTML dashboard: /dashboard (telemetry, filters + job queue), /dashboard/review/{id}
+  review_service.py      Runs one review: agents → post to GitHub → store review, findings & telemetry
   worker.py              Worker process: `python -m app.worker`
   job_queue.py           Database-backed job queue (enqueue / claim / retry / recover / supersede)
   agents/
-    orchestrator.py      LangGraph workflow (fetch → static analysis → agents → orchestrator)
+    orchestrator.py      LangGraph workflow (fetch → static analysis → agents → orchestrator) + UsageTracker
     registry.py          AgentSpec definitions + ENABLED_AGENTS
-    tools.py             Ruff / ESLint (JS & TS) / Semgrep runners
+    tools.py             Ruff / ESLint (JS & TS) / Semgrep runners (normalized cross-platform paths)
     context.py           Resolves imported files (Python/JS) for extra context
   github_integration.py  PyGithub: fetch files, repo config, post review/comments, idempotent upsert
   diff_utils.py          Diff hunk parsing, line mapping, snap-to-diff for inline comments
-  findings.py            Validation, tool-ref verification, confidence filtering, severity rules
-  security.py            Regex-based secret redaction
+  findings.py            Path normalization, validation, tool-ref verification, confidence & severity rules
+  security.py            Regex-based secret redaction + changed-line secret detection (redacted_secret_lines)
   schemas.py             Pydantic models (Finding, AgentFindings, ReconciledReview)
   models.py              SQLAlchemy tables (PullRequest, PRReview, ReviewFinding, PRFile, StaticAnalysisResult, ReviewJob)
   repo_config.py         Per-repo config parser (.pragent.yml: agents, min_severity, exclude)
-  db_service.py          Database read/write helpers (reviews, findings, jobs, files, static results)
+  db_service.py          Database read/write helpers (reviews, telemetry, findings, jobs, files, static results)
   database.py            Engine / session setup
   logging_config.py      Stdout logging setup (text / JSON format)
-alembic/                 Database migrations (admin process)
+alembic/                 Database migrations (0001_baseline, 0002_review_jobs, 0003_telemetry_columns)
 Procfile                 release (migrate) / web / worker process types
 docs/                    Flow, requirements, tech stack, proposal
 eval/                    Evaluation harness (see eval/README.md)
@@ -116,7 +117,7 @@ eval/                    Evaluation harness (see eval/README.md)
   judging.py             LLM-assisted judging helpers
   metrics.py             Precision, recall, duplication, line accuracy, latency, cost, peer agreement
   dataset/               Ground-truth labels, peer labels, and PR snapshots (with related_context)
-tests/                   Offline unit tests (`pytest tests/`)
+tests/                   Offline unit tests (`pytest tests/`, isolated via tests/conftest.py)
 ```
 
 ## Setup Instructions
@@ -222,11 +223,11 @@ pytest tests/test_findings.py -v
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/webhook` | GitHub webhook receiver (HMAC-verified) |
+| `POST` | `/webhook` | GitHub webhook receiver (HMAC-verified; 503 if secret unset, 403 on bad signature, 400 on invalid JSON) |
 | `GET` | `/health` | Health check + database connectivity status |
-| `GET` | `/reviews?limit=20` | Recent reviews (JSON) |
-| `GET` | `/dashboard` | Review history & job queue status (HTML; supports `?repo=`, `?status=`, `?limit=`) |
-| `GET` | `/dashboard/review/{id}` | Findings and summary of a single review |
+| `GET` | `/reviews` | Recent reviews with telemetry (JSON; supports `?limit=20`, `?repo=`, `?status=`) |
+| `GET` | `/dashboard` | Review history (with telemetry) & job queue status (HTML; supports `?repo=`, `?status=`, `?limit=`) |
+| `GET` | `/dashboard/review/{id}` | Single review detail: telemetry, findings (ordered by severity & confidence), and posted summary |
 
 ## Documentation
 

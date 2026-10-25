@@ -200,3 +200,121 @@ def test_stale_result_is_not_posted(service, monkeypatch):
     assert service["run"] == 1 and service["post"] == []
     db = service["db"]()
     assert db.query(PRReview).count() == 0
+
+
+def test_job_queue_claim_retry_and_stale_recovery(db_factory):
+    from datetime import timedelta
+    from app.job_queue import claim_next_job, mark_done, mark_failed, recover_stale_jobs, _now
+
+    db = db_factory()
+    j1 = enqueue_review(db, _job_payload(10, "opened"))
+    j2 = enqueue_review(db, _job_payload(11, "opened"))
+
+    claimed = claim_next_job(db)
+    assert claimed.id == j1.id and claimed.status == "running" and claimed.attempts == 1
+
+    # Fail once -> re-queued (attempts=1 < MAX_ATTEMPTS=3)
+    mark_failed(db, j1.id, "temporary error")
+    db.refresh(j1)
+    assert j1.status == "queued" and j1.last_error == "temporary error"
+
+    # Simulate stale running job exceeding timeout
+    j2.status = "running"
+    j2.attempts = 3
+    j2.locked_at = _now() - timedelta(seconds=2000)
+    db.commit()
+    recovered = recover_stale_jobs(db)
+    db.refresh(j2)
+    assert recovered == 1 and j2.status == "failed"
+
+    # Mark done
+    claimed_again = claim_next_job(db)
+    assert claimed_again.id == j1.id
+    mark_done(db, j1.id)
+    db.refresh(j1)
+    assert j1.status == "done" and j1.finished_at is not None
+
+
+def test_db_service_filters_and_static_deduplication(db_factory):
+    from app.db_service import get_recent_jobs, get_recent_reviews, save_pr_review, save_static_results
+    from app.models import StaticAnalysisResult
+
+    db = db_factory()
+    save_pr_review(db, "org/alpha", 1, "opened", summary_report="ok", status="posted")
+    save_pr_review(db, "org/beta", 2, "opened", summary_report="err", status="failed_to_post")
+
+    assert len(get_recent_reviews(db, repo="alpha")) == 1
+    assert len(get_recent_reviews(db, status="failed_to_post")) == 1
+
+    enqueue_review(db, _job_payload(1, "opened"))
+    assert len(get_recent_jobs(db, repo="o/r")) == 1
+    assert len(get_recent_jobs(db, repo="nonexistent")) == 0
+
+    # Retrying static analysis on same commit replaces rows instead of duplicating
+    save_static_results(db, "org/alpha", 1, "sha1", {"ruff": "out1", "semgrep": "out1"})
+    save_static_results(db, "org/alpha", 1, "sha1", {"ruff": "out2", "semgrep": "out2"})
+    rows = db.query(StaticAnalysisResult).filter_by(repo_name="org/alpha", commit_sha="sha1").all()
+    assert len(rows) == 2
+    assert {r.output for r in rows} == {"out2"}
+
+
+def test_resolve_related_python_and_js():
+    from app.agents.context import resolve_related
+
+    tree = {"app/db.py", "app/utils/helpers.py", "web/lib/api.js", "web/app.js"}
+    py_rel = resolve_related("app/main.py", "from app.db import x\nfrom .utils import helpers\n", tree)
+    assert py_rel == {"app/db.py", "app/utils/helpers.py"}
+
+    js_rel = resolve_related("web/app.js", "import api from './lib/api'\n", tree)
+    assert js_rel == {"web/lib/api.js"}
+
+
+def test_review_and_finding_telemetry_persisted(db_factory, monkeypatch):
+    from app.models import ReviewFinding
+
+    def fake_run(payload):
+        return {
+            "final_summary": "Summary",
+            "final_findings": [
+                {
+                    "file": "app/main.py",
+                    "line": 10,
+                    "severity": "high",
+                    "category": "security",
+                    "agent": "security",
+                    "agents": ["security", "bug_logic"],
+                    "confidence": 0.92,
+                    "message": "Hardcoded secret",
+                    "suggestion": "Use env var",
+                    "tool_ref": "semgrep hardcoded-secret",
+                    "resolution_note": "also reported by bug_logic; needs human review",
+                    "needs_human_review": True,
+                    "inline_line": 10,
+                }
+            ],
+            "inline_comments": [{"path": "app/main.py", "line": 10, "body": "x", "fingerprint": "abc"}],
+            "elapsed_seconds": 14.5,
+            "usage": {"llm_calls": 4, "input_tokens": 5200, "output_tokens": 1100},
+        }
+
+    monkeypatch.setattr(rs, "SessionLocal", db_factory)
+    monkeypatch.setattr(rs, "run_pr_review", fake_run)
+    monkeypatch.setattr(rs, "post_pr_review", lambda *a, **kw: True)
+    monkeypatch.setattr(rs, "get_head_sha", lambda payload: payload["pull_request"]["head"]["sha"])
+
+    rs.process_pr_review(_job_payload(5, "opened", sha="telem123"))
+
+    db = db_factory()
+    review = db.query(PRReview).filter_by(pr_number=5, commit_sha="telem123").one()
+    assert review.elapsed_seconds == 14.5
+    assert review.llm_calls == 4
+    assert review.input_tokens == 5200
+    assert review.output_tokens == 1100
+
+    finding = db.query(ReviewFinding).filter_by(review_id=review.id).one()
+    assert finding.confidence == 0.92
+    assert finding.needs_human_review is True
+    assert finding.posted_inline is True
+    assert finding.agent == "security, bug_logic"
+
+

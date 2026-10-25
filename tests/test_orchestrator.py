@@ -395,3 +395,50 @@ class TestSecretRedaction:
         result = redact_secrets(text)
         assert "BEGIN RSA PRIVATE KEY" not in result
         assert "[REDACTED]" in result
+
+    def test_redacted_secret_lines_detected_and_grounded(self, monkeypatch, mock_tools):
+        from app.security import redacted_secret_lines
+        code = "import os\napp_secret = 'super-secret-key-123'\nx = 1\n"
+        assert redacted_secret_lines(code) == [2]
+
+        files = [{
+            "filename": "src/app.py",
+            "status": "added",
+            "patch": "@@ -0,0 +1,3 @@\n+import os\n+app_secret = 'super-secret-key-123'\n+x = 1",
+            "content": code,
+        }]
+        from app.agents.orchestrator import fetch_code_node, static_analysis_node
+        state = {"offline": True, "files": files, "repo_config": {}}
+        fetched = fetch_code_node(state)
+        assert fetched["files"][0]["redacted_lines"] == [2]
+        assert "super-secret-key-123" not in fetched["files"][0]["content"]
+
+        static_out = static_analysis_node({**state, **fetched})
+        assert "src/app.py:2: [ERROR] hardcoded-secret" in static_out["static_results"]["semgrep"]
+
+    def test_merged_finding_appears_in_all_contributing_agent_feedback(self, monkeypatch, mock_tools):
+        import app.agents.orchestrator as orch
+
+        def fake_get_llm():
+            mock = MagicMock()
+
+            def make_structured(schema, **kwargs):
+                inner = MagicMock()
+                if schema == AgentFindings:
+                    inner.invoke.return_value = AgentFindings(findings=[
+                        Finding(file="src/app.py", line=5, severity="high", category="bug",
+                                message="Division by zero possible", confidence=0.85),
+                    ])
+                else:
+                    inner.invoke.side_effect = RuntimeError("skip reconcile")
+                return inner
+
+            mock.with_structured_output.side_effect = make_structured
+            return mock
+
+        monkeypatch.setattr(orch, "_get_llm", fake_get_llm)
+        result = orch.run_review_offline(SAMPLE_FILES)
+        assert "Division by zero possible" in result["code_quality_feedback"]
+        assert "Division by zero possible" in result["bug_logic_feedback"]
+        assert "Division by zero possible" in result["security_feedback"]
+

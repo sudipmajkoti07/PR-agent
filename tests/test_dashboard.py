@@ -23,7 +23,8 @@ class FakePullRequest:
 
 class FakeReview:
     def __init__(self, id, repo_name, pr_number, action="opened", status="posted",
-                 commit_sha="abc1234", summary_report="All good."):
+                 commit_sha="abc1234", summary_report="All good.",
+                 elapsed_seconds=12.4, llm_calls=4, input_tokens=4200, output_tokens=800):
         self.id = id
         self.repo_name = repo_name
         self.pr_number = pr_number
@@ -31,13 +32,18 @@ class FakeReview:
         self.status = status
         self.commit_sha = commit_sha
         self.summary_report = summary_report
+        self.elapsed_seconds = elapsed_seconds
+        self.llm_calls = llm_calls
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
         self.created_at = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
         self.pull_request = FakePullRequest()
 
 
 class FakeFinding:
     def __init__(self, id, severity, file, line, category, agent, message,
-                 suggestion=None, tool_ref=None, resolution_note=None, posted_inline=False):
+                 suggestion=None, tool_ref=None, resolution_note=None, posted_inline=False,
+                 confidence=0.85, needs_human_review=False):
         self.id = id
         self.severity = severity
         self.file = file
@@ -49,6 +55,8 @@ class FakeFinding:
         self.tool_ref = tool_ref
         self.resolution_note = resolution_note
         self.posted_inline = posted_inline
+        self.confidence = confidence
+        self.needs_human_review = needs_human_review
 
 
 SAMPLE_REVIEWS = [
@@ -84,7 +92,10 @@ SAMPLE_COUNTS = {
 def client(monkeypatch):
     """TestClient with mocked database queries."""
     # Patch the db_service functions used by the dashboard
-    monkeypatch.setattr("app.dashboard.get_recent_reviews", lambda db, limit=50: SAMPLE_REVIEWS)
+    monkeypatch.setattr("app.dashboard.get_recent_reviews",
+                        lambda db, limit=50, repo=None, status=None: SAMPLE_REVIEWS)
+    monkeypatch.setattr("app.dashboard.get_recent_jobs",
+                        lambda db, limit=10, repo=None: [])
     monkeypatch.setattr("app.dashboard.count_findings_by_review",
                         lambda db, ids: {k: v for k, v in SAMPLE_COUNTS.items() if k in ids})
     monkeypatch.setattr("app.dashboard.get_review", lambda db, rid: next(
@@ -219,6 +230,13 @@ class TestDashboardDetail:
         html = resp.text
         assert "/dashboard" in html
         assert "All reviews" in html
+
+    def test_detail_shows_telemetry_and_confidence(self, client):
+        resp = client.get("/dashboard/review/1")
+        html = resp.text
+        assert "12.4s" in html
+        assert "4,200 in / 800 out" in html
+        assert "confidence: 0.85" in html
 
     def test_detail_empty_findings(self, client):
         resp = client.get("/dashboard/review/2")

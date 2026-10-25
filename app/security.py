@@ -33,3 +33,17 @@ def redact_secrets(text):
         )
     text = _ASSIGNMENT.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}{m.group(2)}", text)
     return text
+
+
+def redacted_secret_lines(text):
+    """Returns 1-based line numbers where redact_secrets replaced a literal secret."""
+    if not text:
+        return []
+    redacted = redact_secrets(text)
+    if redacted == text:
+        return []
+    lines = []
+    for idx, (orig_ln, red_ln) in enumerate(zip(text.splitlines(), redacted.splitlines()), start=1):
+        if orig_ln != red_ln and REDACTED in red_ln:
+            lines.append(idx)
+    return lines

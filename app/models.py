@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, Boolean
+from sqlalchemy import Column, Integer, Float, String, Text, DateTime, ForeignKey, Boolean
 from sqlalchemy.orm import relationship
 from app.database import Base
 
@@ -35,6 +35,10 @@ class PRReview(Base):
     security_feedback = Column(Text, nullable=True)
     summary_report = Column(Text, nullable=False)
     status = Column(String(50), default="posted")
+    elapsed_seconds = Column(Float, nullable=True)
+    llm_calls = Column(Integer, nullable=True)
+    input_tokens = Column(Integer, nullable=True)
+    output_tokens = Column(Integer, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
     pull_request = relationship("PullRequest", back_populates="reviews")
@@ -51,10 +55,12 @@ class ReviewFinding(Base):
     severity = Column(String(20), nullable=False)
     category = Column(String(100), nullable=True)
     agent = Column(String(50), nullable=True)
+    confidence = Column(Float, nullable=True)
     message = Column(Text, nullable=False)
     suggestion = Column(Text, nullable=True)
     tool_ref = Column(String(500), nullable=True)
     resolution_note = Column(Text, nullable=True)
+    needs_human_review = Column(Boolean, default=False)
     posted_inline = Column(Boolean, default=False)
     created_at = Column(DateTime(timezone=True), default=utcnow)
 

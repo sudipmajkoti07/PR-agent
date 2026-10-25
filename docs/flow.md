@@ -38,9 +38,10 @@ GitHub webhook ─→ POST /webhook ─→ verify HMAC ─→ enqueue job (Postg
 ### 1. Webhook Receipt (`app/main.py`)
 
 - **GitHub** sends an HTTP POST on `pull_request` events: `opened`, `synchronize`, `reopened`, or `closed` with `merged: true`.
-- **FastAPI** enforces strict HMAC verification:
+- **FastAPI** enforces strict HMAC verification and payload validation:
   - If `GITHUB_WEBHOOK_SECRET` is not configured, requests are rejected with **HTTP 503** ("Webhook secret not configured") so the server never accepts unsigned traffic.
   - Verifies the `X-Hub-Signature-256` HMAC against the raw payload. Requests with invalid signatures are rejected with **HTTP 403**.
+  - Malformed JSON payloads are rejected with **HTTP 400** ("Invalid JSON payload").
 - Ignores other events/actions (including PRs closed without merging).
 - If a database is configured, the payload is enqueued into the `review_jobs` table and the endpoint returns `accepted` immediately.
 - If no database is available, the review runs in-process as a `BackgroundTask` (fallback mode).
@@ -84,29 +85,32 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
   - If the PR modifies more than 100 files (`MAX_FILES`), only the first 100 files are fetched, and a coverage warning is recorded.
   - Files exceeding 40K characters are truncated to the first 40K characters and flagged in coverage warnings.
   - Chunks exceeding the 8-chunk limit (`MAX_CHUNKS`) are skipped and flagged in coverage warnings.
-- **Redacts secrets** (API keys, passwords, private keys) before any storage or LLM use.
+- **Redacts secrets** (`app/security.py`):
+  - Before replacing literal secrets (API keys, passwords, private keys, database URLs) with `[REDACTED]`, `redacted_secret_lines` records the 1-based line numbers of changed diff lines that contained hardcoded secrets (`redacted_lines`).
+  - Both `patch` and `content` are then redacted in-place before any database persistence, static analysis, or LLM use.
 - Stores files in PostgreSQL.
 - Loads **imported/related files** as context (Python `import` and JS `require`/`import` resolution via `app/agents/context.py`).
 - Splits the code into **chunks** (max 40K chars each, max 8 chunks per agent).
 
 #### 5b. `static_analysis`
-- Runs **Ruff** (Python, `--output-format=concise --no-cache --ignore=I001` to ignore trivial import-order nitpicks), **ESLint 9** (JavaScript/TypeScript `.js/.jsx/.mjs/.cjs/.ts/.tsx`, via local `eslint` binary or `npx --yes eslint@9` with a built-in ruleset), and **Semgrep** (`--config=auto --metrics=off`) in parallel on a temporary copy of the files.
+- Runs **Ruff** (Python, `--output-format=concise --no-cache --ignore=I001` to ignore trivial import-order nitpicks), **ESLint 9** (JavaScript/TypeScript `.js/.jsx/.mjs/.cjs/.ts/.tsx`, via local `eslint` binary or `npx --yes eslint@9` with a built-in ruleset), and **Semgrep** (`--config=auto --metrics=off`) in parallel on a temporary copy of the files, normalizing file paths to forward slashes (`/`).
+- Synthesizes `<file>:<line>: [ERROR] hardcoded-secret` entries into Semgrep results for any changed lines recorded in `redacted_lines`, ensuring pre-redacted secrets remain grounded by static analysis.
 - Each tool runs in its own thread; a crash in one tool never stops the others.
-- Results are stored in PostgreSQL and passed to the agents.
+- Results are stored idempotently in PostgreSQL (replacing any prior rows for the same PR and commit SHA) and passed to the agents.
 
 #### 5c. Parallel Agents (fan-out)
 - Configured agents (subset of `code_quality`, `bug_logic`, `security`) run in parallel.
-- Each agent receives its relevant static tool output + code chunks and returns structured findings via OpenAI function calling (`AgentFindings` schema). Prompts instruct agents to skip trivial nitpicks (e.g., import ordering, minor formatting, purely stylistic preferences) and focus on actionable issues.
-- Each chunk runs in a thread pool (max 4 concurrent per agent).
+- Each agent receives its relevant static tool output + code chunks and returns structured findings via OpenAI function calling (`AgentFindings` schema). Prompts instruct agents to skip trivial nitpicks (e.g., import ordering, minor formatting, purely stylistic preferences), treat `[REDACTED]` in changed lines as hardcoded secret vulnerabilities, and focus on actionable issues.
+- Each chunk runs in a thread pool (max 4 concurrent per agent) with `contextvars.copy_context().run` so `UsageTracker` accumulates LLM call counts and input/output token usage in a thread- and context-isolated bucket per review.
 - The `bug_logic` agent additionally receives surrounding file context (imported files) to detect broken callers or cross-file contract violations.
 - A failing chunk or agent is reported under "Review notes" — other agents continue.
 - Each finding includes: `file`, `line`, `severity`, `category`, `message`, `suggestion`, `tool_ref`, `confidence`.
 
 #### 5d. `orchestrator` (fan-in)
-1. **Tool-ref verification** (`findings.py:verify_tool_refs`): clears `tool_ref` claims the static tools did not actually produce (blocks LLMs from inventing evidence).
-2. **Validation** (`findings.py:validate_findings`): drops hallucinated findings — file not in the PR, line not in a diff hunk, low confidence without tool evidence.
+1. **Tool-ref verification** (`findings.py:verify_tool_refs`): normalizes paths and rule tokens (including bracketed/parenthesized or shortened Semgrep IDs) and clears `tool_ref` claims the static tools did not actually produce (blocks LLMs from inventing evidence).
+2. **Validation** (`findings.py:validate_findings`): normalizes file paths (`\` → `/`, strips leading `./`) and drops hallucinated findings — file not in the PR, line not in a diff hunk, low confidence without tool evidence.
 3. **Deterministic de-duplication** (`orchestrator.py:_dedupe`): same file + same line (same category) or within ±3 lines with similar wording (`SequenceMatcher > 0.55`) → merge into one; the best finding (by `rank_key`: tool evidence > category priority > severity > confidence) survives. Unresolved ties without tool evidence are flagged as `needs human review`.
-4. **LLM reconciliation** (`orchestrator.py:_llm_reconcile`): the top 60 findings are sent to the LLM to merge duplicates, resolve conflicts, assign final severity, and write an overall summary. Original evidence (`tool_ref`, `confidence`, `agents`, and unresolved `needs_human_review` flags) is preserved across reconciliation.
+4. **LLM reconciliation** (`orchestrator.py:_llm_reconcile`): the top 60 findings are sent to the LLM to merge duplicates, resolve conflicts, assign final severity, and write an overall summary. Original evidence (`tool_ref`, max `confidence`, all contributing `agents` across matching candidates within the deduplication window, and unresolved `needs_human_review` flags) is preserved across reconciliation, and per-agent feedback strings include every merged finding where that agent contributed.
 5. **Severity rules** (`findings.py:apply_severity_rules`): enforces tool-rule base severity (Semgrep `ERROR` $\ge$ `high`, Ruff style rules = `low`), agreement boost (2+ agents → +0.1 confidence, +1 severity level), and severity capping (low confidence without tool evidence → capped at `medium`).
 6. **Per-repo minimum severity filtering**: drops any findings below `min_severity` set in `.pragent.yml` (default `info`), adding an informational note to the summary.
 7. **Anchor to diff lines** (`diff_utils.py:snap_line`): each finding is snapped to the nearest valid diff line (±3 lines tolerance) for inline commenting, capped at `MAX_INLINE_COMMENTS` (default 15, highest priority first; overflow remains in the summary table).
@@ -123,14 +127,16 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 
 ### 7. Persistence (`app/db_service.py`)
 
-- Review, findings, PR metadata, changed files, and static analysis output are saved to PostgreSQL.
-- Viewable at `/dashboard` (review history with `repo` and `status` filters, plus a **Job Queue Status** table showing recent background jobs, attempts, and errors) and `/dashboard/review/{id}` (findings detail and posted summary).
+- Review results, telemetry (`elapsed_seconds`, `llm_calls`, `input_tokens`, `output_tokens`), findings (including `confidence`, `needs_human_review`, and comma-joined contributing `agent` names), PR metadata, changed files, and static analysis output are saved to PostgreSQL.
+- Viewable at `/dashboard` (review history with `Telemetry` column and `repo`/`status` filters, plus a **Job Queue Status** table filtered by `repo` showing recent background jobs, attempts, and errors), `/dashboard/review/{id}` (review telemetry header, findings ordered by severity and confidence with confidence scores and `⚠️ needs human review` badges, and posted summary), and `/reviews` (JSON API with `?limit=`, `?repo=`, `?status=`).
 
 ## Error Handling
 
 | Scenario | Behaviour |
 |----------|-----------|
 | Webhook secret not configured | Rejected immediately with HTTP 503; error logged |
+| Invalid webhook HMAC signature | Rejected immediately with HTTP 403 |
+| Malformed webhook JSON payload | Rejected immediately with HTTP 400 |
 | Invalid/missing `.pragent.yml` | Logged as warning; review continues using server defaults |
 | An agent chunk fails | Error logged; other chunks and agents continue; noted in "Review notes" |
 | A static tool crashes | Caught; other tools run; noted in "Review notes" |

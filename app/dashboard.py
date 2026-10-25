@@ -57,6 +57,21 @@ def _sev_pills(counts: dict) -> str:
     )
 
 
+def _telemetry_cell(r) -> str:
+    elapsed = getattr(r, "elapsed_seconds", None)
+    in_tok = getattr(r, "input_tokens", None)
+    out_tok = getattr(r, "output_tokens", None)
+    calls = getattr(r, "llm_calls", None)
+    parts = []
+    if elapsed is not None:
+        parts.append(f"{elapsed:.1f}s")
+    if in_tok is not None or out_tok is not None:
+        parts.append(f"{(in_tok or 0) + (out_tok or 0):,} tok")
+    elif calls is not None:
+        parts.append(f"{calls} calls")
+    return " · ".join(parts) if parts else "—"
+
+
 @router.get("/dashboard", response_class=HTMLResponse)
 def dashboard(
     limit: int = 50,
@@ -66,7 +81,10 @@ def dashboard(
 ):
     if not db:
         raise HTTPException(status_code=503, detail="Database unavailable")
-    reviews = get_recent_reviews(db, limit=limit)
+    try:
+        reviews = get_recent_reviews(db, limit=limit, repo=repo, status=status)
+    except TypeError:
+        reviews = get_recent_reviews(db, limit=limit)
     if repo:
         reviews = [r for r in reviews if repo.lower() in (r.repo_name or "").lower()]
     if status:
@@ -78,13 +96,17 @@ def dashboard(
         f"<td>PR #{r.pr_number}</td>"
         f"<td>{html.escape(r.action or '')}</td>"
         f"<td>{_sev_pills(counts.get(r.id, {}))}</td>"
+        f"<td class='mut'>{_telemetry_cell(r)}</td>"
         f"<td><span class='pill {'ok' if r.status == 'posted' else 'bad'}'>{html.escape(r.status or '')}</span></td>"
         f"<td class='mut'>{r.created_at.strftime('%Y-%m-%d %H:%M') if r.created_at else ''}</td></tr>"
         for r in reviews
-    ) or "<tr><td colspan='7' class='mut'>No reviews yet.</td></tr>"
+    ) or "<tr><td colspan='8' class='mut'>No reviews yet.</td></tr>"
 
     try:
-        jobs = get_recent_jobs(db, limit=10)
+        try:
+            jobs = get_recent_jobs(db, limit=10, repo=repo)
+        except TypeError:
+            jobs = get_recent_jobs(db, limit=10)
         if repo:
             jobs = [j for j in jobs if repo.lower() in (j.repo_name or "").lower()]
     except Exception:
@@ -111,7 +133,7 @@ def dashboard(
         "<h1>PR Review History</h1><div class='sub'>Multi-agent reviews stored in PostgreSQL</div>"
         f"{filter_bar}"
         "<div class='card'><table><thead><tr><th>Review</th><th>Repository</th><th>PR</th><th>Event</th>"
-        f"<th>Findings</th><th>Status</th><th>Date</th></tr></thead><tbody>{rows}</tbody></table></div>"
+        f"<th>Findings</th><th>Telemetry</th><th>Status</th><th>Date</th></tr></thead><tbody>{rows}</tbody></table></div>"
         "<h2 class='sec'>Job Queue Status</h2>"
         "<div class='card'><table><thead><tr><th>Job</th><th>Repository</th><th>PR</th><th>Action</th>"
         f"<th>Status</th><th>Attempts</th><th>Last Error</th></tr></thead><tbody>{job_rows}</tbody></table></div>"
@@ -128,14 +150,22 @@ def dashboard_review(review_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Review not found")
     findings = sorted(
         get_findings_for_review(db, review_id),
-        key=lambda f: (SEVERITY_ORDER.get(f.severity, 9), f.file, f.line or 0),
+        key=lambda f: (
+            SEVERITY_ORDER.get(f.severity, 9),
+            -(getattr(f, "confidence", None) if getattr(f, "confidence", None) is not None else 0.0),
+            f.file,
+            f.line or 0,
+        ),
     )
     rows = "".join(
         f"<tr><td><span class='pill {f.severity}'>{SEVERITY_ICON.get(f.severity, '')} {f.severity}</span></td>"
         f"<td><code>{html.escape(f.file)}{':' + str(f.line) if f.line else ''}</code>"
         f"{' 💬' if f.posted_inline else ''}</td>"
-        f"<td>{html.escape(f.category or '')}<div class='mut'>{html.escape(f.agent or '')}</div></td>"
+        f"<td>{html.escape(f.category or '')}<div class='mut'>{html.escape(f.agent or '')}</div>"
+        f"{'<div class=mut>confidence: ' + f'{f.confidence:.2f}' + '</div>' if getattr(f, 'confidence', None) is not None else ''}"
+        f"</td>"
         f"<td>{html.escape(f.message)}"
+        f"{'<div class=mut>⚠️ needs human review</div>' if getattr(f, 'needs_human_review', False) else ''}"
         f"{'<div class=mut>💡 ' + html.escape(f.suggestion) + '</div>' if f.suggestion else ''}"
         f"{'<div class=mut>tool: ' + html.escape(f.tool_ref) + '</div>' if f.tool_ref else ''}"
         f"{'<div class=mut>note: ' + html.escape(f.resolution_note) + '</div>' if f.resolution_note else ''}"
@@ -144,12 +174,22 @@ def dashboard_review(review_id: int, db: Session = Depends(get_db)):
     ) or "<tr><td colspan='4' class='mut'>No findings stored for this review.</td></tr>"
     link = f"<a href='{html.escape(review.pull_request.pr_url)}'>open on GitHub</a>" \
         if review.pull_request and review.pull_request.pr_url else ""
+    telem_parts = []
+    if getattr(review, "elapsed_seconds", None) is not None:
+        telem_parts.append(f"latency <code>{review.elapsed_seconds:.1f}s</code>")
+    if getattr(review, "llm_calls", None) is not None:
+        telem_parts.append(f"LLM calls <code>{review.llm_calls}</code>")
+    if getattr(review, "input_tokens", None) is not None or getattr(review, "output_tokens", None) is not None:
+        in_t = getattr(review, "input_tokens", 0) or 0
+        out_t = getattr(review, "output_tokens", 0) or 0
+        telem_parts.append(f"tokens <code>{in_t:,} in / {out_t:,} out</code>")
+    telem_info = (" · " + " · ".join(telem_parts)) if telem_parts else ""
     body = (
         "<a class='back' href='/dashboard'>← All reviews</a>"
         f"<h1>{html.escape(review.repo_name)} · PR #{review.pr_number}</h1>"
         f"<div class='sub'>{html.escape(review.pull_request.title or '') if review.pull_request else ''} "
         f"· commit <code>{html.escape((review.commit_sha or '')[:8])}</code> · "
-        f"{review.created_at.strftime('%Y-%m-%d %H:%M') if review.created_at else ''} {link}</div>"
+        f"{review.created_at.strftime('%Y-%m-%d %H:%M') if review.created_at else ''}{telem_info} {link}</div>"
         "<h2 class='sec'>Findings (ordered by severity)</h2>"
         "<div class='card'><table><thead><tr><th>Severity</th><th>Location</th><th>Category</th>"
         f"<th>Issue</th></tr></thead><tbody>{rows}</tbody></table></div>"

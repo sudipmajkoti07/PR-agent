@@ -57,8 +57,8 @@ def run_system(system: str, pr: dict) -> dict:
         "elapsed_seconds": res["elapsed_seconds"],
         "usage": res["usage"],
         "errors": errors,
-        # a review where every agent crashed is a failed run, not a clean "no issues" review
-        "failed": bool(errors) and len(errors) >= len(enabled_agents()),
+        # a review where every agent crashed and produced no findings is a failed run
+        "failed": bool(errors) and not res.get("final_findings") and len(errors) >= len(enabled_agents()),
     }
 
 

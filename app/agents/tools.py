@@ -49,7 +49,7 @@ def run_ruff(directory_path: str) -> str:
             [sys.executable, "-m", "ruff", "check", "--output-format=concise", "--no-cache", "--ignore=I001", "."],
             directory_path,
         )
-        out = (result.stdout or "").strip()
+        out = (result.stdout or "").strip().replace("\\", "/")
         if not out and result.returncode not in (0, 1):
             return f"Error running ruff: {(result.stderr or '').strip()[:500]}"
         return out if out else "No Ruff issues found."
@@ -80,7 +80,7 @@ def run_eslint(directory_path: str) -> str:
             return f"ESLint failed: {(result.stderr or result.stdout or '').strip()[:500]}"
         lines = []
         for entry in data:
-            rel = os.path.relpath(entry["filePath"], directory_path)
+            rel = os.path.relpath(entry["filePath"], directory_path).replace("\\", "/")
             for m in entry.get("messages", []):
                 lines.append(f"{rel}:{m.get('line')}:{m.get('column')}: {m.get('ruleId')} {m.get('message')}")
         return "\n".join(lines) if lines else "No ESLint issues found."
@@ -102,8 +102,9 @@ def run_semgrep(directory_path: str) -> str:
         lines = []
         for r in data.get("results", []):
             extra = r.get("extra", {})
+            path = (r.get("path") or "").replace("\\", "/")
             lines.append(
-                f"{r.get('path')}:{r.get('start', {}).get('line')}: "
+                f"{path}:{r.get('start', {}).get('line')}: "
                 f"[{extra.get('severity')}] {r.get('check_id')} - {extra.get('message', '').strip()[:300]}"
             )
         if lines:

@@ -134,3 +134,30 @@ def test_apply_severity_rules_enforces_tool_base_severity():
     assert "Semgrep ERROR" in res[0].get("resolution_note", "")
     assert res[1]["severity"] == "low"
     assert "Ruff style rule" in res[1].get("resolution_note", "")
+
+
+def test_validate_findings_normalizes_backslash_and_relative_paths():
+    findings = [
+        {"file": "src\\app.py", "line": 3, "confidence": 0.8},
+        {"file": "./src/app.py", "line": 4, "confidence": 0.8},
+    ]
+    kept, dropped = validate_findings(findings, CHANGED_FILES)
+    assert len(kept) == 2
+    assert dropped == {}
+    assert kept[0]["file"] == "src/app.py"
+    assert kept[1]["file"] == "src/app.py"
+
+
+def test_verify_tool_refs_handles_brackets_and_windows_paths():
+    static_results = {
+        "ruff": "src/app.py:3:1: F401 unused import",
+        "semgrep": "src/app.py:7: [ERROR] python.lang.security.audit.eval-detected - eval found",
+    }
+    findings = [
+        {"file": "src\\app.py", "line": 3, "tool_ref": "ruff (F401)"},
+        {"file": "./src/app.py", "line": 7, "tool_ref": "semgrep [ERROR] eval-detected"},
+    ]
+    verified = verify_tool_refs(findings, static_results)
+    assert verified[0]["tool_ref"] == "ruff (F401)"
+    assert verified[1]["tool_ref"] == "semgrep [ERROR] eval-detected"
+

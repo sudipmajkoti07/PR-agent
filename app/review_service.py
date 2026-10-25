@@ -66,6 +66,8 @@ def process_pr_review(payload: dict) -> None:
     security = review_result.get("security_feedback")
     final_findings = review_result.get("final_findings", [])
     inline_comments = review_result.get("inline_comments", [])
+    elapsed_seconds = review_result.get("elapsed_seconds")
+    usage = review_result.get("usage") or {}
 
     logger.info("Generated report for PR #%s:\n%s", pr_number, summary_report)
 
@@ -99,6 +101,10 @@ def process_pr_review(payload: dict) -> None:
                 security_feedback=security,
                 summary_report=summary_report,
                 status=review_status,
+                elapsed_seconds=elapsed_seconds,
+                llm_calls=usage.get("llm_calls"),
+                input_tokens=usage.get("input_tokens"),
+                output_tokens=usage.get("output_tokens"),
             )
             save_findings(db, review.id, final_findings, posted_inline)
             logger.info("Saved review and %d findings to database for PR #%s.", len(final_findings), pr_number)

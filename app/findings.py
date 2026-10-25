@@ -88,12 +88,13 @@ def verify_tool_refs(findings: List[dict], static_results: Optional[Dict[str, st
         ref = (f.get("tool_ref") or "").strip()
         if ref:
             verified = False
+            fname = (f.get("file") or "").replace("\\", "/").lstrip("./")
             for tool, output in (static_results or {}).items():
                 if tool.lower() not in ref.lower():
                     continue
                 text = (output or "").replace("\\", "/")
-                if f.get("file") and f["file"] in text:
-                    tokens = [t for t in re.split(r"[\s:,/]+", ref) if t and t.lower() != tool.lower()]
+                if fname and fname in text:
+                    tokens = [t for t in re.split(r"[\s:,/\[\]()]+", ref) if t and t.lower() != tool.lower()]
                     tokens += [t.rsplit(".", 1)[-1] for t in tokens if "." in t]  # LLMs shorten semgrep ids
                     verified = not tokens or any(t in text for t in tokens)
                 if verified:
@@ -120,6 +121,13 @@ def validate_findings(findings: List[dict], changed: Dict[str, dict], enabled: b
     for original in findings:
         f = dict(original)
         f["confidence"] = confidence_of(f)
+        raw_file = f.get("file")
+        if raw_file and raw_file not in changed:
+            norm_file = raw_file.replace("\\", "/")
+            if norm_file.startswith("./"):
+                norm_file = norm_file[2:]
+            if norm_file in changed:
+                f["file"] = norm_file
         if enabled:
             info = changed.get(f.get("file"))
             if info is None:

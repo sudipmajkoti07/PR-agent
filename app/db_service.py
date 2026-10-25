@@ -7,6 +7,15 @@ def save_findings(db: Session, review_id: int, findings: List[dict], posted_inli
     for f in findings:
         agents = f.get("agents") or ([f["agent"]] if f.get("agent") else [])
         agent_str = ", ".join(agents)[:50] if agents else None
+        raw_conf = f.get("confidence")
+        try:
+            confidence = float(raw_conf) if raw_conf is not None else None
+        except (TypeError, ValueError):
+            confidence = None
+        needs_human = bool(
+            f.get("needs_human_review")
+            or "needs human review" in (f.get("resolution_note") or "").lower()
+        )
         db.add(ReviewFinding(
             review_id=review_id,
             file=f.get("file") or "",
@@ -14,10 +23,12 @@ def save_findings(db: Session, review_id: int, findings: List[dict], posted_inli
             severity=f.get("severity") or "info",
             category=f.get("category"),
             agent=agent_str,
+            confidence=confidence,
             message=f.get("message") or "",
             suggestion=f.get("suggestion"),
             tool_ref=f.get("tool_ref"),
             resolution_note=f.get("resolution_note"),
+            needs_human_review=needs_human,
             posted_inline=bool(posted_inline and f.get("inline_line") is not None),
         ))
     db.commit()
@@ -84,6 +95,11 @@ def save_static_results(
 ) -> None:
     """Stores static analysis tool outputs, e.g. {"ruff": "...", "semgrep": "..."}."""
     pr = _get_or_create_pr(db, repo_name, pr_number)
+    db.query(StaticAnalysisResult).filter(
+        StaticAnalysisResult.repo_name == repo_name,
+        StaticAnalysisResult.pr_number == pr_number,
+        StaticAnalysisResult.commit_sha == commit_sha,
+    ).delete()
     for tool, output in results.items():
         db.add(StaticAnalysisResult(
             pull_request_id=pr.id, repo_name=repo_name, pr_number=pr_number,
@@ -104,7 +120,11 @@ def save_pr_review(
     bug_logic_feedback: Optional[str] = None,
     security_feedback: Optional[str] = None,
     summary_report: str = "",
-    status: str = "posted"
+    status: str = "posted",
+    elapsed_seconds: Optional[float] = None,
+    llm_calls: Optional[int] = None,
+    input_tokens: Optional[int] = None,
+    output_tokens: Optional[int] = None,
 ) -> PRReview:
     """Creates or updates the PullRequest and records a new PRReview entry."""
     # Find or create parent PullRequest record
@@ -141,7 +161,11 @@ def save_pr_review(
         bug_logic_feedback=bug_logic_feedback,
         security_feedback=security_feedback,
         summary_report=summary_report,
-        status=status
+        status=status,
+        elapsed_seconds=elapsed_seconds,
+        llm_calls=llm_calls,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
     )
     db.add(review)
     db.commit()
@@ -163,9 +187,16 @@ def get_recent_reviews(
     return q.order_by(PRReview.created_at.desc()).limit(limit).all()
 
 
-def get_recent_jobs(db: Session, limit: int = 10) -> List[ReviewJob]:
-    """Retrieves recent background queue jobs ordered by id desc."""
-    return db.query(ReviewJob).order_by(ReviewJob.id.desc()).limit(limit).all()
+def get_recent_jobs(
+    db: Session,
+    limit: int = 10,
+    repo: Optional[str] = None,
+) -> List[ReviewJob]:
+    """Retrieves recent background queue jobs ordered by id desc, optionally filtered by repo."""
+    q = db.query(ReviewJob)
+    if repo:
+        q = q.filter(ReviewJob.repo_name.ilike(f"%{repo}%"))
+    return q.order_by(ReviewJob.id.desc()).limit(limit).all()
 
 def get_reviews_for_pr(db: Session, repo_name: str, pr_number: int) -> List[PRReview]:
     """Retrieves all review entries for a given repository and pull request number."""

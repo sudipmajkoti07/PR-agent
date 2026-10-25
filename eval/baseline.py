@@ -24,6 +24,8 @@ PROMPT = (
     "Rules:\n"
     "- `file` must be the exact path shown in the diff.\n"
     "- `line` must be a line number in the NEW version of the file, derived from the @@ hunk headers.\n"
+    "- `[REDACTED]` in the diff indicates a literal hardcoded secret or credential that was redacted "
+    "before scanning; report hardcoded secrets in changed lines as security vulnerabilities.\n"
     "- Assign a severity: critical, high, medium, low or info.\n"
     "- Return an empty list if the code is fine.\n\n"
     "## Pull request diff\n{diff}"

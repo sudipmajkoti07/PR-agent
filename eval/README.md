@@ -9,7 +9,7 @@ Benchmarks the **multi-agent** reviewer against a **single-prompt baseline** on 
 | `multi_agent` | The production LangGraph pipeline (static analysis, 3 agents, orchestrator) replayed offline |
 | `multi_agent_no_grounding` | Optional ablation: same pipeline, but agents get no Ruff/ESLint/Semgrep output |
 
-All systems use the same model (`OPENAI_MODEL`), temperature 0, `Finding` schema and secret redaction.
+All systems use the same model (`OPENAI_MODEL`), temperature 0, `Finding` schema and secret redaction (with prompts instructing the reviewer that `[REDACTED]` in changed lines represents a redacted hardcoded secret, and `multi_agent` synthesizing `[ERROR] hardcoded-secret` Semgrep alerts for redacted changed lines).
 
 ## Workflow
 
