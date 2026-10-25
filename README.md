@@ -44,7 +44,9 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
 
 - **HMAC webhook verification** — verifies `X-Hub-Signature-256` on every request.
 - **Background processing** — reviews run in a background worker; the webhook responds within GitHub's 10-second limit.
-- **Durable job queue** — the `review_jobs` table survives restarts; failed jobs are retried (`JOB_MAX_ATTEMPTS`); stale jobs left by crashed workers are re-queued after `JOB_TIMEOUT_SECONDS`.
+- **Durable job queue** — the `review_jobs` table survives restarts; failed jobs are retried (`JOB_MAX_ATTEMPTS`); the worker heartbeats running jobs, so only jobs whose worker stopped heartbeating for `JOB_TIMEOUT_SECONDS` are re-queued (long reviews are never run twice).
+- **Job cleanup** — webhook payloads are cleared from finished jobs (`done` / `failed` / `superseded`), and the worker purges finished jobs older than `JOB_RETENTION_DAYS` (default 30) once an hour.
+- **No false "clean" reviews** — if the PR files can't be fetched (e.g. GitHub App misconfigured) or every agent fails, the review raises `ReviewIncompleteError` and the job is retried instead of posting an empty "no issues found" review.
 - **Graceful shutdown** — on `SIGTERM`/`SIGINT` the worker finishes its current job, then exits.
 - **Secret redaction & pre-scan grounding** — likely secrets in code are redacted before storage or LLM use (`app/security.py:redact_secrets`), while changed lines containing redacted literals are tracked (`redacted_secret_lines`) and synthesized into Semgrep `[ERROR] hardcoded-secret` findings so pre-redaction never hides hardcoded credentials from static analysis or security agents.
 - **Large-PR handling** — code is split into chunks (max 8 per agent); lock files, binaries, and minified files are skipped; PRs are capped at 100 files / 200 KB per file.
@@ -67,6 +69,7 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   min_severity: low                  # hide findings below this level (default: info)
   exclude: ["docs/**", "*.md"]       # glob patterns of files not to review
   ```
+  Unknown agent names are ignored with a warning; if `agents` lists no known agent at all, the default agents run (so a typo can't silently turn off the review).
 - **Partial-review warning** — if a PR is too large (more than 100 files, oversized files, or more than 8 LLM chunks), the summary comment lists exactly which files were not (fully) reviewed.
 - **Strict webhook auth & validation** — every request must carry a valid `X-Hub-Signature-256`; if `GITHUB_WEBHOOK_SECRET` is unset, all requests are rejected (503); invalid signatures return 403 and malformed JSON payloads return 400.
 - **Idempotent on every push** (`synchronize`):
@@ -87,10 +90,11 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
 ```
 app/
   main.py                FastAPI app: /webhook, /health, /reviews, lifespan (inline worker)
+  auth.py                DASHBOARD_TOKEN check for /dashboard* and /reviews (Bearer or Basic password)
   dashboard.py           HTML dashboard: /dashboard (telemetry, filters + job queue), /dashboard/review/{id}
   review_service.py      Runs one review: agents → post to GitHub → store review, findings & telemetry
-  worker.py              Worker process: `python -m app.worker`
-  job_queue.py           Database-backed job queue (enqueue / claim / retry / recover / supersede)
+  worker.py              Worker process: `python -m app.worker` (job heartbeat + hourly purge)
+  job_queue.py           Database-backed job queue (enqueue / claim / heartbeat / retry / recover / supersede / purge)
   agents/
     orchestrator.py      LangGraph workflow (fetch → static analysis → agents → orchestrator) + UsageTracker
     registry.py          AgentSpec definitions + ENABLED_AGENTS
@@ -143,12 +147,14 @@ Copy `.env.example` to `.env` and fill in the values:
 | `DATABASE_URL` | Yes | — | PostgreSQL connection string |
 | `OPENAI_API_KEY` | Yes | — | OpenAI API key |
 | `OPENAI_MODEL` | No | `gpt-4o-mini` | Model name for all LLM calls |
+| `DASHBOARD_TOKEN` | Yes† | — | Token for `/dashboard*` and `/reviews` (Bearer token or Basic-auth password, any username) |
 | `ENABLED_AGENTS` | No | all three | Comma-separated subset, e.g. `code_quality,security` |
 | `LOG_LEVEL` | No | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 | `LOG_FORMAT` | No | `text` | `text` or `json` |
 | `INLINE_WORKER` | No | `true` | Worker runs inside the web service; set `false` to run separately |
 | `JOB_MAX_ATTEMPTS` | No | `3` | Max retries before a job is marked failed |
-| `JOB_TIMEOUT_SECONDS` | No | `900` | Running jobs older than this are re-queued |
+| `JOB_TIMEOUT_SECONDS` | No | `900` | Running jobs with no heartbeat for this long are re-queued |
+| `JOB_RETENTION_DAYS` | No | `30` | Finished jobs older than this are deleted |
 | `WORKER_POLL_SECONDS` | No | `2` | Worker poll interval |
 | `MIN_CONFIDENCE` | No | `0.5` | Drop findings below this confidence (unless backed by static analysis) |
 | `VALIDATE_DIFF_LINES` | No | `true` | Drop findings on lines outside the diff hunks |
@@ -156,6 +162,8 @@ Copy `.env.example` to `.env` and fill in the values:
 | `SEMGREP_CONFIG` | No | `p/default` | Semgrep ruleset (`auto` is not allowed because metrics are off) |
 
 *One of `GITHUB_PRIVATE_KEY_PATH` or `GITHUB_PRIVATE_KEY` is required.
+
+†Without it the dashboard and `/reviews` return 503 (closed by default); webhooks still work.
 
 ### 3. Running Locally
 
@@ -227,9 +235,11 @@ pytest tests/test_findings.py -v
 |--------|------|-------------|
 | `POST` | `/webhook` | GitHub webhook receiver (HMAC-verified; 503 if secret unset, 403 on bad signature, 400 on invalid JSON) |
 | `GET` | `/health` | Health check + database connectivity status |
-| `GET` | `/reviews` | Recent reviews with telemetry (JSON; supports `?limit=20`, `?repo=`, `?status=`) |
-| `GET` | `/dashboard` | Review history (with telemetry) & job queue status (HTML; supports `?repo=`, `?status=`, `?limit=`) |
-| `GET` | `/dashboard/review/{id}` | Single review detail: telemetry, findings (ordered by severity & confidence), and posted summary |
+| `GET` | `/reviews` | Recent reviews with telemetry (JSON; supports `?limit=` 1–200, default 20, `?repo=`, `?status=`). Requires `DASHBOARD_TOKEN` |
+| `GET` | `/dashboard` | Review history (with telemetry) & job queue status (HTML; supports `?repo=`, `?status=`, `?limit=`). Requires `DASHBOARD_TOKEN` |
+| `GET` | `/dashboard/review/{id}` | Single review detail: telemetry, findings (ordered by severity & confidence), and posted summary. Requires `DASHBOARD_TOKEN` |
+
+Authenticated endpoints return 401 on a missing/wrong token and 503 if `DASHBOARD_TOKEN` is unset. Example: `curl -H "Authorization: Bearer $DASHBOARD_TOKEN" http://localhost:8000/reviews`; in a browser, enter any username and the token as the password.
 
 ## Documentation
 

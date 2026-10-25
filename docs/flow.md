@@ -51,13 +51,17 @@ GitHub webhook ─→ POST /webhook ─→ verify HMAC ─→ enqueue job (Postg
 - Jobs are stored in the `review_jobs` PostgreSQL table.
 - When a new `synchronize` event arrives, any older **queued** (not yet running) jobs for the same PR are **superseded** — preventing stale reviews from running.
 - Workers claim jobs atomically with `FOR UPDATE SKIP LOCKED`, allowing safe horizontal scaling.
-- Jobs left `running` by a crashed worker are automatically re-queued after `JOB_TIMEOUT_SECONDS` (default 900s), up to `JOB_MAX_ATTEMPTS` (default 3) retries.
+- While a job runs, the worker **heartbeats** it (refreshes `locked_at` every `JOB_TIMEOUT_SECONDS / 3`, clamped to 5–60s), so a long review is never mistaken for a crashed one and run twice.
+- Jobs left `running` by a crashed worker (no heartbeat for `JOB_TIMEOUT_SECONDS`, default 900s) are automatically re-queued, up to `JOB_MAX_ATTEMPTS` (default 3) attempts.
 - Job statuses: `queued` → `running` → `done` / `failed` / `superseded`.
+- When a job reaches a final status, its webhook payload is cleared (`{}`); only the job row is kept for the dashboard.
+- Finished jobs older than `JOB_RETENTION_DAYS` (default 30) are deleted by `purge_old_jobs`.
 
 ### 3. Worker (`app/worker.py`)
 
 - The worker can run **inline** inside the web service (`INLINE_WORKER=true`, the default) or as a **separate process** (`python -m app.worker`).
-- Main loop: recover stale jobs → claim next job → run review → mark done/failed.
+- Main loop: purge old jobs (at most once an hour) → recover stale jobs → claim next job → run review (with a background heartbeat thread) → mark done/failed.
+- Any exception from the review, including `ReviewIncompleteError`, marks the attempt failed; the job is re-queued until `JOB_MAX_ATTEMPTS` is reached.
 - On `SIGTERM`/`SIGINT`: finishes the current job, then exits gracefully.
 
 ### 4. Review Service (`app/review_service.py`)
@@ -73,12 +77,13 @@ Before executing the graph, repository-level configuration is loaded:
 - **Per-repository config** (`app/repo_config.py`): Attempts to fetch `.pragent.yml` (or `.pragent.yaml`) from the PR's **base** branch via GitHub API (`fetch_repo_config_text`). Reading from the base branch prevents a PR from weakening its own review rules.
   - Supports: `agents` (subset of server-enabled agents), `min_severity` (hide findings below this level), and `exclude` (glob patterns of files not to review).
   - Malformed files or missing configs fall back to server defaults without failing the review.
+  - Unknown agent names are ignored with a warning; if `agents` contains no known agent, the default agents run instead of an empty review.
 - Dynamic graph compilation caches a compiled LangGraph workflow matching the active agent subset.
 
 The graph has four sequential stages with a parallel fan-out/fan-in in the middle:
 
 #### 5a. `fetch_code`
-- Fetches changed files (diff patch + full content at head commit) via PyGithub.
+- Fetches changed files (diff patch + full content at head commit) via PyGithub. If fetching fails (e.g. missing `GITHUB_APP_ID`/private key, no installation ID in the payload, GitHub API error), the node raises `ReviewIncompleteError` so the job is retried instead of posting an empty review.
 - Applies repository `exclude` glob patterns from `.pragent.yml` (e.g., `["docs/**", "*.md"]`), filtering out matching files and recording informational notes for the summary.
 - Skips lock files, binaries, and minified files.
 - **Coverage bounds & partial review tracking**:
@@ -103,7 +108,7 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 - Each agent receives its relevant static tool output + code chunks and returns structured findings via OpenAI function calling (`AgentFindings` schema). Prompts instruct agents to skip trivial nitpicks (e.g., import ordering, minor formatting, purely stylistic preferences), treat `[REDACTED]` in changed lines as hardcoded secret vulnerabilities, and focus on actionable issues.
 - Each chunk runs in a thread pool (max 4 concurrent per agent) with `contextvars.copy_context().run` so `UsageTracker` accumulates LLM call counts and input/output token usage in a thread- and context-isolated bucket per review.
 - The `bug_logic` agent additionally receives surrounding file context (imported files) to detect broken callers or cross-file contract violations.
-- A failing chunk or agent is reported under "Review notes" — other agents continue.
+- A failing chunk or agent is reported under "Review notes" — other agents continue. If **every** enabled agent fails and no findings were produced, `run_pr_review` raises `ReviewIncompleteError` instead of returning a misleading clean review.
 - Each finding includes: `file`, `line`, `severity`, `category`, `message`, `suggestion`, `tool_ref`, `confidence`.
 
 #### 5d. `orchestrator` (fan-in)
@@ -128,7 +133,8 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 ### 7. Persistence (`app/db_service.py`)
 
 - Review results, telemetry (`elapsed_seconds`, `llm_calls`, `input_tokens`, `output_tokens`), findings (including `confidence`, `needs_human_review`, and comma-joined contributing `agent` names), PR metadata, changed files, and static analysis output are saved to PostgreSQL.
-- Viewable at `/dashboard` (review history with `Telemetry` column and `repo`/`status` filters, plus a **Job Queue Status** table filtered by `repo` showing recent background jobs, attempts, and errors), `/dashboard/review/{id}` (review telemetry header, findings ordered by severity and confidence with confidence scores and `⚠️ needs human review` badges, and posted summary), and `/reviews` (JSON API with `?limit=`, `?repo=`, `?status=`).
+- Viewable at `/dashboard` (review history with `Telemetry` column and `repo`/`status` filters, plus a **Job Queue Status** table filtered by `repo` showing recent background jobs, attempts, and errors), `/dashboard/review/{id}` (review telemetry header, findings ordered by severity and confidence with confidence scores and `⚠️ needs human review` badges, and posted summary), and `/reviews` (JSON API with `?limit=` 1–200, `?repo=`, `?status=`).
+- All of these require `DASHBOARD_TOKEN` (`app/auth.py`), sent as a `Bearer` token or as the Basic-auth password; missing/wrong token → 401, `DASHBOARD_TOKEN` unset → 503.
 
 ## Error Handling
 
@@ -139,10 +145,14 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 | Malformed webhook JSON payload | Rejected immediately with HTTP 400 |
 | Invalid/missing `.pragent.yml` | Logged as warning; review continues using server defaults |
 | An agent chunk fails | Error logged; other chunks and agents continue; noted in "Review notes" |
+| Every agent fails / PR files can't be fetched | `ReviewIncompleteError`; nothing is posted and the job is retried (up to `JOB_MAX_ATTEMPTS`) |
+| `.pragent.yml` lists no known agents | Warning noted; default agents run |
+| Dashboard / `/reviews` without valid token | HTTP 401 (HTTP 503 if `DASHBOARD_TOKEN` is unset) |
 | A static tool crashes | Caught; other tools run; noted in "Review notes" |
 | LLM reconciliation fails | Falls back to the deterministic de-duplication result |
 | Database not configured | Reviews still run and are posted to GitHub (nothing is persisted) |
 | PR too large / file too large | Capped at 100 files, 40K chars/file, 8 chunks/agent; partial review banner explicitly lists all skipped and truncated files in the summary comment |
-| Worker crash during a job | Job re-queued automatically after `JOB_TIMEOUT_SECONDS`; up to `JOB_MAX_ATTEMPTS` retries |
+| Worker crash during a job | Heartbeat stops; job re-queued after `JOB_TIMEOUT_SECONDS`; up to `JOB_MAX_ATTEMPTS` attempts |
+| Long-running review | Heartbeat keeps the job claimed, so it is not re-queued and run twice |
 | Newer push arrives mid-review | Stale result discarded; queued jobs for the old commit are superseded |
 | Inline comment posting fails | Summary comment is still posted |

@@ -51,7 +51,7 @@ Technology stack used by the PR Review Multi-Agent System.
 | `review_findings` | Individual de-duplicated findings (file, line, severity, category, multi-agent `agent`, `confidence`, message, suggestion, `tool_ref`, `resolution_note`, `needs_human_review`, `posted_inline`) |
 | `pr_files` | Changed file snapshots (diff patch + full content at commit) |
 | `static_analysis_results` | Raw output from Ruff / ESLint / Semgrep per PR commit |
-| `review_jobs` | Durable job queue (payload, status, attempts, timestamps) |
+| `review_jobs` | Durable job queue (payload — cleared once finished, status, attempts, heartbeat `locked_at`, timestamps; purged after `JOB_RETENTION_DAYS`) |
 
 ## Security & Environment
 
@@ -59,6 +59,7 @@ Technology stack used by the PR Review Multi-Agent System.
 |-----------|---------|
 | **python-dotenv** | Environment variable management |
 | **HMAC SHA-256** | Webhook verification (`X-Hub-Signature-256`) |
+| **`DASHBOARD_TOKEN`** | Bearer / Basic-auth token for the dashboard and `/reviews`, compared in constant time (`hmac.compare_digest`) |
 | **cryptography** | GitHub App JWT signing (App ID + private key) |
 | **Regex-based secret redaction** | Detects and redacts API keys, passwords, private keys, and database URLs before storage or LLM use (`redact_secrets`), while tracking changed secret lines (`redacted_secret_lines`) for Semgrep `hardcoded-secret` synthesis |
 
