@@ -339,13 +339,23 @@ def static_analysis_node(state: AgentState):
 
     if files:
         with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
             for f in files:
                 if f.get("content") is None:
                     continue
-                path = os.path.join(tmp, f["filename"])
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(path, "w", encoding="utf-8") as fh:
-                    fh.write(f["content"])
+                try:
+                    path = os.path.realpath(os.path.join(root, f["filename"]))
+                    if os.path.commonpath([root, path]) != root:
+                        raise ValueError("path escapes the scan directory")
+                except ValueError:
+                    logger.warning("Skipping static analysis of unsafe path %r.", f["filename"])
+                    continue
+                try:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write(f["content"])
+                except (OSError, ValueError) as e:
+                    logger.warning("Could not write %r for static analysis: %s", f["filename"], e)
             with ThreadPoolExecutor(max_workers=len(TOOLS)) as pool:
                 futures = {name: pool.submit(fn, tmp) for name, fn in TOOLS.items()}
                 for name, fut in futures.items():
@@ -599,10 +609,9 @@ def orchestrator_node(state: AgentState):
     changed = {f["filename"]: f for f in files}
 
     # 1. validate (hallucinated lines / low confidence) -> deterministic de-dup -> LLM reconcile -> severity rules
+    validate_on = state["validate"] if "validate" in state else validation_enabled()
     checked = verify_tool_refs(raw, state.get("static_results"))
-    checked, dropped = validate_findings(
-        checked, changed, enabled=state["validate"] if "validate" in state else validation_enabled(),
-    )
+    checked, dropped = validate_findings(checked, changed, enabled=validate_on)
     if dropped:
         logger.info("Validation dropped findings: %s", dropped)
     merged = _dedupe(checked)
@@ -655,6 +664,10 @@ def orchestrator_node(state: AgentState):
                     d["agents"] = [d["agent"]] if d.get("agent") else None
                 resolved.append(d)
             resolved = verify_tool_refs(resolved, state.get("static_results"))
+            # The LLM may move or invent findings, so they must pass the same diff/confidence checks again.
+            resolved, re_dropped = validate_findings(resolved, changed, enabled=validate_on)
+            for reason, n in re_dropped.items():
+                dropped[reason] = dropped.get(reason, 0) + n
             # trust the orchestrator unless it returned nothing while serious findings existed
             serious = any(f["severity"] in ("critical", "high") for f in candidates)
             if resolved or not serious:

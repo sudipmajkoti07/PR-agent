@@ -32,7 +32,7 @@ Technology stack used by the PR Review Multi-Agent System.
 |------|----------|-------|
 | **Ruff** | Python | Fast Python linter, run via `python -m ruff check --output-format=concise --no-cache --ignore=I001` |
 | **ESLint 9** | JavaScript / TypeScript | Checks `.js/.jsx/.mjs/.cjs/.ts/.tsx` via local `eslint` binary or `npx --yes eslint@9` with a built-in ruleset; skipped if Node/npx is unavailable |
-| **Semgrep** | Python, JS, and more | `semgrep scan --config=auto --metrics=off` (needs network access); skipped if not installed |
+| **Semgrep** | Python, JS, and more | `semgrep scan --config=p/default --metrics=off` (ruleset via `SEMGREP_CONFIG`) (needs network access); skipped if not installed |
 
 ## Database & Persistence
 

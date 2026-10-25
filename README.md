@@ -59,7 +59,7 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   - Severity capping: speculative findings without tool evidence are capped at `medium`.
   - Inline comment cap: caps inline review comments at `MAX_INLINE_COMMENTS` (default 15, highest severity first); overflow stays in the summary table.
 - **Pluggable agents** — agents are declared in `app/agents/registry.py`; add an `AgentSpec` to add an agent, or set `ENABLED_AGENTS` to run a subset. Agent prompts explicitly suppress trivial nitpicks (e.g., import ordering or purely stylistic preferences) to keep feedback high-signal.
-- **Static analysis grounding** (`app/agents/tools.py`) — runs **Ruff** (`--ignore=I001` for Python), **ESLint 9** (for `.js/.jsx/.mjs/.cjs/.ts/.tsx` via local `eslint` binary or `npx --yes eslint@9`), and **Semgrep** (`--config=auto --metrics=off`) in parallel with normalized `/` file paths across platforms.
+- **Static analysis grounding** (`app/agents/tools.py`) — runs **Ruff** (`--ignore=I001` for Python), **ESLint 9** (for `.js/.jsx/.mjs/.cjs/.ts/.tsx` via local `eslint` binary or `npx --yes eslint@9`), and **Semgrep** (`--config=p/default --metrics=off`, override with `SEMGREP_CONFIG`) in parallel with normalized `/` file paths across platforms.
 - **Fault-tolerant** — a failing agent or static tool never fails the whole review; problems are listed under "Review notes".
 - **Per-repository config** — an optional `.pragent.yml` in the repo root (read from the PR's *base* branch, so a PR can't weaken its own review):
   ```yaml
@@ -153,6 +153,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `MIN_CONFIDENCE` | No | `0.5` | Drop findings below this confidence (unless backed by static analysis) |
 | `VALIDATE_DIFF_LINES` | No | `true` | Drop findings on lines outside the diff hunks |
 | `MAX_INLINE_COMMENTS` | No | `15` | Cap inline comments per review (overflow stays in the summary table) |
+| `SEMGREP_CONFIG` | No | `p/default` | Semgrep ruleset (`auto` is not allowed because metrics are off) |
 
 *One of `GITHUB_PRIVATE_KEY_PATH` or `GITHUB_PRIVATE_KEY` is required.
 

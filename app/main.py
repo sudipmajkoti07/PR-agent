@@ -6,7 +6,7 @@ import threading
 from contextlib import asynccontextmanager
 
 from typing import Optional
-from fastapi import FastAPI, Request, HTTPException, Depends, BackgroundTasks
+from fastapi import FastAPI, Request, HTTPException, Depends, BackgroundTasks, Query
 from sqlalchemy.orm import Session
 from dotenv import load_dotenv
 
@@ -84,7 +84,7 @@ def health_check(db: Session = Depends(get_db)):
 
 @app.get("/reviews", dependencies=[Depends(require_dashboard_auth)])
 def list_reviews(
-    limit: int = 20,
+    limit: int = Query(20, ge=1, le=200),
     repo: Optional[str] = None,
     status: Optional[str] = None,
     db: Session = Depends(get_db),

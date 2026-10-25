@@ -2,6 +2,12 @@ from typing import Optional, List
 from sqlalchemy.orm import Session
 from app.models import PullRequest, PRReview, PRFile, StaticAnalysisResult, ReviewFinding, ReviewJob
 
+
+def _clip(value: Optional[str], limit: int) -> Optional[str]:
+    """LLM free text can exceed a VARCHAR limit, which would make PostgreSQL reject every finding."""
+    return value[:limit] if value else value
+
+
 def save_findings(db: Session, review_id: int, findings: List[dict], posted_inline: bool = False) -> None:
     """Stores the final de-duplicated findings of a review."""
     for f in findings:
@@ -18,15 +24,15 @@ def save_findings(db: Session, review_id: int, findings: List[dict], posted_inli
         )
         db.add(ReviewFinding(
             review_id=review_id,
-            file=f.get("file") or "",
+            file=(f.get("file") or "")[:1000],
             line=f.get("line"),
             severity=f.get("severity") or "info",
-            category=f.get("category"),
+            category=_clip(f.get("category"), 100),
             agent=agent_str,
             confidence=confidence,
             message=f.get("message") or "",
             suggestion=f.get("suggestion"),
-            tool_ref=f.get("tool_ref"),
+            tool_ref=_clip(f.get("tool_ref"), 500),
             resolution_note=f.get("resolution_note"),
             needs_human_review=needs_human,
             posted_inline=bool(posted_inline and f.get("inline_line") is not None),

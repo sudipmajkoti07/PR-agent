@@ -27,7 +27,8 @@ def _should_skip(filename: str) -> bool:
     return base in SKIP_FILENAMES or filename.lower().endswith(SKIP_SUFFIXES)
 
 
-def _get_github_client(payload: dict):
+def _get_github_client(payload: dict) -> Github:
+    """Raises instead of returning None: a missing client must not look like an empty, reviewed PR."""
     app_id = os.getenv("GITHUB_APP_ID")
     key_path = os.getenv("GITHUB_PRIVATE_KEY_PATH", "github_app_key.pem")
     private_key = os.getenv("GITHUB_PRIVATE_KEY")
@@ -40,8 +41,7 @@ def _get_github_client(payload: dict):
             private_key = f.read().strip()
 
     if not app_id or not private_key:
-        logger.error("Missing App ID or Private Key.")
-        return None
+        raise RuntimeError("GitHub App not configured: missing GITHUB_APP_ID or private key")
 
     # Authenticate as GitHub App
     integration = GithubIntegration(app_id, private_key)
@@ -49,8 +49,7 @@ def _get_github_client(payload: dict):
     # Get Installation ID from webhook payload
     installation_id = payload.get("installation", {}).get("id")
     if not installation_id:
-        logger.error("No installation ID in payload.")
-        return None
+        raise RuntimeError("No installation ID in webhook payload")
 
     # Authenticate as the specific installation for this repo
     access_token = integration.get_access_token(installation_id).token
@@ -59,8 +58,6 @@ def _get_github_client(payload: dict):
 
 def _get_repo_and_pr(payload: dict):
     g = _get_github_client(payload)
-    if not g:
-        return None, None
     repo = g.get_repo(payload["repository"]["full_name"])
     pr = repo.get_pull(payload["pull_request"]["number"])
     return repo, pr

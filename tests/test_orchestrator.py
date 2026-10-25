@@ -451,6 +451,46 @@ class TestSecretRedaction:
         static_out = static_analysis_node({**state, **fetched})
         assert "src/app.py:2: [ERROR] hardcoded-secret" in static_out["static_results"]["semgrep"]
 
+    def test_non_secret_names_are_not_redacted(self):
+        from app.security import redact_secrets, redacted_secret_lines
+        code = 'author = "Jane Doe"\ntokenizer = "bert-base-uncased"\nsecretary = "Alice Smith"\n'
+        assert redact_secrets(code) == code
+        assert redacted_secret_lines(code) == []
+        assert "[REDACTED]" in redact_secrets('auth_token = "abc123xyz"')
+
+    def test_camel_case_secret_names_are_redacted(self):
+        from app.security import redact_secrets
+        for code in ('secretKey = "abc123xyz"', 'authHeader: "Bearer abc123"', 'tokenValue = "abc123xyz"'):
+            assert "[REDACTED]" in redact_secrets(code), code
+
+    def test_reconciled_findings_are_revalidated(self, monkeypatch, mock_tools):
+        import app.agents.orchestrator as orch
+        invented = [
+            Finding(file="src/app.py", line=5, severity="high", category="bug",
+                    message="Division by zero possible", agent="bug_logic"),
+            Finding(file="src/other.py", line=1, severity="critical", category="bug",
+                    message="Invented file", agent="bug_logic"),
+            Finding(file="src/app.py", line=400, severity="critical", category="bug",
+                    message="Invented line", agent="bug_logic"),
+        ]
+        monkeypatch.setattr(orch, "_llm_reconcile", lambda findings, notes: ReconciledReview(
+            findings=invented, overall_summary="s"))
+        bug = {**FINDING_BUG.model_dump(), "agent": "bug_logic"}
+        out = orch.orchestrator_node({"files": SAMPLE_FILES, "findings": [bug], "agent_errors": [],
+                                      "static_results": {}, "validate": True})
+        assert [(f["file"], f["line"]) for f in out["final_findings"]] == [("src/app.py", 5)]
+        assert out["validation_stats"] == {"not_in_pr": 1, "off_diff": 1}
+
+    def test_unsafe_or_unwritable_paths_do_not_fail_static_analysis(self, mock_tools):
+        from app.agents.orchestrator import static_analysis_node
+        files = [
+            {"filename": "../escape.py", "status": "added", "patch": None, "content": "x = 1\n"},
+            {"filename": "bad\x00name.py", "status": "added", "patch": None, "content": "x = 1\n"},
+            {"filename": "src/app.py", "status": "added", "patch": None, "content": "x = 1\n"},
+        ]
+        out = static_analysis_node({"offline": True, "files": files})
+        assert set(out["static_results"]) == {"ruff", "eslint", "semgrep"}
+
     def test_merged_finding_appears_in_all_contributing_agent_feedback(self, monkeypatch, mock_tools):
         import app.agents.orchestrator as orch
 
@@ -476,4 +516,31 @@ class TestSecretRedaction:
         assert "Division by zero possible" in result["code_quality_feedback"]
         assert "Division by zero possible" in result["bug_logic_feedback"]
         assert "Division by zero possible" in result["security_feedback"]
+
+
+class TestSemgrepRunner:
+    def test_semgrep_failure_is_not_reported_as_clean(self, monkeypatch):
+        import subprocess
+        from app.agents import tools
+        monkeypatch.setattr(tools.shutil, "which", lambda name: "semgrep")
+        monkeypatch.setattr(tools, "_run", lambda cmd, cwd: subprocess.CompletedProcess(
+            cmd, 2, stdout="", stderr="Cannot create auto config when metrics are off."))
+        out = tools.run_semgrep(".")
+        assert out.startswith("Semgrep failed (exit 2)")
+        assert "metrics are off" in out
+
+    def test_semgrep_uses_explicit_ruleset(self, monkeypatch):
+        import subprocess
+        from app.agents import tools
+        seen = {}
+
+        def fake_run(cmd, cwd):
+            seen["cmd"] = cmd
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"results": [], "errors": []}', stderr="")
+
+        monkeypatch.setattr(tools.shutil, "which", lambda name: "semgrep")
+        monkeypatch.setattr(tools, "_run", fake_run)
+        assert tools.run_semgrep(".") == "No Semgrep issues found."
+        assert "--config=auto" not in seen["cmd"]
+        assert f"--config={tools.SEMGREP_CONFIG}" in seen["cmd"]
 

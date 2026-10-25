@@ -88,7 +88,7 @@ def verify_tool_refs(findings: List[dict], static_results: Optional[Dict[str, st
         ref = (f.get("tool_ref") or "").strip()
         if ref:
             verified = False
-            fname = (f.get("file") or "").replace("\\", "/").lstrip("./")
+            fname = (f.get("file") or "").replace("\\", "/").removeprefix("./")
             for tool, output in (static_results or {}).items():
                 if tool.lower() not in ref.lower():
                     continue

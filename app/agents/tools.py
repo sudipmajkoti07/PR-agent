@@ -5,6 +5,8 @@ import subprocess
 import sys
 
 TIMEOUT = 180
+# Semgrep refuses `--config=auto` when metrics are off, so an explicit registry ruleset is required.
+SEMGREP_CONFIG = os.getenv("SEMGREP_CONFIG", "p/default")
 
 ESLINT_CONFIG = """export default [
   {
@@ -94,11 +96,16 @@ def run_semgrep(directory_path: str) -> str:
         exe = shutil.which("semgrep")
         if not exe:
             return "Semgrep not available in this environment (skipped)."
-        result = _run([exe, "scan", "--config=auto", "--metrics=off", "--json", "--quiet", "."], directory_path)
+        result = _run(
+            [exe, "scan", f"--config={SEMGREP_CONFIG}", "--metrics=off", "--json", "--quiet", "."], directory_path,
+        )
         try:
             data = json.loads(result.stdout or "{}")
         except json.JSONDecodeError:
             return f"Semgrep failed: {(result.stderr or result.stdout or '').strip()[:500]}"
+        if result.returncode not in (0, 1) and not data.get("results"):
+            detail = (result.stderr or "").strip() or str((data.get("errors") or ["no output"])[0])
+            return f"Semgrep failed (exit {result.returncode}): {detail[:500]}"
         lines = []
         for r in data.get("results", []):
             extra = r.get("extra", {})

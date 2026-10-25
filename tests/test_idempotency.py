@@ -101,6 +101,16 @@ def test_merged_review_has_its_own_summary_comment(pr):
     assert len(pr.issue_comments) == 2
 
 
+def test_missing_github_app_config_raises_instead_of_silently_skipping(monkeypatch):
+    monkeypatch.delenv("GITHUB_APP_ID", raising=False)
+    monkeypatch.delenv("GITHUB_PRIVATE_KEY", raising=False)
+    monkeypatch.setenv("GITHUB_PRIVATE_KEY_PATH", "does-not-exist.pem")
+    with pytest.raises(RuntimeError, match="not configured"):
+        gi.fetch_pr_files(PAYLOAD)
+    with pytest.raises(RuntimeError, match="not configured"):
+        gi.post_pr_review(PAYLOAD, "S", [])
+
+
 def test_inline_failure_falls_back_to_summary_only(pr, monkeypatch):
     from github import GithubException
 

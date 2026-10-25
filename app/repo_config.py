@@ -90,6 +90,10 @@ def parse_config(text: Optional[str]) -> RepoConfig:
             if unknown:
                 warnings.append(f"unknown agents in .pragent.yml ignored: {', '.join(unknown)}")
             agents = tuple(n for n in names if n in known)
+            if names and not agents:
+                # A typo must not silently turn the review into an empty "no issues found".
+                warnings.append("no known agents in .pragent.yml `agents`; running the default agents")
+                agents = None
         else:
             warnings.append("`agents` in .pragent.yml must be a list; ignored")
 

@@ -33,6 +33,13 @@ def test_invalid_values_ignored_with_warnings():
     assert len(cfg.warnings) == 3
 
 
+def test_only_unknown_agents_falls_back_to_defaults():
+    cfg = parse_config("agents: [securty, bug-logic]\n")
+    assert cfg.agents is None
+    assert any("default agents" in w for w in cfg.warnings)
+    assert parse_config("agents: []\n").agents == ()
+
+
 def test_broken_yaml_falls_back_to_defaults():
     cfg = parse_config("agents: [unclosed\n")
     assert cfg.agents is None and cfg.warnings

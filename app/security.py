@@ -13,7 +13,7 @@ _PATTERNS = [
 ]
 _ASSIGNMENT = re.compile(
     r"""(?ix)
-    (\b[\w\-]*(?:password|passwd|secret|token|api[_\-]?key|private[_\-]?key|auth)[\w\-]*\b
+    (\b[\w\-]*(?:password|passwd|secrets?(?-i:(?![a-z]))|tokens?(?-i:(?![a-z]))|api[_\-]?key|private[_\-]?key|auth(?-i:(?![a-z])))[\w\-]*\b
     \s*[:=]\s*)
     (["'])([^"'\n]{6,})\2
     """

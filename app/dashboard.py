@@ -1,6 +1,6 @@
 import html
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 
@@ -75,7 +75,7 @@ def _telemetry_cell(r) -> str:
 
 @router.get("/dashboard", response_class=HTMLResponse)
 def dashboard(
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=500),
     repo: Optional[str] = None,
     status: Optional[str] = None,
     db: Session = Depends(get_db),

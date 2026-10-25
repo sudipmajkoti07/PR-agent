@@ -93,7 +93,7 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 - Splits the code into **chunks** (max 40K chars each, max 8 chunks per agent).
 
 #### 5b. `static_analysis`
-- Runs **Ruff** (Python, `--output-format=concise --no-cache --ignore=I001` to ignore trivial import-order nitpicks), **ESLint 9** (JavaScript/TypeScript `.js/.jsx/.mjs/.cjs/.ts/.tsx`, via local `eslint` binary or `npx --yes eslint@9` with a built-in ruleset), and **Semgrep** (`--config=auto --metrics=off`) in parallel on a temporary copy of the files, normalizing file paths to forward slashes (`/`).
+- Runs **Ruff** (Python, `--output-format=concise --no-cache --ignore=I001` to ignore trivial import-order nitpicks), **ESLint 9** (JavaScript/TypeScript `.js/.jsx/.mjs/.cjs/.ts/.tsx`, via local `eslint` binary or `npx --yes eslint@9` with a built-in ruleset), and **Semgrep** (`--config=p/default --metrics=off`) in parallel on a temporary copy of the files, normalizing file paths to forward slashes (`/`).
 - Synthesizes `<file>:<line>: [ERROR] hardcoded-secret` entries into Semgrep results for any changed lines recorded in `redacted_lines`, ensuring pre-redacted secrets remain grounded by static analysis.
 - Each tool runs in its own thread; a crash in one tool never stops the others.
 - Results are stored idempotently in PostgreSQL (replacing any prior rows for the same PR and commit SHA) and passed to the agents.

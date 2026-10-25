@@ -80,6 +80,6 @@ PR snapshots in `eval/dataset/prs/*.json` can also include `related_context` (im
   independent check.
 - Failed runs (baseline error, or every agent crashed) are excluded from metrics and reported as `failed`.
 - Only run 1 (`--judge-run`) is put on the judging sheet to keep labelling effort manageable.
-- Ruff/Semgrep/ESLint behaviour depends on the machine (Semgrep `--config=auto` needs network access).
+- Ruff/Semgrep/ESLint behaviour depends on the machine (Semgrep downloads its `SEMGREP_CONFIG` ruleset, default `p/default`, so it needs network access).
 
 Tests for the metrics: `pytest tests/` (offline, no API key needed).
