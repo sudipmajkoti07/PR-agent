@@ -18,6 +18,10 @@ logger = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = int(os.getenv("JOB_MAX_ATTEMPTS", "3"))
 JOB_TIMEOUT_SECONDS = int(os.getenv("JOB_TIMEOUT_SECONDS", "900"))
+JOB_RETENTION_DAYS = int(os.getenv("JOB_RETENTION_DAYS", "30"))
+
+# Finished jobs never need the webhook payload again (it holds PR metadata); keep only the row.
+CLEARED_PAYLOAD = "{}"
 
 
 def _now() -> datetime:
@@ -44,7 +48,8 @@ def enqueue_review(db: Session, payload: dict, action: Optional[str] = None) -> 
                 ReviewJob.action.in_(COALESCE_ACTIONS),
             )
             .update(
-                {"status": "superseded", "finished_at": _now(), "last_error": "superseded by a newer push"},
+                {"status": "superseded", "finished_at": _now(), "last_error": "superseded by a newer push",
+                 "payload": CLEARED_PAYLOAD},
                 synchronize_session=False,
             )
         )
@@ -78,6 +83,7 @@ def recover_stale_jobs(db: Session) -> int:
             job.status = "failed"
             job.last_error = job.last_error or "worker died / timed out"
             job.finished_at = _now()
+            job.payload = CLEARED_PAYLOAD
         else:
             job.status = "queued"
         job.locked_at = None
@@ -106,12 +112,35 @@ def claim_next_job(db: Session) -> Optional[ReviewJob]:
     return job
 
 
+def heartbeat(db: Session, job_id: int) -> None:
+    """Refreshes `locked_at` so a long-running job is not mistaken for a crashed one."""
+    db.query(ReviewJob).filter(ReviewJob.id == job_id, ReviewJob.status == "running").update(
+        {"locked_at": _now()}, synchronize_session=False
+    )
+    db.commit()
+
+
+def purge_old_jobs(db: Session) -> int:
+    """Deletes finished jobs older than JOB_RETENTION_DAYS."""
+    cutoff = _now() - timedelta(days=JOB_RETENTION_DAYS)
+    deleted = (
+        db.query(ReviewJob)
+        .filter(ReviewJob.status.in_(("done", "failed", "superseded")), ReviewJob.finished_at < cutoff)
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    if deleted:
+        logger.info("Purged %d finished job(s) older than %d days.", deleted, JOB_RETENTION_DAYS)
+    return deleted
+
+
 def mark_done(db: Session, job_id: int) -> None:
     job = db.get(ReviewJob, job_id)
     if job:
         job.status = "done"
         job.finished_at = _now()
         job.locked_at = None
+        job.payload = CLEARED_PAYLOAD
         db.commit()
 
 
@@ -125,6 +154,7 @@ def mark_failed(db: Session, job_id: int, error: str) -> None:
     if job.attempts >= MAX_ATTEMPTS:
         job.status = "failed"
         job.finished_at = _now()
+        job.payload = CLEARED_PAYLOAD
     else:
         job.status = "queued"
     db.commit()

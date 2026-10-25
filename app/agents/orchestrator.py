@@ -275,7 +275,7 @@ def fetch_code_node(state: AgentState):
         files = fetch_pr_files(payload)
     except Exception as e:
         logger.error("Error fetching PR files: %s", e)
-        files = []
+        raise ReviewIncompleteError(f"could not fetch PR files: {type(e).__name__}: {e}") from e
     files, config_notes = _apply_repo_config(files, cfg)
 
     coverage: List[str] = []
@@ -833,6 +833,19 @@ def load_repo_config(payload: dict) -> RepoConfig:
         return RepoConfig()
 
 
+class ReviewIncompleteError(RuntimeError):
+    """The review could not actually run; posting it would look like a clean review."""
+
+
+def _raise_if_all_agents_failed(result: dict, agents: List[AgentSpec]) -> None:
+    if not agents or not result.get("chunks") or result.get("findings"):
+        return
+    errors = result.get("agent_errors") or []
+    failed = {a.name for a in agents if any(e.startswith(f"{a.name} agent:") for e in errors)}
+    if len(failed) == len(agents):
+        raise ReviewIncompleteError("every agent failed: " + "; ".join(errors)[:500])
+
+
 def run_pr_review(payload: dict) -> dict:
     """Entry point to trigger the LangGraph workflow with the full webhook payload."""
     started = time.time()
@@ -846,6 +859,7 @@ def run_pr_review(payload: dict) -> dict:
         "agent_errors": [],
     }
     result = graph_for(cfg).invoke(initial_state)
+    _raise_if_all_agents_failed(result, enabled_agents(cfg.agents))
     result["elapsed_seconds"] = round(time.time() - started, 1)
     result["usage"] = USAGE.snapshot()
     logger.info("Review finished in %ss.", result['elapsed_seconds'])

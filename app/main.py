@@ -16,6 +16,7 @@ from app.logging_config import setup_logging
 
 setup_logging()
 
+from app.auth import require_dashboard_auth
 from app.database import get_db, SessionLocal
 from app.db_service import get_recent_reviews
 from app.job_queue import enqueue_review
@@ -81,7 +82,7 @@ def health_check(db: Session = Depends(get_db)):
             logger.error("Database health check failed: %s", e)
     return {"status": "ok", "database_connected": db_connected}
 
-@app.get("/reviews")
+@app.get("/reviews", dependencies=[Depends(require_dashboard_auth)])
 def list_reviews(
     limit: int = 20,
     repo: Optional[str] = None,

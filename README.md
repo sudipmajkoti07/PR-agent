@@ -76,6 +76,7 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   - Queued jobs for the same PR are **superseded** by a newer push, and a review that finishes after the PR head moved on is not posted.
 - **Post-merge reviews** — a merged PR (`closed` + `merged: true`) gets a full review with a "Post-merge review" prefix.
 - **Review telemetry & persistence** — thread- and context-safe `UsageTracker` (`contextvars`) records per-review `elapsed_seconds`, `llm_calls`, `input_tokens`, and `output_tokens` on `pr_reviews`, while `review_findings` stores per-finding `confidence`, `needs_human_review`, and multi-agent attribution.
+- **Dashboard auth** — `/dashboard*` and `/reviews` require `DASHBOARD_TOKEN` (as a `Bearer` token or the Basic-auth password); if it is unset they return 503.
 - **Built-in dashboard** — `/dashboard` displays review history (with latency/token telemetry and `repo`/`status` filters) along with a live **Job Queue Status** table (filtered by `repo`) showing recent background jobs, attempt counts, and errors; `/dashboard/review/{id}` shows review telemetry, findings ordered by severity and confidence (with confidence scores and `⚠️ needs human review` badges), and the posted summary.
 - **Structured logging** — stdout event stream (`LOG_LEVEL`, `LOG_FORMAT=text|json`).
 - **Database migrations** — schema changes run as a one-off admin process with Alembic (`alembic upgrade head`, migrations `0001`–`0003`), never at app startup.

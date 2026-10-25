@@ -235,6 +235,44 @@ def test_job_queue_claim_retry_and_stale_recovery(db_factory):
     assert j1.status == "done" and j1.finished_at is not None
 
 
+def test_heartbeat_keeps_long_job_from_being_recovered(db_factory):
+    from datetime import timedelta
+    from app.job_queue import claim_next_job, heartbeat, recover_stale_jobs, _now
+
+    db = db_factory()
+    job = enqueue_review(db, _job_payload(20, "opened"))
+    claim_next_job(db)
+    job.locked_at = _now() - timedelta(seconds=2000)
+    db.commit()
+    heartbeat(db, job.id)
+    assert recover_stale_jobs(db) == 0
+    db.refresh(job)
+    assert job.status == "running"
+
+
+def test_finished_jobs_drop_payload_and_are_purged(db_factory):
+    from datetime import timedelta
+    from app.job_queue import CLEARED_PAYLOAD, claim_next_job, mark_done, purge_old_jobs, _now
+
+    db = db_factory()
+    old = enqueue_review(db, _job_payload(30, "opened"))
+    superseded = enqueue_review(db, _job_payload(31, "opened"))
+    enqueue_review(db, _job_payload(31, "synchronize"))
+    claim_next_job(db)
+    mark_done(db, old.id)
+    db.refresh(old)
+    db.refresh(superseded)
+    assert old.payload == CLEARED_PAYLOAD and superseded.payload == CLEARED_PAYLOAD
+
+    old_id, superseded_id = old.id, superseded.id
+    old.finished_at = _now() - timedelta(days=60)
+    db.commit()
+    assert purge_old_jobs(db) == 1
+    db.expire_all()
+    remaining = {j.id for j in db.query(ReviewJob).all()}
+    assert old_id not in remaining and superseded_id in remaining   # recent finished job kept
+
+
 def test_db_service_filters_and_static_deduplication(db_factory):
     from app.db_service import get_recent_jobs, get_recent_reviews, save_pr_review, save_static_results
     from app.models import StaticAnalysisResult

@@ -248,6 +248,41 @@ class TestAgentFailureIsolation:
         assert len(result.get("agent_errors", [])) >= 1
 
 
+class TestIncompleteReviewRaises:
+    """Live reviews that could not actually run must raise so the job queue retries them."""
+
+    def test_fetch_failure_raises(self, monkeypatch):
+        import app.agents.orchestrator as orch
+        from app.repo_config import RepoConfig
+
+        def boom(payload):
+            raise ConnectionError("GitHub down")
+
+        monkeypatch.setattr(orch, "load_repo_config", lambda payload: RepoConfig())
+        monkeypatch.setattr(orch, "fetch_pr_files", boom)
+        with pytest.raises(orch.ReviewIncompleteError, match="could not fetch PR files"):
+            orch.run_pr_review({"pull_request": {"number": 1}, "repository": {"full_name": "o/r"}})
+
+    def test_all_agents_failed_raises(self):
+        from app.agents.orchestrator import ReviewIncompleteError, _raise_if_all_agents_failed
+        agents = enabled_agents()
+        result = {"chunks": ["code"], "findings": [],
+                  "agent_errors": [f"{a.name} agent: RuntimeError: x" for a in agents]}
+        with pytest.raises(ReviewIncompleteError):
+            _raise_if_all_agents_failed(result, agents)
+
+    def test_some_agents_failed_does_not_raise(self):
+        from app.agents.orchestrator import _raise_if_all_agents_failed
+        agents = enabled_agents()
+        result = {"chunks": ["code"], "findings": [],
+                  "agent_errors": [f"{agents[0].name} agent: RuntimeError: x"]}
+        _raise_if_all_agents_failed(result, agents)
+
+    def test_no_chunks_does_not_raise(self):
+        from app.agents.orchestrator import _raise_if_all_agents_failed
+        _raise_if_all_agents_failed({"chunks": [], "findings": [], "agent_errors": []}, enabled_agents())
+
+
 class TestDeduplication:
     """Tests the deterministic de-duplication logic."""
 

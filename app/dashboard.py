@@ -4,13 +4,14 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 
+from app.auth import require_dashboard_auth
 from app.database import get_db
 from app.db_service import (
     get_recent_reviews, get_recent_jobs, get_review, get_findings_for_review, count_findings_by_review,
 )
 from app.schemas import SEVERITY_ORDER, SEVERITY_ICON
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_dashboard_auth)])
 
 CSS = """
 :root{--bg:#0b1020;--card:#131a2e;--line:#232c47;--txt:#e6e9f5;--mut:#8b94b3;--acc:#7c8cff}

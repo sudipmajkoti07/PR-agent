@@ -114,7 +114,7 @@ def client(monkeypatch):
     monkeypatch.setattr("app.main.SessionLocal", None)
     monkeypatch.setattr("app.database.SessionLocal", None)
     monkeypatch.setitem(app.dependency_overrides, get_db, fake_get_db)
-    return TestClient(app)
+    return TestClient(app, headers={"Authorization": "Bearer test-dashboard-token"})
 
 
 # ---- tests ------------------------------------------------------------------
@@ -246,6 +246,31 @@ class TestDashboardDetail:
     def test_detail_404_missing_review(self, client):
         resp = client.get("/dashboard/review/999")
         assert resp.status_code == 404
+
+
+class TestDashboardAuth:
+    """Dashboard and /reviews require DASHBOARD_TOKEN."""
+
+    @pytest.mark.parametrize("path", ["/dashboard", "/dashboard/review/1", "/reviews"])
+    def test_rejects_missing_token(self, client, path):
+        client.headers.pop("Authorization")
+        resp = client.get(path)
+        assert resp.status_code == 401
+        assert "Basic" in resp.headers["www-authenticate"]
+
+    def test_rejects_wrong_token(self, client):
+        resp = client.get("/dashboard", headers={"Authorization": "Bearer nope"})
+        assert resp.status_code == 401
+
+    def test_accepts_basic_auth_password(self, client):
+        client.headers.pop("Authorization")
+        resp = client.get("/dashboard", auth=("anyone", "test-dashboard-token"))
+        assert resp.status_code == 200
+
+    def test_closed_when_token_unset(self, client, monkeypatch):
+        monkeypatch.delenv("DASHBOARD_TOKEN")
+        resp = client.get("/dashboard")
+        assert resp.status_code == 503
 
 
 class TestSeverityPills:

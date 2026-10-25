@@ -8,6 +8,7 @@ import logging
 import os
 import signal
 import threading
+import time
 import traceback
 from typing import Optional
 
@@ -20,12 +21,28 @@ from app.logging_config import setup_logging  # noqa: E402
 setup_logging()
 
 from app.database import SessionLocal  # noqa: E402
-from app.job_queue import claim_next_job, mark_done, mark_failed, recover_stale_jobs  # noqa: E402
+from app.job_queue import (  # noqa: E402
+    JOB_TIMEOUT_SECONDS, claim_next_job, heartbeat, mark_done, mark_failed, purge_old_jobs, recover_stale_jobs,
+)
 from app.review_service import process_pr_review  # noqa: E402
 
 logger = logging.getLogger("app.worker")
 
 POLL_SECONDS = float(os.getenv("WORKER_POLL_SECONDS", "2"))
+HEARTBEAT_SECONDS = max(5.0, min(60.0, JOB_TIMEOUT_SECONDS / 3))
+PURGE_EVERY_SECONDS = 3600
+
+
+def _heartbeat_loop(job_id: int, done: threading.Event) -> None:
+    while not done.wait(HEARTBEAT_SECONDS):
+        db = SessionLocal()
+        try:
+            heartbeat(db, job_id)
+        except Exception:
+            db.rollback()
+            logger.exception("Heartbeat failed for job %s", job_id)
+        finally:
+            db.close()
 
 
 def run_worker(stop: Optional[threading.Event] = None) -> None:
@@ -36,9 +53,13 @@ def run_worker(stop: Optional[threading.Event] = None) -> None:
         return
 
     logger.info("Worker started (poll every %ss).", POLL_SECONDS)
+    last_purge = 0.0
     while not stop.is_set():
         db = SessionLocal()
         try:
+            if time.monotonic() - last_purge >= PURGE_EVERY_SECONDS:
+                last_purge = time.monotonic()
+                purge_old_jobs(db)
             recover_stale_jobs(db)
             job = claim_next_job(db)
             job_id = job.id if job else None
@@ -55,6 +76,10 @@ def run_worker(stop: Optional[threading.Event] = None) -> None:
             continue
 
         logger.info("Processing job %s", job_id)
+        beat_done = threading.Event()
+        beat = threading.Thread(target=_heartbeat_loop, args=(job_id, beat_done),
+                                name=f"heartbeat-{job_id}", daemon=True)
+        beat.start()
         try:
             process_pr_review(json.loads(payload_json))
             outcome, error = "done", None
@@ -62,6 +87,9 @@ def run_worker(stop: Optional[threading.Event] = None) -> None:
             logger.error("Job %s failed: %s", job_id, exc)
             logger.debug(traceback.format_exc())
             outcome, error = "failed", f"{type(exc).__name__}: {exc}"
+        finally:
+            beat_done.set()
+            beat.join(timeout=5)
 
         db = SessionLocal()
         try:
