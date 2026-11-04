@@ -1,5 +1,4 @@
 """Alembic environment. The database URL comes from the DATABASE_URL env var (12-factor III)."""
-import os
 from logging.config import fileConfig
 
 from alembic import context

@@ -12,16 +12,16 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from app.logging_config import setup_logging
+from app.logging_config import setup_logging  # noqa: E402
 
 setup_logging()
 
-from app.auth import require_dashboard_auth
-from app.database import get_db, SessionLocal
-from app.db_service import get_recent_reviews
-from app.job_queue import enqueue_review
-from app.review_service import process_pr_review
-from app.dashboard import router as dashboard_router
+from app.auth import require_dashboard_auth  # noqa: E402
+from app.database import get_db, SessionLocal  # noqa: E402
+from app.db_service import get_recent_reviews  # noqa: E402
+from app.job_queue import enqueue_review  # noqa: E402
+from app.review_service import process_pr_review  # noqa: E402
+from app.dashboard import router as dashboard_router  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +115,7 @@ def list_reviews(
 async def github_webhook(request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     signature = request.headers.get("X-Hub-Signature-256")
     body = await request.body()
-    
+
     # Verify the request came from GitHub. Never accept unsigned requests: without a configured
     # secret there is nothing to verify against, so the endpoint is closed.
     if not GITHUB_WEBHOOK_SECRET:

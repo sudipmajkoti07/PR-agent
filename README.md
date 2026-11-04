@@ -45,7 +45,7 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
 
 - **HMAC webhook verification** — verifies `X-Hub-Signature-256` on every request.
 - **Background processing** — reviews run in a background worker; the webhook responds within GitHub's 10-second limit.
-- **Durable job queue** — the `review_jobs` table survives restarts; failed jobs are retried (`JOB_MAX_ATTEMPTS`); the worker heartbeats running jobs, so only jobs whose worker stopped heartbeating for `JOB_TIMEOUT_SECONDS` are re-queued (long reviews are never run twice).
+- **Durable job queue** — the `review_jobs` table survives restarts; failed jobs are retried (`JOB_MAX_ATTEMPTS`) with exponential backoff (`JOB_RETRY_BACKOFF_SECONDS`, default 15s, tracked via `run_after`); the worker heartbeats running jobs, so only jobs whose worker stopped heartbeating for `JOB_TIMEOUT_SECONDS` are re-queued (long reviews are never run twice).
 - **Job cleanup** — webhook payloads are cleared from finished jobs (`done` / `failed` / `superseded`), and the worker purges finished jobs older than `JOB_RETENTION_DAYS` (default 30) once an hour.
 - **No false "clean" reviews** — if the PR files can't be fetched (e.g. GitHub App misconfigured) or every agent fails, the review raises `ReviewIncompleteError` and the job is retried instead of posting an empty "no issues found" review.
 - **Graceful shutdown** — on `SIGTERM`/`SIGINT` the worker finishes its current job, then exits.
@@ -84,11 +84,11 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   - A commit that already has a posted review is skipped (webhook redelivery, `reopened` without new commits).
   - Queued jobs for the same PR are **superseded** by a newer push, and a review that finishes after the PR head moved on is not posted.
 - **Post-merge reviews** — a merged PR (`closed` + `merged: true`) gets a full review with a "Post-merge review" prefix.
-- **Review telemetry & persistence** — thread- and context-safe `UsageTracker` (`contextvars`) records per-review `elapsed_seconds`, `llm_calls`, `input_tokens`, and `output_tokens` on `pr_reviews` (along with per-agent feedback for all four agents including `dependency_audit_feedback`), while `review_findings` stores per-finding `confidence`, `needs_human_review`, and multi-agent attribution. `pr_files` persists both changed PR files and surrounding context files (`status='context'`, imported files + repo manifests), and `fetch_code_node` / `static_analysis_node` reuse cached `pr_files` and `static_analysis_results` from PostgreSQL on job retries for the same commit.
+- **Review telemetry & persistence** — thread- and context-safe `UsageTracker` (`contextvars` + `threading.local()`) records per-review `elapsed_seconds`, `llm_calls`, `input_tokens`, and `output_tokens` on `pr_reviews` (along with per-agent feedback for all four agents including `dependency_audit_feedback`), while `review_findings` stores per-finding `confidence`, `needs_human_review`, and multi-agent attribution. `pull_requests` enforces a `(repo_name, pr_number)` uniqueness constraint with savepoint-based race recovery. `pr_files` persists both changed PR files and surrounding context files (`status='context'`, imported files + repo manifests), and `fetch_code_node` / `static_analysis_node` reuse cached `pr_files` and `static_analysis_results` from PostgreSQL on job retries for the same commit.
 - **Dashboard auth** — `/dashboard*` and `/reviews` require `DASHBOARD_TOKEN` (as a `Bearer` token or the Basic-auth password); if it is unset they return 503.
 - **Built-in dashboard** — `/dashboard` displays review history (with latency/token telemetry and `repo`/`status` filters) along with a live **Job Queue Status** table (filtered by `repo`) showing recent background jobs, attempt counts, and errors; `/dashboard/review/{id}` shows review telemetry, findings ordered by severity and confidence (with confidence scores, `⚠️ needs human review` badges, and inline source code snippets from `pr_files`), stored PR & context files, and the posted summary.
 - **Structured logging** — stdout event stream (`LOG_LEVEL`, `LOG_FORMAT=text|json`).
-- **Database migrations** — schema changes run as a one-off admin process with Alembic (`alembic upgrade head`, migrations `0001`–`0004`), never at app startup.
+- **Database migrations** — schema changes run as a one-off admin process with Alembic (`alembic upgrade head`, migrations `0001`–`0005`), never at app startup.
 - **Evaluation harness** — benchmarks the multi-agent system against a single-prompt baseline and a no-grounding ablation on labelled PRs with cross-file `related_context` (recall, human-judged precision, duplication, line accuracy, latency, cost, peer inter-annotator agreement, and error analysis): see [`eval/README.md`](eval/README.md).
 
 ## Project Structure
@@ -107,7 +107,7 @@ app/
     tools.py             Ruff / ESLint (JS & TS) / Semgrep / dep_audit runners (normalized cross-platform paths)
     dep_audit.py         Library documentation, OSV/CVE vulnerability, and PHP/Python/JS API misuse auditor
     context.py           Resolves imported files (Python/JS/PHP) and repo dependency manifests for context
-  github_integration.py  PyGithub: fetch files, repo config, post review/comments, idempotent upsert
+  github_integration.py  PyGithub: cached installation tokens, fetch files, repo config, post review/comments, idempotent upsert
   diff_utils.py          Diff hunk parsing, line mapping, snap-to-diff for inline comments
   findings.py            Path normalization, conflict marker scanner, validation, tool-ref verification, confidence & severity rules
   security.py            Regex-based secret redaction + changed-line secret detection (redacted_secret_lines)
@@ -117,7 +117,7 @@ app/
   db_service.py          Database read/write helpers (reviews, telemetry, findings, jobs, files, static results)
   database.py            Engine / session setup
   logging_config.py      Stdout logging setup (text / JSON format)
-alembic/                 Database migrations (0001_baseline, 0002_review_jobs, 0003_telemetry_columns, 0004_dependency_audit_feedback)
+alembic/                 Database migrations (0001_baseline .. 0005_job_backoff_and_pr_unique)
 Procfile                 release (migrate) / web / worker process types
 docs/                    Flow, requirements, tech stack, proposal
 eval/                    Evaluation harness (see eval/README.md)
@@ -160,9 +160,11 @@ Copy `.env.example` to `.env` and fill in the values:
 | `LOG_FORMAT` | No | `text` | `text` or `json` |
 | `INLINE_WORKER` | No | `true` | Worker runs inside the web service; set `false` to run separately |
 | `JOB_MAX_ATTEMPTS` | No | `3` | Max retries before a job is marked failed |
+| `JOB_RETRY_BACKOFF_SECONDS` | No | `15` | Base exponential backoff in seconds before retrying a failed job (capped at 300s) |
 | `JOB_TIMEOUT_SECONDS` | No | `900` | Running jobs with no heartbeat for this long are re-queued |
 | `JOB_RETENTION_DAYS` | No | `30` | Finished jobs older than this are deleted |
 | `WORKER_POLL_SECONDS` | No | `2` | Worker poll interval |
+| `GITHUB_TIMEOUT_SECONDS` | No | `30` | HTTP timeout in seconds for GitHub API requests |
 | `MIN_CONFIDENCE` | No | `0.5` | Drop findings below this confidence (unless backed by static analysis) |
 | `VALIDATE_DIFF_LINES` | No | `true` | Drop findings on lines outside the diff hunks |
 | `MAX_INLINE_COMMENTS` | No | `15` | Cap inline comments per review (overflow stays in the summary table) |

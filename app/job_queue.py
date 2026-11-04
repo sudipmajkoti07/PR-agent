@@ -10,6 +10,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.models import ReviewJob
@@ -19,6 +20,13 @@ logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = int(os.getenv("JOB_MAX_ATTEMPTS", "3"))
 JOB_TIMEOUT_SECONDS = int(os.getenv("JOB_TIMEOUT_SECONDS", "900"))
 JOB_RETENTION_DAYS = int(os.getenv("JOB_RETENTION_DAYS", "30"))
+
+
+def _retry_backoff_seconds(attempts: int) -> float:
+    base = float(os.getenv("JOB_RETRY_BACKOFF_SECONDS", "15"))
+    if base <= 0:
+        return 0.0
+    return min(300.0, base * (2 ** max(0, attempts - 1)))
 
 # Finished jobs never need the webhook payload again (it holds PR metadata); keep only the row.
 CLEARED_PAYLOAD = "{}"
@@ -93,10 +101,14 @@ def recover_stale_jobs(db: Session) -> int:
 
 
 def claim_next_job(db: Session) -> Optional[ReviewJob]:
-    """Atomically claims the oldest queued job (safe with several workers)."""
+    """Atomically claims the oldest eligible queued job (safe with several workers)."""
+    now = _now()
     job = (
         db.query(ReviewJob)
-        .filter(ReviewJob.status == "queued")
+        .filter(
+            ReviewJob.status == "queued",
+            or_(ReviewJob.run_after.is_(None), ReviewJob.run_after <= now),
+        )
         .order_by(ReviewJob.id)
         .with_for_update(skip_locked=True)
         .first()
@@ -106,7 +118,8 @@ def claim_next_job(db: Session) -> Optional[ReviewJob]:
         return None
     job.status = "running"
     job.attempts += 1
-    job.locked_at = _now()
+    job.locked_at = now
+    job.run_after = None
     db.commit()
     db.refresh(job)
     return job
@@ -145,7 +158,7 @@ def mark_done(db: Session, job_id: int) -> None:
 
 
 def mark_failed(db: Session, job_id: int, error: str) -> None:
-    """Re-queues the job until MAX_ATTEMPTS is reached, then marks it failed."""
+    """Re-queues the job with exponential backoff until MAX_ATTEMPTS is reached, then marks it failed."""
     job = db.get(ReviewJob, job_id)
     if not job:
         return
@@ -154,7 +167,10 @@ def mark_failed(db: Session, job_id: int, error: str) -> None:
     if job.attempts >= MAX_ATTEMPTS:
         job.status = "failed"
         job.finished_at = _now()
+        job.run_after = None
         job.payload = CLEARED_PAYLOAD
     else:
+        delay = _retry_backoff_seconds(job.attempts)
         job.status = "queued"
+        job.run_after = (_now() + timedelta(seconds=delay)) if delay > 0 else None
     db.commit()

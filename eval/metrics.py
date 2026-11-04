@@ -18,6 +18,7 @@ from difflib import SequenceMatcher
 from typing import Dict, List, Optional
 
 from app.diff_utils import snap_line, valid_right_lines
+from app.findings import norm_category
 
 LINE_TOLERANCE = 3          # +-lines for matching a finding to a ground-truth issue / snapping
 DUP_LINE_WINDOW = 3         # findings this close in the same file may be duplicates...
@@ -31,15 +32,6 @@ PRICES = {
     "gpt-4.1-mini": (0.40, 1.60),
     "gpt-4.1": (2.00, 8.00),
 }
-
-
-def norm_category(raw: Optional[str]) -> str:
-    c = (raw or "").lower()
-    if any(k in c for k in ("secur", "vuln", "inject", "secret", "xss", "auth")):
-        return "security"
-    if any(k in c for k in ("bug", "logic", "error", "edge", "race", "crash", "correct", "null")):
-        return "bug"
-    return "quality"
 
 
 def cost_usd(model: Optional[str], input_tokens: int, output_tokens: int) -> float:

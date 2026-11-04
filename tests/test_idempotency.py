@@ -245,6 +245,26 @@ def test_job_queue_claim_retry_and_stale_recovery(db_factory):
     assert j1.status == "done" and j1.finished_at is not None
 
 
+def test_job_queue_exponential_retry_backoff(db_factory, monkeypatch):
+    from datetime import timedelta
+    from app.job_queue import claim_next_job, mark_failed, _now
+
+    monkeypatch.setenv("JOB_RETRY_BACKOFF_SECONDS", "30")
+    db = db_factory()
+    job = enqueue_review(db, _job_payload(12, "opened"))
+    claimed = claim_next_job(db)
+    assert claimed.id == job.id
+
+    mark_failed(db, job.id, "rate limit")
+    db.refresh(job)
+    assert job.status == "queued" and job.run_after is not None
+    assert claim_next_job(db) is None  # not eligible until run_after expires
+
+    job.run_after = _now() - timedelta(seconds=1)
+    db.commit()
+    assert claim_next_job(db).id == job.id
+
+
 def test_heartbeat_keeps_long_job_from_being_recovered(db_factory):
     from datetime import timedelta
     from app.job_queue import claim_next_job, heartbeat, recover_stale_jobs, _now

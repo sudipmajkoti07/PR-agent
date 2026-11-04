@@ -50,7 +50,8 @@ GitHub webhook ─→ POST /webhook ─→ verify HMAC ─→ enqueue job (Postg
 
 - Jobs are stored in the `review_jobs` PostgreSQL table.
 - When a new `synchronize` event arrives, any older **queued** (not yet running) jobs for the same PR are **superseded** — preventing stale reviews from running.
-- Workers claim jobs atomically with `FOR UPDATE SKIP LOCKED`, allowing safe horizontal scaling.
+- Workers claim eligible jobs (`run_after IS NULL OR run_after <= now`) atomically with `FOR UPDATE SKIP LOCKED`, allowing safe horizontal scaling.
+- Failed attempts are re-queued with exponential backoff (`JOB_RETRY_BACKOFF_SECONDS * 2^(attempts-1)`, default 15s, capped at 300s) via `run_after` to prevent retry storms during transient API outages.
 - While a job runs, the worker **heartbeats** it (refreshes `locked_at` every `JOB_TIMEOUT_SECONDS / 3`, clamped to 5–60s), so a long review is never mistaken for a crashed one and run twice.
 - Jobs left `running` by a crashed worker (no heartbeat for `JOB_TIMEOUT_SECONDS`, default 900s) are automatically re-queued, up to `JOB_MAX_ATTEMPTS` (default 3) attempts.
 - Job statuses: `queued` → `running` → `done` / `failed` / `superseded`.
@@ -110,7 +111,7 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 #### 5c. Parallel Agents (fan-out)
 - Configured agents (subset of `code_quality`, `bug_logic`, `security`, `dependency_audit`) run in parallel.
 - Each agent receives its relevant static tool output + code chunks and returns structured findings via OpenAI function calling (`AgentFindings` schema). Prompts instruct agents to skip trivial nitpicks (e.g., import ordering, minor formatting, purely stylistic preferences), treat `[REDACTED]` in changed lines as hardcoded secret vulnerabilities, and focus on actionable issues.
-- Each chunk runs in a thread pool (max 4 concurrent per agent) with `contextvars.copy_context().run` so `UsageTracker` accumulates LLM call counts and input/output token usage in a thread- and context-isolated bucket per review.
+- Each chunk runs in a thread pool (max 4 concurrent per agent) with `contextvars.copy_context().run` so `UsageTracker` accumulates LLM call counts and input/output token usage in a thread- and context-isolated bucket (`contextvars` + `threading.local()`) per review.
 - The `bug_logic`, `security`, and `dependency_audit` agents additionally receive surrounding file context (imported files and repository dependency manifests) to detect broken callers, cross-file contract violations, security sanitizers/helpers, vulnerable libraries, and API calls that violate official library documentation.
 - A failing chunk or agent is reported under "Review notes" — other agents continue. If **every** enabled agent fails and no findings were produced, `run_pr_review` raises `ReviewIncompleteError` instead of returning a misleading clean review.
 - Each finding includes: `file`, `line`, `severity`, `category`, `message`, `suggestion`, `tool_ref`, `confidence`.
@@ -127,7 +128,7 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 
 ### 6. GitHub Posting (`app/github_integration.py`)
 
-- Authenticates as the GitHub App (App ID + private key → installation token).
+- Authenticates as the GitHub App (App ID + private key → installation token, cached in-memory until 60s before expiry with configurable `GITHUB_TIMEOUT_SECONDS`, default 30s).
 - **Inline comments**: groups findings by (file, line), posts as one PR review using `create_review`. Each comment carries a hidden fingerprint (`<!-- pr-agent:fp=... -->`) based on the source line text, so the same issue is never re-posted even if its line number shifts.
 - **Summary comment**: creates or **edits in place** a single comment per PR (identified by a hidden `<!-- pr-agent:summary:review -->` marker) containing:
   - An eye-catching `> ⚠️ **Partial review**` callout whenever files or chunks were truncated or omitted due to size limits.
@@ -137,7 +138,7 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 
 ### 7. Persistence (`app/db_service.py`)
 
-- Review results (including feedback for all four agents: `code_quality_feedback`, `bug_logic_feedback`, `security_feedback`, `dependency_audit_feedback`), telemetry (`elapsed_seconds`, `llm_calls`, `input_tokens`, `output_tokens`), findings (including `confidence`, `needs_human_review`, and comma-joined contributing `agent` names), PR metadata, changed files + surrounding context files (`status='context'`), and static analysis output are saved to PostgreSQL.
+- Review results (including feedback for all four agents: `code_quality_feedback`, `bug_logic_feedback`, `security_feedback`, `dependency_audit_feedback`), telemetry (`elapsed_seconds`, `llm_calls`, `input_tokens`, `output_tokens`), findings (including `confidence`, `needs_human_review`, and comma-joined contributing `agent` names), PR metadata (deduplicated via `uq_pull_requests_repo_pr` and race-safe nested savepoints), changed files + surrounding context files (`status='context'`), and static analysis output are saved to PostgreSQL.
 - Viewable at `/dashboard` (review history with `Telemetry` column and `repo`/`status` filters, plus a **Job Queue Status** table filtered by `repo` showing recent background jobs, attempts, and errors), `/dashboard/review/{id}` (review telemetry header, findings ordered by severity and confidence with inline code snippets from `pr_files`, expandable **Stored PR & Context Files** viewer, and posted summary), and `/reviews` (JSON API with `?limit=` 1–200, `?repo=`, `?status=`).
 - All of these require `DASHBOARD_TOKEN` (`app/auth.py`), sent as a `Bearer` token or as the Basic-auth password; missing/wrong token → 401, `DASHBOARD_TOKEN` unset → 503.
 

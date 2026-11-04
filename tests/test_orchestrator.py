@@ -588,8 +588,16 @@ class TestDependencyAudit:
         # Also anchors vulnerable Guzzle import to src/auth.php:2
         assert "src/auth.php:2: [ERROR] CVE-2022-31090" in out
 
-    def test_repo_manifest_grounds_changed_php_file(self):
+    def test_repo_manifest_grounds_changed_php_file(self, monkeypatch):
+        from app.agents.dep_audit import run_dep_audit
         from app.agents.orchestrator import static_analysis_node
+
+        monkeypatch.setattr("app.agents.orchestrator.TOOLS", {
+            "ruff": lambda d: "No Python files to check.",
+            "eslint": lambda d: "No JavaScript files to check.",
+            "semgrep": lambda d: "No Semgrep issues found.",
+            "dep_audit": run_dep_audit,
+        })
 
         files = [
             {
@@ -704,5 +712,15 @@ class TestDependencyAudit:
         assert rel == {"src/Services/AuthService.php", "src/helpers.php"}
         manifests = resolve_repo_manifests(["src/Controller.php"], tree)
         assert manifests == ["composer.json"]
+
+    def test_open_ended_version_constraints_not_misflagged(self):
+        from app.agents.dep_audit import _is_pinned_version, _parse_version
+
+        assert _parse_version(">=2.32.0") is None
+        assert _parse_version(">8.1") is None
+        assert _parse_version(">=2.0.0,<2.31.0") == (2, 31, 0)
+        assert _parse_version("==5.3.1") == (5, 3, 1)
+        assert _is_pinned_version("5.3.1") is True
+        assert _is_pinned_version("^5.3.1") is False
 
 

@@ -35,3 +35,7 @@ Thumbs.db
 
 # Evaluation run outputs (raw results, judging sheets, reports)
 eval/results/
+
+# Scratch files
+scratch/
+scratch*

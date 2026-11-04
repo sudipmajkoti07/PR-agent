@@ -38,15 +38,40 @@ _VER_NUM_RE = re.compile(r"\d+")
 
 
 def _parse_version(ver: str) -> Optional[Tuple[int, ...]]:
-    """Extracts a comparable integer tuple from a version string like '^8.1.2' or '==2.25.0'."""
+    """Extracts a comparable integer tuple from a version constraint.
+
+    Open-ended lower-bound constraints like `>=2.32.0` or `>1.0` without an upper bound resolve to
+    the latest release and return None so they are not misreported as pinned to an old version.
+    """
     if not ver:
         return None
-    cleaned = ver.strip().lstrip("=<>~^vV")
-    cleaned = cleaned.split(",")[0].split("|")[0].strip()
+    raw = ver.strip()
+    parts = [p.strip() for p in re.split(r"[,|]", raw) if p.strip()]
+    if not parts:
+        return None
+    # Prefer an explicit upper bound (`<=` or `<`) when a compound range is given
+    chosen = parts[0]
+    for p in parts:
+        if p.startswith(("<=", "<")):
+            chosen = p
+            break
+    if chosen.startswith((">=", ">")) and not any(p.startswith(("<", "=", "~", "^")) for p in parts):
+        return None
+    cleaned = chosen.lstrip("=<>~^vV").strip()
     if not cleaned or cleaned in ("*", "latest", "dev-master", "dev-main"):
         return None
     nums = [int(x) for x in _VER_NUM_RE.findall(cleaned)[:4]]
     return tuple(nums) if nums else None
+
+
+def _is_pinned_version(ver: str) -> bool:
+    """True when the version constraint represents a concrete version suitable for OSV point queries."""
+    if not ver:
+        return False
+    s = ver.strip()
+    if any(ch in s for ch in ("^", "~", ">", "<", "*", "|", ",")):
+        return False
+    return bool(_parse_version(s))
 
 
 def _version_lt(ver_tuple: Tuple[int, ...], target: Tuple[int, ...]) -> bool:
@@ -523,7 +548,7 @@ def _query_osv(deps: List[dict]) -> Dict[int, List[Tuple[str, str]]]:
     queries = []
     idx_map = []
     for i, d in enumerate(deps[:MAX_ONLINE_PACKAGES]):
-        if d["name"].lower() == "php" or not d.get("parsed_version"):
+        if d["name"].lower() == "php" or not d.get("parsed_version") or not _is_pinned_version(d.get("version", "")):
             continue
         ver_clean = ".".join(str(x) for x in d["parsed_version"])
         queries.append({"package": {"name": d["name"], "ecosystem": d["ecosystem"]}, "version": ver_clean})

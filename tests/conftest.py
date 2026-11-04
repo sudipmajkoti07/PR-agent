@@ -5,5 +5,6 @@ import os
 os.environ["DATABASE_URL"] = ""
 os.environ["INLINE_WORKER"] = "false"
 os.environ.setdefault("DEP_AUDIT_ONLINE", "false")
+os.environ.setdefault("JOB_RETRY_BACKOFF_SECONDS", "0")
 os.environ.setdefault("GITHUB_WEBHOOK_SECRET", "test-secret-123")
 os.environ.setdefault("DASHBOARD_TOKEN", "test-dashboard-token")

@@ -1,4 +1,5 @@
 from typing import Optional, List, Tuple, Dict
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.models import PullRequest, PRReview, PRFile, StaticAnalysisResult, ReviewFinding, ReviewJob
 
@@ -61,9 +62,23 @@ def _get_or_create_pr(db: Session, repo_name: str, pr_number: int, title=None, a
         PullRequest.pr_number == pr_number
     ).first()
     if not pr:
-        pr = PullRequest(repo_name=repo_name, pr_number=pr_number, title=title, author=author, pr_url=pr_url)
-        db.add(pr)
-        db.flush()
+        try:
+            with db.begin_nested():
+                pr = PullRequest(repo_name=repo_name, pr_number=pr_number, title=title, author=author, pr_url=pr_url)
+                db.add(pr)
+                db.flush()
+        except IntegrityError:
+            pr = db.query(PullRequest).filter(
+                PullRequest.repo_name == repo_name,
+                PullRequest.pr_number == pr_number
+            ).first()
+    else:
+        if title:
+            pr.title = title
+        if author:
+            pr.author = author
+        if pr_url:
+            pr.pr_url = pr_url
     return pr
 
 def save_pr_code(
@@ -213,29 +228,7 @@ def save_pr_review(
     output_tokens: Optional[int] = None,
 ) -> PRReview:
     """Creates or updates the PullRequest and records a new PRReview entry."""
-    # Find or create parent PullRequest record
-    pr = db.query(PullRequest).filter(
-        PullRequest.repo_name == repo_name,
-        PullRequest.pr_number == pr_number
-    ).first()
-
-    if not pr:
-        pr = PullRequest(
-            repo_name=repo_name,
-            pr_number=pr_number,
-            title=title,
-            author=author,
-            pr_url=pr_url
-        )
-        db.add(pr)
-        db.flush()
-    else:
-        if title:
-            pr.title = title
-        if author:
-            pr.author = author
-        if pr_url:
-            pr.pr_url = pr_url
+    pr = _get_or_create_pr(db, repo_name, pr_number, title=title, author=author, pr_url=pr_url)
 
     review = PRReview(
         pull_request_id=pr.id,

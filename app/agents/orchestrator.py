@@ -90,11 +90,17 @@ class UsageTracker(BaseCallbackHandler):
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._default = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
+        self._local = threading.local()
 
     def _bucket(self) -> dict:
         bucket = _USAGE_CTX.get()
-        return bucket if bucket is not None else self._default
+        if bucket is not None:
+            return bucket
+        bucket = getattr(self._local, "bucket", None)
+        if bucket is None:
+            bucket = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
+            self._local.bucket = bucket
+        return bucket
 
     @property
     def calls(self) -> int:
@@ -112,7 +118,7 @@ class UsageTracker(BaseCallbackHandler):
         with self._lock:
             bucket = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
             _USAGE_CTX.set(bucket)
-            self._default = bucket
+            self._local.bucket = bucket
 
     def snapshot(self) -> dict:
         with self._lock:

@@ -1,7 +1,10 @@
+import hashlib
 import logging
 import os
 import re
-from typing import List, Optional
+import threading
+import time
+from typing import Dict, List, Optional, Tuple
 from github import GithubIntegration, Github, GithubException
 
 from app.agents.context import resolve_related, resolve_repo_manifests
@@ -20,6 +23,11 @@ SKIP_SUFFIXES = (
     ".min.js", ".min.css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".pdf",
     ".zip", ".gz", ".woff", ".woff2", ".ttf", ".eot", ".mp4", ".lock", ".pem", ".key",
 )
+
+
+GITHUB_TIMEOUT = int(os.getenv("GITHUB_TIMEOUT_SECONDS", "30"))
+_TOKEN_CACHE: Dict[Tuple[str, str, int], Tuple[str, float]] = {}
+_TOKEN_LOCK = threading.Lock()
 
 
 def _should_skip(filename: str) -> bool:
@@ -43,17 +51,26 @@ def _get_github_client(payload: dict) -> Github:
     if not app_id or not private_key:
         raise RuntimeError("GitHub App not configured: missing GITHUB_APP_ID or private key")
 
-    # Authenticate as GitHub App
-    integration = GithubIntegration(app_id, private_key)
-
     # Get Installation ID from webhook payload
     installation_id = payload.get("installation", {}).get("id")
     if not installation_id:
         raise RuntimeError("No installation ID in webhook payload")
 
-    # Authenticate as the specific installation for this repo
-    access_token = integration.get_access_token(installation_id).token
-    return Github(access_token)
+    key_fp = hashlib.sha256(private_key.encode("utf-8")).hexdigest()[:16]
+    cache_key = (str(app_id), key_fp, int(installation_id))
+    now = time.time()
+    with _TOKEN_LOCK:
+        cached = _TOKEN_CACHE.get(cache_key)
+        if cached and cached[1] > now + 60:
+            return Github(cached[0], timeout=GITHUB_TIMEOUT)
+
+    # Authenticate as GitHub App and mint/cache installation token
+    integration = GithubIntegration(app_id, private_key)
+    auth_token = integration.get_access_token(installation_id)
+    expires_at = auth_token.expires_at.timestamp() if getattr(auth_token, "expires_at", None) else (now + 3000)
+    with _TOKEN_LOCK:
+        _TOKEN_CACHE[cache_key] = (auth_token.token, expires_at)
+    return Github(auth_token.token, timeout=GITHUB_TIMEOUT)
 
 
 def _get_repo_and_pr(payload: dict):

@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, Float, String, Text, DateTime, ForeignKey, Boolean
+from sqlalchemy import Column, Integer, Float, String, Text, DateTime, ForeignKey, Boolean, UniqueConstraint
 from sqlalchemy.orm import relationship
 from app.database import Base
 
@@ -8,6 +8,9 @@ def utcnow():
 
 class PullRequest(Base):
     __tablename__ = "pull_requests"
+    __table_args__ = (
+        UniqueConstraint("repo_name", "pr_number", name="uq_pull_requests_repo_pr"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     repo_name = Column(String(255), nullable=False, index=True)
@@ -110,4 +113,5 @@ class ReviewJob(Base):
     last_error = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     locked_at = Column(DateTime(timezone=True), nullable=True)
+    run_after = Column(DateTime(timezone=True), nullable=True)
     finished_at = Column(DateTime(timezone=True), nullable=True)
