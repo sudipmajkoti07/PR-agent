@@ -15,11 +15,11 @@ GitHub webhook ─→ POST /webhook ─→ verify HMAC ─→ enqueue job (Postg
                                │        (diff + full content + related files)       │
                                │                         │                         │
                                │                  static_analysis                   │
-                               │              (Ruff, ESLint, Semgrep)              │
-                               │                ╱        │        ╲                │
-                               │     code_quality    bug_logic    security          │
-                               │        (LLM)        (LLM)        (LLM)           │
-                               │                ╲        │        ╱                │
+                               │        (Ruff, ESLint, Semgrep, dep_audit)          │
+                               │          ╱          ╱         ╲           ╲        │
+                               │ code_quality   bug_logic   security  dependency_audit
+                               │    (LLM)         (LLM)       (LLM)       (LLM)     │
+                               │          ╲          ╲         ╱           ╱        │
                                │                  orchestrator                      │
                                │      (validate → dedupe → LLM reconcile →         │
                                │       severity rules → anchor to diff)            │
@@ -94,20 +94,21 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
   - Before replacing literal secrets (API keys, passwords, private keys, database URLs) with `[REDACTED]`, `redacted_secret_lines` records the 1-based line numbers of changed diff lines that contained hardcoded secrets (`redacted_lines`).
   - Both `patch` and `content` are then redacted in-place before any database persistence, static analysis, or LLM use.
 - Stores files in PostgreSQL.
-- Loads **imported/related files** as context (Python `import` and JS `require`/`import` resolution via `app/agents/context.py`).
+- Loads **imported/related files** and **repository dependency manifests** (`composer.json`, `requirements.txt`, `pyproject.toml`, `Pipfile`, `package.json`, `go.mod`, `Cargo.toml`) as context (Python `import`, JS `require`/`import`, and PHP `require`/`include`/`use` resolution via `app/agents/context.py`).
 - Splits the code into **chunks** (max 40K chars each, max 8 chunks per agent).
 
 #### 5b. `static_analysis`
-- Runs **Ruff** (Python, `--output-format=concise --no-cache --ignore=I001` to ignore trivial import-order nitpicks), **ESLint 9** (JavaScript/TypeScript `.js/.jsx/.mjs/.cjs/.ts/.tsx`, via local `eslint` binary or `npx --yes eslint@9` with a built-in ruleset), and **Semgrep** (`--config=p/default --metrics=off`) in parallel on a temporary copy of the files, normalizing file paths to forward slashes (`/`).
+- Runs **Ruff** (Python, `--output-format=concise --no-cache --ignore=I001` to ignore trivial import-order nitpicks), **ESLint 9** (JavaScript/TypeScript `.js/.jsx/.mjs/.cjs/.ts/.tsx`, via local `eslint` binary or `npx --yes eslint@9` with a built-in ruleset), **Semgrep** (`--config=p/default --metrics=off`), and **`dep_audit`** (`app/agents/dep_audit.py`: audits changed and repo-level dependency manifests and source code against OSV.dev advisories, Packagist/PyPI/npm package documentation & abandonment metadata, PHP `CVE-2024-4577`, and library API documentation rules) in parallel on a temporary copy of the files, normalizing file paths to forward slashes (`/`).
+- Stages repository-level manifest files fetched from GitHub under `.repo_manifests/` so `dep_audit` can map vulnerable or abandoned repo dependencies directly onto the changed source lines that import or call them.
 - Synthesizes `<file>:<line>: [ERROR] hardcoded-secret` entries into Semgrep results for any changed lines recorded in `redacted_lines`, ensuring pre-redacted secrets remain grounded by static analysis.
 - Each tool runs in its own thread; a crash in one tool never stops the others.
 - Results are stored idempotently in PostgreSQL (replacing any prior rows for the same PR and commit SHA) and passed to the agents.
 
 #### 5c. Parallel Agents (fan-out)
-- Configured agents (subset of `code_quality`, `bug_logic`, `security`) run in parallel.
+- Configured agents (subset of `code_quality`, `bug_logic`, `security`, `dependency_audit`) run in parallel.
 - Each agent receives its relevant static tool output + code chunks and returns structured findings via OpenAI function calling (`AgentFindings` schema). Prompts instruct agents to skip trivial nitpicks (e.g., import ordering, minor formatting, purely stylistic preferences), treat `[REDACTED]` in changed lines as hardcoded secret vulnerabilities, and focus on actionable issues.
 - Each chunk runs in a thread pool (max 4 concurrent per agent) with `contextvars.copy_context().run` so `UsageTracker` accumulates LLM call counts and input/output token usage in a thread- and context-isolated bucket per review.
-- The `bug_logic` agent additionally receives surrounding file context (imported files) to detect broken callers or cross-file contract violations.
+- The `bug_logic` and `dependency_audit` agents additionally receive surrounding file context (imported files and repository dependency manifests) to detect broken callers, cross-file contract violations, vulnerable libraries, and API calls that violate official library documentation.
 - A failing chunk or agent is reported under "Review notes" — other agents continue. If **every** enabled agent fails and no findings were produced, `run_pr_review` raises `ReviewIncompleteError` instead of returning a misleading clean review.
 - Each finding includes: `file`, `line`, `severity`, `category`, `message`, `suggestion`, `tool_ref`, `confidence`.
 
@@ -116,7 +117,7 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 2. **Validation** (`findings.py:validate_findings`): normalizes file paths (`\` → `/`, strips leading `./`) and drops hallucinated findings — file not in the PR, line not in a diff hunk, low confidence without tool evidence.
 3. **Deterministic de-duplication** (`orchestrator.py:_dedupe`): same file + same line (same category) or within ±3 lines with similar wording (`SequenceMatcher > 0.55`) → merge into one; the best finding (by `rank_key`: tool evidence > category priority > severity > confidence) survives. Unresolved ties without tool evidence are flagged as `needs human review`.
 4. **LLM reconciliation** (`orchestrator.py:_llm_reconcile`): the top 60 findings are sent to the LLM to merge duplicates, resolve conflicts, assign final severity, and write an overall summary. Original evidence (`tool_ref`, max `confidence`, all contributing `agents` across matching candidates within the deduplication window, and unresolved `needs_human_review` flags) is preserved across reconciliation, and per-agent feedback strings include every merged finding where that agent contributed.
-5. **Severity rules** (`findings.py:apply_severity_rules`): enforces tool-rule base severity (Semgrep `ERROR` $\ge$ `high`, Ruff style rules = `low`), agreement boost (2+ agents → +0.1 confidence, +1 severity level), and severity capping (low confidence without tool evidence → capped at `medium`).
+5. **Severity rules** (`findings.py:apply_severity_rules`): enforces tool-rule base severity (Semgrep / `dep_audit` `ERROR` $\ge$ `high`, Ruff style rules = `low`), agreement boost (2+ agents → +0.1 confidence, +1 severity level), and severity capping (low confidence without tool evidence → capped at `medium`).
 6. **Per-repo minimum severity filtering**: drops any findings below `min_severity` set in `.pragent.yml` (default `info`), adding an informational note to the summary.
 7. **Anchor to diff lines** (`diff_utils.py:snap_line`): each finding is snapped to the nearest valid diff line (±3 lines tolerance) for inline commenting, capped at `MAX_INLINE_COMMENTS` (default 15, highest priority first; overflow remains in the summary table).
 

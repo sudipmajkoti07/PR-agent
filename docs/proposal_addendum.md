@@ -67,7 +67,7 @@ Every agent returns a list of `Finding` objects (Pydantic schema in `app/schemas
 ```json
 {"file": "", "line": 0, "severity": "critical|high|medium|low|info",
  "category": "quality|bug|security", "message": "", "suggestion": "",
- "tool_ref": "ruff F401 | semgrep <rule-id> | null",
+ "tool_ref": "ruff F401 | semgrep <rule-id> | dep_audit <rule-id> | null",
  "confidence": 0.0}
 ```
 The system adds `agent`, `agents`, and `resolution_note` fields during merging.
@@ -85,7 +85,7 @@ The system adds `agent`, `agents`, and `resolution_note` fields during merging.
 A conflict is two findings on the same line range that disagree, for example "this is fine" vs "this is a bug", or different fixes.
 
 Rules, applied in order:
-1. **Tool evidence wins.** A finding backed by Semgrep, Ruff or ESLint beats one without.
+1. **Tool evidence wins.** A finding backed by Semgrep, `dep_audit`, Ruff or ESLint beats one without.
 2. **Category priority:** security > bug > quality.
 3. **Tie, or both without evidence:** an LLM judge call gets both findings plus the code and returns keep, merge, or drop with a one-line reason.
 4. Conflicts and their resolution are logged in the database, and unresolved ones are flagged in the summary as "needs human review".
@@ -99,7 +99,7 @@ Rules, applied in order:
 | **Medium** | Possible bug, edge case, or significant maintainability problem | Missing error handling, race condition risk |
 | **Low** | Style, readability, minor best-practice issues | Naming, long function, unused import |
 
-**Assignment:** the base severity comes from the category and tool rule (a Semgrep ERROR is High or above, a Ruff style rule is Low). The orchestrator LLM may adjust by one level using context, and must give a reason. Confidence below 0.6 caps severity at Medium. Findings found by 2 or more agents are raised by one level, up to Critical.
+**Assignment:** the base severity comes from the category and tool rule (a Semgrep or `dep_audit` ERROR is High or above, a Ruff style rule is Low). The orchestrator LLM may adjust by one level using context, and must give a reason. Confidence below 0.6 caps severity at Medium. Findings found by 2 or more agents are raised by one level, up to Critical.
 
 ### 3.6 Final review output
 - Findings are sorted by severity, then confidence.

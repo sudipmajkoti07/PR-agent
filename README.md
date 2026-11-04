@@ -4,13 +4,14 @@ A multi-agent framework that automates code review on GitHub pull requests using
 
 ## Overview
 
-PR Agent is a **GitHub App** that listens to `pull_request` webhooks (`opened`, `synchronize`, `reopened`, and `closed` when the PR was **merged**), fetches the changed code, runs static analysis (Ruff, ESLint, Semgrep), and dispatches three specialized LLM agents in parallel:
+PR Agent is a **GitHub App** that listens to `pull_request` webhooks (`opened`, `synchronize`, `reopened`, and `closed` when the PR was **merged**), fetches the changed code (plus repository dependency manifests and imported files), runs static & dependency analysis (Ruff, ESLint, Semgrep, `dep_audit`), and dispatches four specialized LLM agents in parallel:
 
 | Agent | Focus | Static Tools |
 |-------|-------|-------------|
 | `code_quality` | Maintainability, complexity, resource management, duplication, dead code, naming (skips trivial formatting/import-order nitpicks) | Ruff, ESLint |
 | `bug_logic` | Bugs, logic errors, off-by-one, null/None dereference, unclosed resources, unhandled exceptions/rejections, race conditions/thread-safety, type/division bugs, broken callers/contracts against related files | Ruff, ESLint, Semgrep |
 | `security` | Vulnerabilities, injection, hard-coded secrets, unsafe deserialization, authn/authz | Semgrep |
+| `dependency_audit` | Third-party library & runtime vulnerabilities (Composer/Packagist PHP, PyPI Python, npm JS/TS), abandoned/deprecated packages, unpinned dependencies, and library API calls that violate official library documentation | `dep_audit`, Semgrep |
 
 An orchestrator node then de-duplicates findings, resolves conflicts, assigns final severity (`critical` > `high` > `medium` > `low` > `info`), and posts **inline comments** on changed lines (one PR review) plus a **summary comment** with a findings table that is edited in place on every push. Everything is stored in PostgreSQL and viewable in a built-in dashboard.
 
@@ -26,11 +27,11 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
    │              (PyGithub: diff + full content + related files)  │
    │                               │                               │
    │                        static_analysis                        │
-   │                    (Ruff, ESLint, Semgrep)                    │
-   │                     ╱         │         ╲                     │
-   │          code_quality     bug_logic     security              │
-   │             (LLM)         (LLM)         (LLM)                │
-   │                     ╲         │         ╱                     │
+   │              (Ruff, ESLint, Semgrep, dep_audit)               │
+   │            ╱          ╱               ╲           ╲           │
+   │  code_quality    bug_logic         security   dependency_audit│
+   │     (LLM)          (LLM)             (LLM)         (LLM)      │
+   │            ╲          ╲               ╱           ╱           │
    │                        orchestrator                           │
    │          (dedupe → LLM reconcile → severity rules)            │
    └───────────────────────────────┼───────────────────────────────┘
@@ -56,12 +57,12 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   - Filters out low-confidence findings (`MIN_CONFIDENCE`, default 0.5) unless backed by static analysis.
   - Conflict resolution: tool evidence wins, followed by category priority (`security` > `bug` > `quality`). Unresolved ties without tool evidence are flagged as `needs human review`.
   - Near-duplicate merging: merges findings on the same line (same category) or within ±3 lines with similar wording, preserving all contributing `agents`, highest `confidence`, and `tool_ref` across both deterministic deduplication and LLM reconciliation.
-  - Tool-rule base severity: Semgrep `ERROR` rules default to at least `high`; Ruff style rules (`E/W/I/N/D/Q/COM/UP`) default to `low`.
+  - Tool-rule base severity: Semgrep and `dep_audit` `ERROR` rules default to at least `high`; Ruff style rules (`E/W/I/N/D/Q/COM/UP`) default to `low`.
   - Agreement boost: findings flagged by 2+ specialist agents gain confidence (+0.1) and are raised one severity level.
   - Severity capping: speculative findings without tool evidence are capped at `medium`.
   - Inline comment cap: caps inline review comments at `MAX_INLINE_COMMENTS` (default 15, highest severity first); overflow stays in the summary table.
 - **Pluggable agents** — agents are declared in `app/agents/registry.py`; add an `AgentSpec` to add an agent, or set `ENABLED_AGENTS` to run a subset. Agent prompts explicitly suppress trivial nitpicks (e.g., import ordering or purely stylistic preferences) to keep feedback high-signal.
-- **Static analysis grounding** (`app/agents/tools.py`) — runs **Ruff** (`--ignore=I001` for Python), **ESLint 9** (for `.js/.jsx/.mjs/.cjs/.ts/.tsx` via local `eslint` binary or `npx --yes eslint@9`), and **Semgrep** (`--config=p/default --metrics=off`, override with `SEMGREP_CONFIG`) in parallel with normalized `/` file paths across platforms.
+- **Static analysis & library documentation grounding** (`app/agents/tools.py`, `app/agents/dep_audit.py`) — runs **Ruff** (`--ignore=I001` for Python), **ESLint 9** (for `.js/.jsx/.mjs/.cjs/.ts/.tsx` via local `eslint` binary or `npx --yes eslint@9`), **Semgrep** (`--config=p/default --metrics=off`, override with `SEMGREP_CONFIG`), and **`dep_audit`** (audits `composer.json`, `requirements.txt`, `pyproject.toml`, `Pipfile`, `package.json`, and changed `.php/.py/.js/.ts` files against OSV.dev advisories, Packagist/PyPI/npm package documentation & abandonment metadata, PHP `CVE-2024-4577` and unsafe library API usage rules) in parallel with normalized `/` file paths across platforms.
 - **Fault-tolerant** — a failing agent or static tool never fails the whole review; problems are listed under "Review notes".
 - **Per-repository config** — an optional `.pragent.yml` in the repo root (read from the PR's *base* branch, so a PR can't weaken its own review):
   ```yaml
@@ -98,8 +99,9 @@ app/
   agents/
     orchestrator.py      LangGraph workflow (fetch → static analysis → agents → orchestrator) + UsageTracker
     registry.py          AgentSpec definitions + ENABLED_AGENTS
-    tools.py             Ruff / ESLint (JS & TS) / Semgrep runners (normalized cross-platform paths)
-    context.py           Resolves imported files (Python/JS) for extra context
+    tools.py             Ruff / ESLint (JS & TS) / Semgrep / dep_audit runners (normalized cross-platform paths)
+    dep_audit.py         Library documentation, OSV/CVE vulnerability, and PHP/Python/JS API misuse auditor
+    context.py           Resolves imported files (Python/JS/PHP) and repo dependency manifests for context
   github_integration.py  PyGithub: fetch files, repo config, post review/comments, idempotent upsert
   diff_utils.py          Diff hunk parsing, line mapping, snap-to-diff for inline comments
   findings.py            Path normalization, validation, tool-ref verification, confidence & severity rules
@@ -148,7 +150,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `OPENAI_API_KEY` | Yes | — | OpenAI API key |
 | `OPENAI_MODEL` | No | `gpt-4o-mini` | Model name for all LLM calls |
 | `DASHBOARD_TOKEN` | Yes† | — | Token for `/dashboard*` and `/reviews` (Bearer token or Basic-auth password, any username) |
-| `ENABLED_AGENTS` | No | all three | Comma-separated subset, e.g. `code_quality,security` |
+| `ENABLED_AGENTS` | No | all four | Comma-separated subset, e.g. `code_quality,security,dependency_audit` |
 | `LOG_LEVEL` | No | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 | `LOG_FORMAT` | No | `text` | `text` or `json` |
 | `INLINE_WORKER` | No | `true` | Worker runs inside the web service; set `false` to run separately |
@@ -160,6 +162,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `VALIDATE_DIFF_LINES` | No | `true` | Drop findings on lines outside the diff hunks |
 | `MAX_INLINE_COMMENTS` | No | `15` | Cap inline comments per review (overflow stays in the summary table) |
 | `SEMGREP_CONFIG` | No | `p/default` | Semgrep ruleset (`auto` is not allowed because metrics are off) |
+| `DEP_AUDIT_ONLINE` | No | `true` | Query live OSV.dev & Packagist/PyPI/npm registry docs during `dep_audit` (`false` = offline catalog only) |
 
 *One of `GITHUB_PRIVATE_KEY_PATH` or `GITHUB_PRIVATE_KEY` is required.
 

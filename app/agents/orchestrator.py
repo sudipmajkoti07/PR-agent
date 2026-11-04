@@ -3,6 +3,7 @@ import hashlib
 import json
 import operator
 import os
+import re
 import tempfile
 import logging
 import threading
@@ -15,6 +16,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langgraph.graph import StateGraph, START, END
 from langchain_openai import ChatOpenAI
 
+from app.agents.dep_audit import MANIFEST_FILENAMES
 from app.agents.registry import AgentSpec, enabled_agents
 from app.agents.tools import TOOLS
 from app.database import SessionLocal
@@ -52,6 +54,7 @@ class AgentState(TypedDict, total=False):
     files: List[dict]
     chunks: List[str]
     related_context: str
+    related_files: List[dict]
     static_results: Dict[str, str]
     # Parallel agents append to these (reducer = list concatenation)
     findings: Annotated[List[dict], operator.add]
@@ -64,6 +67,7 @@ class AgentState(TypedDict, total=False):
     code_quality_feedback: str
     bug_logic_feedback: str
     security_feedback: str
+    dependency_audit_feedback: str
     # Evaluation-only switches (absent in production webhook runs)
     offline: bool       # files supplied up-front: skip GitHub fetch and database writes
     grounding: bool     # False = ablation: agents get no static-analysis output
@@ -303,17 +307,22 @@ def fetch_code_node(state: AgentState):
         finally:
             db.close()
 
-    # Surrounding file context (imported files not part of the PR)
+    # Surrounding file context (imported files and repo dependency manifests not part of the PR)
     related_context = ""
+    related_files: List[dict] = []
     if files and any(a.use_related_context for a in enabled_agents(cfg.agents)):
         try:
             related = fetch_related_files(payload, files)
+            related_files = [
+                {"filename": r["filename"], "content": redact_secrets(r.get("content") or "")}
+                for r in related if r.get("content")
+            ]
             blocks = [
-                f"### Related file: {r['filename']}\n```\n{_numbered(redact_secrets(r['content']))}\n```"
-                for r in related
+                f"### Related file: {r['filename']}\n```\n{_numbered(r['content'])}\n```"
+                for r in related_files
             ]
             related_context = "\n\n".join(blocks)[:MAX_RELATED_CHARS]
-            logger.info("Loaded %d related files for context.", len(related))
+            logger.info("Loaded %d related files for context.", len(related_files))
         except Exception as e:
             logger.warning("Could not load related files: %s", e)
 
@@ -323,9 +332,33 @@ def fetch_code_node(state: AgentState):
         "files": files,
         "chunks": chunks,
         "related_context": related_context,
+        "related_files": related_files,
         "coverage_warnings": coverage + chunk_warnings,
         "config_notes": config_notes,
     }
+
+
+_RELATED_BLOCK_RE = re.compile(r"### Related file:\s*([^\n]+)\n```\n(.*?)\n```", re.DOTALL)
+
+
+def _extract_repo_manifests(state: AgentState) -> List[dict]:
+    """Extracts repository manifest files from `related_files` or formatted `related_context`."""
+    manifests: List[dict] = []
+    seen = {f.get("filename") for f in (state.get("files") or [])}
+    for rf in state.get("related_files") or ():
+        fn = rf.get("filename") or ""
+        if os.path.basename(fn) in MANIFEST_FILENAMES and fn not in seen and rf.get("content"):
+            manifests.append({"filename": fn, "content": rf["content"]})
+            seen.add(fn)
+    ctx = state.get("related_context") or ""
+    if ctx:
+        for fn, body in _RELATED_BLOCK_RE.findall(ctx):
+            fn = fn.strip()
+            if os.path.basename(fn) in MANIFEST_FILENAMES and fn not in seen:
+                raw_lines = [re.sub(r"^\d+:\s?", "", ln) for ln in body.splitlines()]
+                manifests.append({"filename": fn, "content": "\n".join(raw_lines)})
+                seen.add(fn)
+    return manifests
 
 
 def static_analysis_node(state: AgentState):
@@ -335,7 +368,7 @@ def static_analysis_node(state: AgentState):
     if state.get("grounding") is False:
         logger.info("Static analysis disabled (grounding ablation).")
         return {"static_results": {name: "Static analysis disabled." for name in TOOLS}}
-    logger.info("Running static analysis (ruff, eslint, semgrep)...")
+    logger.info("Running static analysis (ruff, eslint, semgrep, dep_audit)...")
 
     if files:
         with tempfile.TemporaryDirectory() as tmp:
@@ -356,6 +389,19 @@ def static_analysis_node(state: AgentState):
                         fh.write(f["content"])
                 except (OSError, ValueError) as e:
                     logger.warning("Could not write %r for static analysis: %s", f["filename"], e)
+            # Also stage any repo-level manifest files under .repo_manifests/ so dep_audit can check
+            # library versions from the repo even when the manifest itself wasn't changed in the PR.
+            manifest_root = os.path.join(root, ".repo_manifests")
+            for mf in _extract_repo_manifests(state):
+                try:
+                    mpath = os.path.realpath(os.path.join(manifest_root, mf["filename"]))
+                    if os.path.commonpath([manifest_root, mpath]) != manifest_root:
+                        continue
+                    os.makedirs(os.path.dirname(mpath), exist_ok=True)
+                    with open(mpath, "w", encoding="utf-8") as fh:
+                        fh.write(mf["content"])
+                except (OSError, ValueError):
+                    continue
             with ThreadPoolExecutor(max_workers=len(TOOLS)) as pool:
                 futures = {name: pool.submit(fn, tmp) for name, fn in TOOLS.items()}
                 for name, fut in futures.items():
@@ -536,7 +582,7 @@ def _llm_reconcile(findings: List[dict], static_notes: str) -> Optional[Reconcil
     ]
     prompt = (
         "You are the orchestrator of a multi-agent pull request review. Specialist agents "
-        "(code_quality, bug_logic, security) produced the findings below.\n"
+        "(code_quality, bug_logic, security, dependency_audit) produced the findings below.\n"
         "Tasks:\n"
         "1. Merge duplicates (same issue worded differently, same file/line) into one finding.\n"
         "2. Resolve conflicting feedback (e.g. different severities or contradictory advice) and "
@@ -552,7 +598,7 @@ def _llm_reconcile(findings: List[dict], static_notes: str) -> Optional[Reconcil
 
 def _is_tool_problem(text: str) -> bool:
     t = (text or "").lower()
-    return t.startswith(("error", "semgrep failed", "eslint failed", "semgrep finished with errors")) \
+    return t.startswith(("error", "semgrep failed", "eslint failed", "dep_audit failed", "semgrep finished with errors")) \
         or "not available" in t
 
 
@@ -795,6 +841,7 @@ def orchestrator_node(state: AgentState):
         "code_quality_feedback": agent_feedback("code_quality"),
         "bug_logic_feedback": agent_feedback("bug_logic"),
         "security_feedback": agent_feedback("security"),
+        "dependency_audit_feedback": agent_feedback("dependency_audit"),
     }
 
 

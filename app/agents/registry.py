@@ -37,6 +37,18 @@ AGENTS = [
         tools=("semgrep",),
         default_category="security",
     ),
+    AgentSpec(
+        name="dependency_audit",
+        role="library documentation and dependency vulnerability reviewer",
+        focus=(
+            "third-party library and runtime vulnerabilities (Composer/Packagist PHP, PyPI Python, npm JS/TS), "
+            "abandoned or deprecated packages, unpinned dependencies, and library API calls that violate "
+            "official library documentation or security guidance"
+        ),
+        tools=("dep_audit", "semgrep"),
+        use_related_context=True,
+        default_category="security",
+    ),
 ]
 
 

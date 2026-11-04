@@ -383,21 +383,22 @@ class TestGraphStructure:
     """Tests the LangGraph workflow structure."""
 
     def test_graph_has_all_agents(self):
-        """The compiled graph includes nodes for all three agents."""
+        """The compiled graph includes nodes for all four specialist agents."""
         from app.agents.orchestrator import app_graph
         nodes = set(app_graph.get_graph().nodes)
         assert "code_quality" in nodes
         assert "bug_logic" in nodes
         assert "security" in nodes
+        assert "dependency_audit" in nodes
         assert "orchestrator" in nodes
         assert "fetch_code" in nodes
         assert "static_analysis" in nodes
 
     def test_enabled_agents_all_by_default(self):
-        """Without ENABLED_AGENTS env var, all three agents are enabled."""
+        """Without ENABLED_AGENTS env var, all four agents are enabled."""
         agents = enabled_agents()
         names = {a.name for a in agents}
-        assert names == {"code_quality", "bug_logic", "security"}
+        assert names == {"code_quality", "bug_logic", "security", "dependency_audit"}
 
     def test_enabled_agents_subset(self, monkeypatch):
         """ENABLED_AGENTS can restrict the active agents."""
@@ -543,4 +544,165 @@ class TestSemgrepRunner:
         assert tools.run_semgrep(".") == "No Semgrep issues found."
         assert "--config=auto" not in seen["cmd"]
         assert f"--config={tools.SEMGREP_CONFIG}" in seen["cmd"]
+
+
+class TestDependencyAudit:
+    """Tests library documentation, dependency vulnerability, and PHP/Python/JS auditing."""
+
+    def test_php_composer_and_code_vulnerabilities(self, tmp_path):
+        from app.agents.dep_audit import run_dep_audit
+
+        composer = tmp_path / "composer.json"
+        composer.write_text(
+            '{\n'
+            '  "config": {"secure-http": false},\n'
+            '  "require": {\n'
+            '    "php": "8.1.10",\n'
+            '    "guzzlehttp/guzzle": "7.2.0",\n'
+            '    "swiftmailer/swiftmailer": "^6.2"\n'
+            '  }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        php_src = tmp_path / "src"
+        php_src.mkdir()
+        (php_src / "auth.php").write_text(
+            "<?php\n"
+            "use GuzzleHttp\\Client;\n"
+            "$obj = unserialize($_POST['payload']);\n"
+            "extract($_GET);\n"
+            "$res = mysql_query($sql);\n"
+            "shell_exec($_GET['cmd']);\n",
+            encoding="utf-8",
+        )
+
+        out = run_dep_audit(str(tmp_path))
+        assert "CVE-2024-4577" in out
+        assert "CVE-2022-31090" in out
+        assert "abandoned-library" in out and "swiftmailer/swiftmailer" in out
+        assert "composer-secure-http-disabled" in out
+        assert "php-unsafe-unserialize" in out
+        assert "php-unsafe-extract" in out
+        assert "php-removed-mysql-ext" in out
+        assert "php-cve-2024-4577-cgi-exec" in out
+        # Also anchors vulnerable Guzzle import to src/auth.php:2
+        assert "src/auth.php:2: [ERROR] CVE-2022-31090" in out
+
+    def test_repo_manifest_grounds_changed_php_file(self):
+        from app.agents.orchestrator import static_analysis_node
+
+        files = [
+            {
+                "filename": "src/Mailer.php",
+                "status": "modified",
+                "patch": "@@ -1,3 +1,5 @@\n <?php\n+use GuzzleHttp\\Client;\n+$c = new Client(['verify' => false]);\n",
+                "content": "<?php\nuse GuzzleHttp\\Client;\n$c = new Client(['verify' => false]);\n",
+            }
+        ]
+        related_files = [
+            {
+                "filename": "composer.json",
+                "content": '{\n  "require": {\n    "guzzlehttp/guzzle": "7.2.0"\n  }\n}\n',
+            }
+        ]
+        out = static_analysis_node({"offline": True, "files": files, "related_files": related_files})
+        dep_out = out["static_results"]["dep_audit"]
+        assert "src/Mailer.php:2: [ERROR] CVE-2022-31090" in dep_out
+        assert "src/Mailer.php:3: [ERROR] php-guzzle-ssl-disabled" in dep_out
+
+    def test_python_and_js_library_doc_and_vuln_checks(self, tmp_path):
+        from app.agents.dep_audit import run_dep_audit
+
+        (tmp_path / "requirements.txt").write_text("pyyaml==5.3.1\nrequests\n", encoding="utf-8")
+        (tmp_path / "app.py").write_text(
+            "import yaml\nimport requests\ndata = yaml.load(raw_input)\nrequests.get('https://example.com', verify=False)\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "package.json").write_text(
+            '{\n  "dependencies": {\n    "lodash": "4.17.15",\n    "request": "^2.88.0"\n  }\n}\n',
+            encoding="utf-8",
+        )
+        (tmp_path / "auth.js").write_text(
+            "const jwt = require('jsonwebtoken');\nconst payload = jwt.decode(token);\n",
+            encoding="utf-8",
+        )
+
+        out = run_dep_audit(str(tmp_path))
+        assert "CVE-2020-14343" in out
+        assert "unpinned-dependency" in out
+        assert "pyyaml-unsafe-load" in out
+        assert "requests-verify-false" in out
+        assert "CVE-2021-23337" in out
+        assert "abandoned-library" in out and "request is deprecated" in out
+        assert "jwt-decode-unverified" in out
+
+    def test_online_osv_and_packagist_docs_lookup(self, tmp_path, monkeypatch):
+        from app.agents import dep_audit
+
+        monkeypatch.setenv("DEP_AUDIT_ONLINE", "true")
+        (tmp_path / "composer.json").write_text(
+            '{\n  "require": {\n    "acme/http-client": "1.2.0"\n  }\n}\n',
+            encoding="utf-8",
+        )
+
+        class FakeResp:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        def fake_post(url, json=None, timeout=None):
+            return FakeResp(200, {
+                "results": [{
+                    "vulns": [{
+                        "id": "GHSA-xxxx-yyyy-zzzz",
+                        "aliases": ["CVE-2026-9999"],
+                        "summary": "Remote code execution in acme/http-client",
+                    }]
+                }]
+            })
+
+        def fake_get(url, timeout=None):
+            return FakeResp(200, {
+                "packages": {
+                    "acme/http-client": [{
+                        "version": "2.0.0",
+                        "abandoned": "acme/new-http-client",
+                        "description": "Official Acme HTTP library",
+                        "homepage": "https://docs.acme.example/http",
+                        "require": {"php": ">=8.2"},
+                    }]
+                }
+            })
+
+        monkeypatch.setattr(dep_audit.httpx, "post", fake_post)
+        monkeypatch.setattr(dep_audit.httpx, "get", fake_get)
+
+        out = dep_audit.run_dep_audit(str(tmp_path))
+        assert "CVE-2026-9999" in out
+        assert "deprecated-package" in out and "acme/new-http-client" in out
+        assert "https://docs.acme.example/http" in out
+        assert "requires PHP >=8.2" in out
+
+    def test_php_related_and_repo_manifest_resolution(self):
+        from app.agents.context import resolve_related, resolve_repo_manifests
+
+        tree = {
+            "composer.json",
+            "src/Services/AuthService.php",
+            "src/helpers.php",
+            "src/Controller.php",
+        }
+        php_code = (
+            "<?php\n"
+            "use App\\Services\\AuthService;\n"
+            "require_once __DIR__ . '/helpers.php';\n"
+        )
+        rel = resolve_related("src/Controller.php", php_code, tree)
+        assert rel == {"src/Services/AuthService.php", "src/helpers.php"}
+        manifests = resolve_repo_manifests(["src/Controller.php"], tree)
+        assert manifests == ["composer.json"]
+
 

@@ -4,6 +4,8 @@ import shutil
 import subprocess
 import sys
 
+from app.agents.dep_audit import run_dep_audit
+
 TIMEOUT = 180
 # Semgrep refuses `--config=auto` when metrics are off, so an explicit registry ruleset is required.
 SEMGREP_CONFIG = os.getenv("SEMGREP_CONFIG", "p/default")
@@ -123,4 +125,4 @@ def run_semgrep(directory_path: str) -> str:
         return f"Error running semgrep: {str(e)}"
 
 
-TOOLS = {"ruff": run_ruff, "eslint": run_eslint, "semgrep": run_semgrep}
+TOOLS = {"ruff": run_ruff, "eslint": run_eslint, "semgrep": run_semgrep, "dep_audit": run_dep_audit}

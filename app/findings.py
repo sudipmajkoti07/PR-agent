@@ -40,7 +40,7 @@ def validation_enabled() -> bool:
 def norm_category(raw: Optional[str]) -> str:
     """Maps the agents' free-text category onto quality | bug | security."""
     c = (raw or "").lower()
-    if any(k in c for k in ("secur", "vuln", "inject", "secret", "xss", "auth")):
+    if any(k in c for k in ("secur", "vuln", "inject", "secret", "xss", "auth", "cve", "dep")):
         return "security"
     if any(k in c for k in ("bug", "logic", "error", "edge", "race", "crash", "correct", "null")):
         return "bug"
@@ -169,12 +169,31 @@ def _is_semgrep_error(f: dict, semgrep_out: Optional[str]) -> bool:
     return norm_category(f.get("category")) == "security"
 
 
+def _is_dep_audit_error(f: dict, dep_out: Optional[str]) -> bool:
+    ref = (f.get("tool_ref") or "").lower()
+    if "dep_audit" not in ref:
+        return False
+    if "[error]" in ref or "cve-" in ref or "ghsa-" in ref:
+        return True
+    if dep_out:
+        fname = (f.get("file") or "").replace("\\", "/")
+        tokens = [t for t in re.split(r"[\s:,/\[\]]+", ref) if t and t != "dep_audit"]
+        for ln in dep_out.replace("\\", "/").splitlines():
+            if fname and fname in ln and "[ERROR]" in ln:
+                ln_low = ln.lower()
+                if not tokens or any(t in ln_low for t in tokens):
+                    return True
+        return False
+    return False
+
+
 def apply_severity_rules(
     findings: List[dict], static_results: Optional[Dict[str, str]] = None,
 ) -> List[dict]:
     """Final, deterministic adjustments after de-duplication and LLM reconciliation (applied once)."""
     out = []
     semgrep_out = (static_results or {}).get("semgrep")
+    dep_out = (static_results or {}).get("dep_audit")
     for original in findings:
         f = dict(original)
         conf = confidence_of(f)
@@ -182,7 +201,7 @@ def apply_severity_rules(
         agents = sorted({a for a in (f.get("agents") or [f.get("agent")]) if a})
         ref = (f.get("tool_ref") or "").strip()
 
-        # Tool-rule base severity (proposal 3.5): Semgrep ERROR >= high; Ruff style rule = low.
+        # Tool-rule base severity (proposal 3.5): Semgrep/dep_audit ERROR >= high; Ruff style rule = low.
         if ref and "ruff" in ref.lower() and _RUFF_STYLE_RE.search(ref):
             if SEVERITY_ASCENDING.index(sev) > SEVERITY_ASCENDING.index("low"):
                 sev = "low"
@@ -191,6 +210,10 @@ def apply_severity_rules(
             if SEVERITY_ASCENDING.index(sev) < SEVERITY_ASCENDING.index("high"):
                 sev = "high"
                 _note(f, "base severity high: Semgrep ERROR rule")
+        elif _is_dep_audit_error(f, dep_out):
+            if SEVERITY_ASCENDING.index(sev) < SEVERITY_ASCENDING.index("high"):
+                sev = "high"
+                _note(f, "base severity high: dep_audit ERROR rule")
 
         if len(agents) >= 2 and not f.get("boosted"):
             conf = min(1.0, conf + AGREEMENT_BOOST)

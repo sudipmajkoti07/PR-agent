@@ -32,7 +32,8 @@ Technology stack used by the PR Review Multi-Agent System.
 |------|----------|-------|
 | **Ruff** | Python | Fast Python linter, run via `python -m ruff check --output-format=concise --no-cache --ignore=I001` |
 | **ESLint 9** | JavaScript / TypeScript | Checks `.js/.jsx/.mjs/.cjs/.ts/.tsx` via local `eslint` binary or `npx --yes eslint@9` with a built-in ruleset; skipped if Node/npx is unavailable |
-| **Semgrep** | Python, JS, and more | `semgrep scan --config=p/default --metrics=off` (ruleset via `SEMGREP_CONFIG`) (needs network access); skipped if not installed |
+| **Semgrep** | Python, JS, PHP, and more | `semgrep scan --config=p/default --metrics=off` (ruleset via `SEMGREP_CONFIG`) (needs network access); skipped if not installed |
+| **`dep_audit`** | PHP (Composer), Python (PyPI), JS/TS (npm) | Built-in dependency & library documentation auditor (`app/agents/dep_audit.py`): checks `composer.json`, `requirements.txt`, `pyproject.toml`, `Pipfile`, `package.json`, and `.php/.py/.js/.ts` files against OSV.dev vulnerability advisories, Packagist/PyPI/npm registry documentation & abandonment metadata, PHP `CVE-2024-4577`, and library API usage rules |
 
 ## Database & Persistence
 

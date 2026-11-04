@@ -6,8 +6,8 @@ Benchmarks the **multi-agent** reviewer against a **single-prompt baseline** on 
 | System | What it is |
 |--------|------------|
 | `baseline` | One LLM call, full diff, general review prompt, no tools ([`baseline.py`](baseline.py)) |
-| `multi_agent` | The production LangGraph pipeline (static analysis, 3 agents, orchestrator) replayed offline |
-| `multi_agent_no_grounding` | Optional ablation: same pipeline, but agents get no Ruff/ESLint/Semgrep output |
+| `multi_agent` | The production LangGraph pipeline (static analysis, 4 agents, orchestrator) replayed offline |
+| `multi_agent_no_grounding` | Optional ablation: same pipeline, but agents get no Ruff/ESLint/Semgrep/`dep_audit` output |
 
 All systems use the same model (`OPENAI_MODEL`), temperature 0, `Finding` schema and secret redaction (with prompts instructing the reviewer that `[REDACTED]` in changed lines represents a redacted hardcoded secret, and `multi_agent` synthesizing `[ERROR] hardcoded-secret` Semgrep alerts for redacted changed lines).
 
@@ -32,7 +32,7 @@ python -m eval.run_eval report --run-dir eval/results/<timestamp>
 
 `python -m eval.make_sample` creates two **synthetic** smoke-test PRs (`sample_*`) so you can try the harness
 before real PRs exist. Remove them with `python -m eval.make_sample --remove` before the real run.
-PR snapshots in `eval/dataset/prs/*.json` can also include `related_context` (imported/surrounding files) so the `bug_logic` agent receives the same cross-file context offline as in production.
+PR snapshots in `eval/dataset/prs/*.json` can also include `related_context` (imported/surrounding files and repository dependency manifests) so the `bug_logic` and `dependency_audit` agents receive the same cross-file context offline as in production.
 
 ## Latest Benchmark Results ([`eval/results/20261022-185035/report.md`](results/20261022-185035/report.md))
 

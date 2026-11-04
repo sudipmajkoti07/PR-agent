@@ -4,7 +4,7 @@ import re
 from typing import List, Optional
 from github import GithubIntegration, Github, GithubException
 
-from app.agents.context import resolve_related
+from app.agents.context import resolve_related, resolve_repo_manifests
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +111,9 @@ def fetch_related_files(payload: dict, files: List[dict]) -> List[dict]:
 
     changed = {f["filename"] for f in files}
     related = []
+    for p in resolve_repo_manifests(changed, tree_paths):
+        if p not in changed and p not in related and not _should_skip(p):
+            related.append(p)
     for f in files:
         if f.get("content"):
             for p in resolve_related(f["filename"], f["content"], tree_paths):
