@@ -68,9 +68,14 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   ```yaml
   agents: [code_quality, security]   # subset of server-enabled agents (default: all)
   min_severity: low                  # hide findings below this level (default: info)
+  skip_on_conflict: true             # skip full AI review when PR has merge conflicts (default: false)
   exclude: ["docs/**", "*.md"]       # glob patterns of files not to review
   ```
   Unknown agent names are ignored with a warning; if `agents` lists no known agent at all, the default agents run (so a typo can't silently turn off the review).
+- **Merge conflict detection & handling** —
+  - **Unresolved conflict marker scanner** (`app/findings.py:scan_conflict_markers`): deterministically detects committed Git conflict markers (`<<<<<<<` / `>>>>>>>`), emits a guaranteed `critical` finding (`confidence: 1.0`, `tool_ref: "git-conflict-marker"`), grounds Semgrep static analysis output, and adds a `🚨 Unresolved conflict markers` banner to the summary.
+  - **PR mergeability warning banner** (`app/findings.py:has_merge_conflict`, `app/github_integration.py:_sync_pr_mergeability`): checks `mergeable` and `mergeable_state` from GitHub and adds a prominent `⚠️ Merge conflict detected` banner at the top of the review summary when the PR conflicts with its base branch.
+  - **Optional skip on conflict** (`skip_on_conflict: true` in `.pragent.yml`): short-circuits static analysis and LLM agent calls when the PR has merge conflicts (`0` LLM calls) and posts a `⏭️ Review skipped` notice until conflicts are resolved.
 - **Partial-review warning** — if a PR is too large (more than 100 files, oversized files, or more than 8 LLM chunks), the summary comment lists exactly which files were not (fully) reviewed.
 - **Strict webhook auth & validation** — every request must carry a valid `X-Hub-Signature-256`; if `GITHUB_WEBHOOK_SECRET` is unset, all requests are rejected (503); invalid signatures return 403 and malformed JSON payloads return 400.
 - **Idempotent on every push** (`synchronize`):
@@ -104,11 +109,11 @@ app/
     context.py           Resolves imported files (Python/JS/PHP) and repo dependency manifests for context
   github_integration.py  PyGithub: fetch files, repo config, post review/comments, idempotent upsert
   diff_utils.py          Diff hunk parsing, line mapping, snap-to-diff for inline comments
-  findings.py            Path normalization, validation, tool-ref verification, confidence & severity rules
+  findings.py            Path normalization, conflict marker scanner, validation, tool-ref verification, confidence & severity rules
   security.py            Regex-based secret redaction + changed-line secret detection (redacted_secret_lines)
   schemas.py             Pydantic models (Finding, AgentFindings, ReconciledReview)
   models.py              SQLAlchemy tables (PullRequest, PRReview, ReviewFinding, PRFile, StaticAnalysisResult, ReviewJob)
-  repo_config.py         Per-repo config parser (.pragent.yml: agents, min_severity, exclude)
+  repo_config.py         Per-repo config parser (.pragent.yml: agents, min_severity, exclude, skip_on_conflict)
   db_service.py          Database read/write helpers (reviews, telemetry, findings, jobs, files, static results)
   database.py            Engine / session setup
   logging_config.py      Stdout logging setup (text / JSON format)

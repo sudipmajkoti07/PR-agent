@@ -75,6 +75,90 @@ def _note(f: dict, text: str) -> None:
     f["resolution_note"] = f"{prev}; {text}" if prev else text
 
 
+_CONFLICT_START_RE = re.compile(r"^<{7}(?:\s.*)?$")
+_CONFLICT_END_RE = re.compile(r"^>{7}(?:\s.*)?$")
+_PATCH_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def has_merge_conflict(pr_data: Optional[dict]) -> bool:
+    """True when GitHub reports the PR cannot be cleanly merged due to conflicts."""
+    if not pr_data:
+        return False
+    if pr_data.get("mergeable") is False:
+        return True
+    state = str(pr_data.get("mergeable_state") or "").strip().lower()
+    return state in ("dirty", "conflicting")
+
+
+def scan_conflict_markers(files: List[dict]) -> List[dict]:
+    """Deterministically scans PR files for accidentally committed Git conflict markers."""
+    findings: List[dict] = []
+    for f in files or ():
+        fname = f.get("filename")
+        if not fname or f.get("status") == "removed":
+            continue
+        content = f.get("content")
+        patch = f.get("patch")
+        marker_lines: List[int] = []
+        if content:
+            in_conflict = False
+            for idx, raw_line in enumerate(content.splitlines(), start=1):
+                if _CONFLICT_START_RE.match(raw_line):
+                    marker_lines.append(idx)
+                    in_conflict = True
+                elif _CONFLICT_END_RE.match(raw_line):
+                    if in_conflict:
+                        in_conflict = False
+                    else:
+                        marker_lines.append(idx)
+            if patch and marker_lines:
+                valid = valid_right_lines(patch)
+                if valid:
+                    snapped_lines: List[int] = []
+                    for ln in marker_lines:
+                        s = snap_line(ln, valid)
+                        if s is not None and s not in snapped_lines:
+                            snapped_lines.append(s)
+                    marker_lines = snapped_lines
+        elif patch:
+            in_conflict = False
+            cur_line: Optional[int] = None
+            for raw_line in patch.splitlines():
+                m = _PATCH_HUNK_RE.match(raw_line)
+                if m:
+                    cur_line = int(m.group(1))
+                    continue
+                if cur_line is None:
+                    continue
+                if raw_line.startswith("+") and not raw_line.startswith("+++"):
+                    added = raw_line[1:]
+                    if _CONFLICT_START_RE.match(added):
+                        marker_lines.append(cur_line)
+                        in_conflict = True
+                    elif _CONFLICT_END_RE.match(added):
+                        if in_conflict:
+                            in_conflict = False
+                        else:
+                            marker_lines.append(cur_line)
+                    cur_line += 1
+                elif raw_line.startswith(" "):
+                    cur_line += 1
+        for ln in marker_lines:
+            findings.append({
+                "file": fname,
+                "line": ln,
+                "severity": "critical",
+                "category": "bug",
+                "agent": "bug_logic",
+                "agents": ["bug_logic"],
+                "message": "Unresolved Git merge conflict marker (`<<<<<<<` / `>>>>>>>`) committed in file.",
+                "suggestion": "Resolve the merge conflict and remove all `<<<<<<<`, `=======`, and `>>>>>>>` markers before merging.",
+                "confidence": 1.0,
+                "tool_ref": "git-conflict-marker",
+            })
+    return findings
+
+
 def verify_tool_refs(findings: List[dict], static_results: Optional[Dict[str, str]]) -> List[dict]:
     """Clears a `tool_ref` the static tools did not actually produce.
 
@@ -87,6 +171,9 @@ def verify_tool_refs(findings: List[dict], static_results: Optional[Dict[str, st
         f = dict(original)
         ref = (f.get("tool_ref") or "").strip()
         if ref:
+            if ref == "git-conflict-marker":
+                out.append(f)
+                continue
             verified = False
             fname = (f.get("file") or "").replace("\\", "/").removeprefix("./")
             for tool, output in (static_results or {}).items():

@@ -4,6 +4,7 @@ Example:
 
     agents: [code_quality, security]   # subset of agents to run (default: all enabled on the server)
     min_severity: low                  # drop findings below this severity (default: info = keep all)
+    skip_on_conflict: true             # skip full LLM review when PR has merge conflicts (default: false)
     exclude:                           # glob patterns of files not to review
       - "docs/**"
       - "*.md"
@@ -32,6 +33,7 @@ class RepoConfig:
     agents: Optional[Tuple[str, ...]] = None      # None = every agent enabled on the server
     min_severity: str = DEFAULT_MIN_SEVERITY
     exclude: Tuple[str, ...] = ()
+    skip_on_conflict: bool = False
     warnings: Tuple[str, ...] = field(default=(), compare=False)
 
     def to_dict(self) -> dict:
@@ -39,6 +41,7 @@ class RepoConfig:
             "agents": list(self.agents) if self.agents is not None else None,
             "min_severity": self.min_severity,
             "exclude": list(self.exclude),
+            "skip_on_conflict": self.skip_on_conflict,
             "warnings": list(self.warnings),
         }
 
@@ -51,6 +54,7 @@ class RepoConfig:
             agents=tuple(agents) if agents is not None else None,
             min_severity=d.get("min_severity") or DEFAULT_MIN_SEVERITY,
             exclude=tuple(d.get("exclude") or ()),
+            skip_on_conflict=bool(d.get("skip_on_conflict", False)),
             warnings=tuple(d.get("warnings") or ()),
         )
 
@@ -115,6 +119,20 @@ def parse_config(text: Optional[str]) -> RepoConfig:
         else:
             warnings.append("`exclude` in .pragent.yml must be a list; ignored")
 
+    skip_on_conflict = False
+    if "skip_on_conflict" in data:
+        raw_soc = data["skip_on_conflict"]
+        if isinstance(raw_soc, bool):
+            skip_on_conflict = raw_soc
+        else:
+            warnings.append("`skip_on_conflict` in .pragent.yml must be a boolean; ignored")
+
     for w in warnings:
         logger.warning(w)
-    return RepoConfig(agents=agents, min_severity=min_severity, exclude=exclude, warnings=tuple(warnings))
+    return RepoConfig(
+        agents=agents,
+        min_severity=min_severity,
+        exclude=exclude,
+        skip_on_conflict=skip_on_conflict,
+        warnings=tuple(warnings),
+    )

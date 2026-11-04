@@ -75,7 +75,7 @@ Before running the LangGraph workflow, two idempotency checks are performed:
 
 Before executing the graph, repository-level configuration is loaded:
 - **Per-repository config** (`app/repo_config.py`): Attempts to fetch `.pragent.yml` (or `.pragent.yaml`) from the PR's **base** branch via GitHub API (`fetch_repo_config_text`). Reading from the base branch prevents a PR from weakening its own review rules.
-  - Supports: `agents` (subset of server-enabled agents), `min_severity` (hide findings below this level), and `exclude` (glob patterns of files not to review).
+  - Supports: `agents` (subset of server-enabled agents), `min_severity` (hide findings below this level), `exclude` (glob patterns of files not to review), and `skip_on_conflict` (skip full AI review when GitHub reports merge conflicts on the PR).
   - Malformed files or missing configs fall back to server defaults without failing the review.
   - Unknown agent names are ignored with a warning; if `agents` contains no known agent, the default agents run instead of an empty review.
 - Dynamic graph compilation caches a compiled LangGraph workflow matching the active agent subset.
@@ -83,7 +83,8 @@ Before executing the graph, repository-level configuration is loaded:
 The graph has four sequential stages with a parallel fan-out/fan-in in the middle:
 
 #### 5a. `fetch_code`
-- Fetches changed files (diff patch + full content at head commit) via PyGithub. If fetching fails (e.g. missing `GITHUB_APP_ID`/private key, no installation ID in the payload, GitHub API error), the node raises `ReviewIncompleteError` so the job is retried instead of posting an empty review.
+- Fetches changed files (diff patch + full content at head commit) via PyGithub and syncs `mergeable` / `mergeable_state` from the GitHub PR object onto `pull_request` (`_sync_pr_mergeability`). If `skip_on_conflict: true` is configured in `.pragent.yml` and the PR has merge conflicts (`mergeable: false` or `mergeable_state: "dirty"`), `fetch_code` short-circuits with `skipped_on_conflict: true` so static analysis and LLM agents are skipped (`0` LLM calls).
+- If fetching fails (e.g. missing `GITHUB_APP_ID`/private key, no installation ID in the payload, GitHub API error), the node raises `ReviewIncompleteError` so the job is retried instead of posting an empty review.
 - Applies repository `exclude` glob patterns from `.pragent.yml` (e.g., `["docs/**", "*.md"]`), filtering out matching files and recording informational notes for the summary.
 - Skips lock files, binaries, and minified files.
 - **Coverage bounds & partial review tracking**:
@@ -100,7 +101,7 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 #### 5b. `static_analysis`
 - Runs **Ruff** (Python, `--output-format=concise --no-cache --ignore=I001` to ignore trivial import-order nitpicks), **ESLint 9** (JavaScript/TypeScript `.js/.jsx/.mjs/.cjs/.ts/.tsx`, via local `eslint` binary or `npx --yes eslint@9` with a built-in ruleset), **Semgrep** (`--config=p/default --metrics=off`), and **`dep_audit`** (`app/agents/dep_audit.py`: audits changed and repo-level dependency manifests and source code against OSV.dev advisories, Packagist/PyPI/npm package documentation & abandonment metadata, PHP `CVE-2024-4577`, and library API documentation rules) in parallel on a temporary copy of the files, normalizing file paths to forward slashes (`/`).
 - Stages repository-level manifest files fetched from GitHub under `.repo_manifests/` so `dep_audit` can map vulnerable or abandoned repo dependencies directly onto the changed source lines that import or call them.
-- Synthesizes `<file>:<line>: [ERROR] hardcoded-secret` entries into Semgrep results for any changed lines recorded in `redacted_lines`, ensuring pre-redacted secrets remain grounded by static analysis.
+- Synthesizes `<file>:<line>: [ERROR] hardcoded-secret` entries (for changed lines in `redacted_lines`) and `<file>:<line>: [ERROR] git-conflict-marker` entries (from `scan_conflict_markers`) into Semgrep results, ensuring pre-redacted secrets and committed merge conflict markers remain grounded by static analysis.
 - Each tool runs in its own thread; a crash in one tool never stops the others.
 - Results are stored idempotently in PostgreSQL (replacing any prior rows for the same PR and commit SHA) and passed to the agents.
 
@@ -113,7 +114,8 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 - Each finding includes: `file`, `line`, `severity`, `category`, `message`, `suggestion`, `tool_ref`, `confidence`.
 
 #### 5d. `orchestrator` (fan-in)
-1. **Tool-ref verification** (`findings.py:verify_tool_refs`): normalizes paths and rule tokens (including bracketed/parenthesized or shortened Semgrep IDs) and clears `tool_ref` claims the static tools did not actually produce (blocks LLMs from inventing evidence).
+0. **Deterministic conflict-marker scan** (`findings.py:scan_conflict_markers`): scans changed files/patches for accidentally committed Git conflict markers (`<<<<<<<` / `>>>>>>>`), emitting guaranteed `critical` findings (`confidence: 1.0`, `tool_ref: "git-conflict-marker"`) that are preserved across LLM reconciliation.
+1. **Tool-ref verification** (`findings.py:verify_tool_refs`): normalizes paths and rule tokens (including bracketed/parenthesized or shortened Semgrep IDs and built-in `git-conflict-marker` references) and clears `tool_ref` claims the static tools did not actually produce (blocks LLMs from inventing evidence).
 2. **Validation** (`findings.py:validate_findings`): normalizes file paths (`\` → `/`, strips leading `./`) and drops hallucinated findings — file not in the PR, line not in a diff hunk, low confidence without tool evidence.
 3. **Deterministic de-duplication** (`orchestrator.py:_dedupe`): same file + same line (same category) or within ±3 lines with similar wording (`SequenceMatcher > 0.55`) → merge into one; the best finding (by `rank_key`: tool evidence > category priority > severity > confidence) survives. Unresolved ties without tool evidence are flagged as `needs human review`.
 4. **LLM reconciliation** (`orchestrator.py:_llm_reconcile`): the top 60 findings are sent to the LLM to merge duplicates, resolve conflicts, assign final severity, and write an overall summary. Original evidence (`tool_ref`, max `confidence`, all contributing `agents` across matching candidates within the deduplication window, and unresolved `needs_human_review` flags) is preserved across reconciliation, and per-agent feedback strings include every merged finding where that agent contributed.

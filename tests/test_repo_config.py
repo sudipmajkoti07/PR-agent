@@ -140,3 +140,75 @@ def test_partial_review_banner_in_summary(fake_llm, monkeypatch):
     res = orch.run_review_offline(FILES)
     assert "Partial review" in res["final_summary"]
     assert "docs/notes.py" in res["final_summary"]
+
+
+# ---- merge conflict handling (features 1, 2, 3) ------------------------------
+
+def test_conflict_marker_scanner_emits_critical_finding(fake_llm):
+    conflicted_file = [{
+        "filename": "src/app.py",
+        "status": "modified",
+        "patch": (
+            "@@ -1,5 +1,9 @@\n"
+            " line 1\n"
+            "+<<<<<<< HEAD\n"
+            "+x = 1\n"
+            "+=======\n"
+            "+x = 2\n"
+            "+>>>>>>> main\n"
+            " line 2\n"
+        ),
+        "content": (
+            "line 1\n"
+            "<<<<<<< HEAD\n"
+            "x = 1\n"
+            "=======\n"
+            "x = 2\n"
+            ">>>>>>> main\n"
+            "line 2\n"
+        ),
+    }]
+    res = orch.run_review_offline(conflicted_file)
+    conflict_hits = [f for f in res["final_findings"] if f.get("tool_ref") == "git-conflict-marker"]
+    assert len(conflict_hits) == 1
+    assert conflict_hits[0]["severity"] == "critical"
+    assert conflict_hits[0]["line"] == 2
+    assert conflict_hits[0]["confidence"] == 1.0
+    assert "Unresolved conflict markers" in res["final_summary"]
+
+
+def test_merge_conflict_warning_banner_when_mergeable_false(fake_llm):
+    res = orch.run_review_offline(
+        FILES,
+        pr_data={"mergeable": False, "mergeable_state": "dirty", "base": {"ref": "main"}},
+    )
+    assert "Merge conflict detected" in res["final_summary"]
+    assert "`main`" in res["final_summary"]
+    assert len(res["final_findings"]) >= 1
+
+
+def test_skip_on_conflict_parsed_and_short_circuits_review(monkeypatch):
+    cfg = parse_config("skip_on_conflict: true\n")
+    assert cfg.skip_on_conflict is True
+    assert RepoConfig.from_dict(cfg.to_dict()).skip_on_conflict is True
+
+    bad_cfg = parse_config("skip_on_conflict: 'yes'\n")
+    assert bad_cfg.skip_on_conflict is False
+    assert any("skip_on_conflict" in w for w in bad_cfg.warnings)
+
+    llm_called = {"n": 0}
+
+    def fail_if_called():
+        llm_called["n"] += 1
+        raise AssertionError("LLM should not be called when skip_on_conflict short-circuits")
+
+    monkeypatch.setattr(orch, "_get_llm", fail_if_called)
+    res = orch.run_review_offline(
+        FILES,
+        repo_config=cfg,
+        pr_data={"mergeable": False, "base": {"ref": "develop"}},
+    )
+    assert llm_called["n"] == 0
+    assert res["final_findings"] == []
+    assert "Merge conflict detected" in res["final_summary"]
+    assert "Review skipped (`skip_on_conflict: true`)" in res["final_summary"]

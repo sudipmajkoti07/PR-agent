@@ -23,11 +23,12 @@ from app.database import SessionLocal
 from app.db_service import save_pr_code, save_static_results
 from app.diff_utils import valid_right_lines, snap_line
 from app.findings import (
-    apply_severity_rules, confidence_of, has_tool_evidence, norm_category, rank_key,
-    validate_findings, validation_enabled, verify_tool_refs,
+    apply_severity_rules, confidence_of, has_merge_conflict, has_tool_evidence,
+    norm_category, rank_key, scan_conflict_markers, validate_findings,
+    validation_enabled, verify_tool_refs,
 )
 from app.github_integration import (
-    MAX_FILES, fetch_pr_files, fetch_related_files, fetch_repo_config_text,
+    MAX_FILES, check_pr_mergeable, fetch_pr_files, fetch_related_files, fetch_repo_config_text,
 )
 from app.repo_config import RepoConfig, parse_config
 from app.schemas import (
@@ -75,6 +76,7 @@ class AgentState(TypedDict, total=False):
     validation_stats: Dict[str, int]
     # Per-repository settings (.pragent.yml) and review-coverage notes for the summary
     repo_config: dict
+    skipped_on_conflict: bool      # True when skip_on_conflict short-circuited the LLM review
     coverage_warnings: List[str]   # code that was NOT reviewed (shown prominently)
     config_notes: List[str]        # informational notes about applied config
 
@@ -258,10 +260,22 @@ def fetch_code_node(state: AgentState):
     cfg = RepoConfig.from_dict(state.get("repo_config"))
     if state.get("offline"):
         # Evaluation mode: files were supplied by the caller; nothing to fetch or persist.
+        pr_data = state.get("pr_data") or (state.get("payload") or {}).get("pull_request") or {}
         files, config_notes = _apply_repo_config(state.get("files", []), cfg)
+        if cfg.skip_on_conflict and has_merge_conflict(pr_data):
+            config_notes.append("Skipped full review because PR has merge conflicts (`skip_on_conflict: true`).")
+            return {
+                "pr_data": pr_data,
+                "files": [],
+                "chunks": [],
+                "skipped_on_conflict": True,
+                "coverage_warnings": [],
+                "config_notes": config_notes,
+            }
         _redact_files(files)
         chunks, coverage = _build_chunks(files)
         return {
+            "pr_data": pr_data,
             "files": files,
             "chunks": chunks,
             "related_context": redact_secrets(state.get("related_context") or "")[:MAX_RELATED_CHARS],
@@ -275,12 +289,38 @@ def fetch_code_node(state: AgentState):
     pr_number = pr_data.get("number")
     commit_sha = pr_data.get("head", {}).get("sha")
 
+    if cfg.skip_on_conflict:
+        if not has_merge_conflict(pr_data) and pr_data.get("mergeable") is None:
+            pr_data = check_pr_mergeable(payload)
+        if has_merge_conflict(pr_data):
+            _, config_notes = _apply_repo_config([], cfg)
+            config_notes.append("Skipped full review because PR has merge conflicts (`skip_on_conflict: true`).")
+            return {
+                "pr_data": pr_data,
+                "files": [],
+                "chunks": [],
+                "skipped_on_conflict": True,
+                "coverage_warnings": [],
+                "config_notes": config_notes,
+            }
+
     try:
         files = fetch_pr_files(payload)
     except Exception as e:
         logger.error("Error fetching PR files: %s", e)
         raise ReviewIncompleteError(f"could not fetch PR files: {type(e).__name__}: {e}") from e
+    pr_data = payload.get("pull_request", {})
     files, config_notes = _apply_repo_config(files, cfg)
+    if cfg.skip_on_conflict and has_merge_conflict(pr_data):
+        config_notes.append("Skipped full review because PR has merge conflicts (`skip_on_conflict: true`).")
+        return {
+            "pr_data": pr_data,
+            "files": [],
+            "chunks": [],
+            "skipped_on_conflict": True,
+            "coverage_warnings": [],
+            "config_notes": config_notes,
+        }
 
     coverage: List[str] = []
     changed_total = pr_data.get("changed_files") or 0
@@ -362,6 +402,8 @@ def _extract_repo_manifests(state: AgentState) -> List[dict]:
 
 
 def static_analysis_node(state: AgentState):
+    if state.get("skipped_on_conflict"):
+        return {"static_results": {}}
     files = state.get("files", [])
     results: Dict[str, str] = {}
 
@@ -415,12 +457,18 @@ def static_analysis_node(state: AgentState):
                 for f in files
                 for ln in (f.get("redacted_lines") or [])
             ]
-            if redacted_alerts and "semgrep" in results:
+            conflict_alerts = [
+                f"{cf['file']}:{cf['line']}: [ERROR] git-conflict-marker - "
+                "Unresolved Git merge conflict marker (<<<<<<< / >>>>>>>) committed in source code"
+                for cf in scan_conflict_markers(files)
+            ]
+            extra_alerts = redacted_alerts + conflict_alerts
+            if extra_alerts and "semgrep" in results:
                 existing = results["semgrep"]
                 if not existing or existing == "No Semgrep issues found." or _is_tool_problem(existing):
-                    results["semgrep"] = "\n".join(redacted_alerts)
+                    results["semgrep"] = "\n".join(extra_alerts)
                 else:
-                    results["semgrep"] = existing + "\n" + "\n".join(redacted_alerts)
+                    results["semgrep"] = existing + "\n" + "\n".join(extra_alerts)
     else:
         results = {name: "No files to analyze." for name in TOOLS}
 
@@ -650,7 +698,8 @@ def _cell(text: str, limit: int = 220) -> str:
 def orchestrator_node(state: AgentState):
     logger.info("Orchestrator: merging, de-duplicating and ranking findings...")
     files = state.get("files", [])
-    raw = list(state.get("findings", []))
+    conflict_findings = scan_conflict_markers(files)
+    raw = conflict_findings + list(state.get("findings", []))
     errors = list(state.get("agent_errors", []))
     changed = {f["filename"]: f for f in files}
 
@@ -717,7 +766,7 @@ def orchestrator_node(state: AgentState):
             # trust the orchestrator unless it returned nothing while serious findings existed
             serious = any(f["severity"] in ("critical", "high") for f in candidates)
             if resolved or not serious:
-                merged = _dedupe(resolved) + merged[MAX_RECONCILE_FINDINGS:]
+                merged = _dedupe(conflict_findings + resolved) + merged[MAX_RECONCILE_FINDINGS:]
             overall = rec.overall_summary
         except Exception as e:
             logger.warning("Reconcile LLM failed, using deterministic merge: %s", e)
@@ -768,6 +817,21 @@ def orchestrator_node(state: AgentState):
     # 3. summary comment ordered by severity
     counts = {s: sum(1 for f in final if f["severity"] == s) for s in SEVERITY_ORDER}
     lines = ["## 🤖 PR Review Summary", ""]
+    pr_data = state.get("pr_data") or (state.get("payload") or {}).get("pull_request") or {}
+    if has_merge_conflict(pr_data):
+        base_ref = (pr_data.get("base") or {}).get("ref")
+        target = f" `{base_ref}`" if base_ref else " the base branch"
+        lines += [
+            f"> ⚠️ **Merge conflict detected** - This pull request has merge conflicts with{target}. "
+            "Resolve conflicts before merging, as review findings may change after rebasing.",
+            "",
+        ]
+    if conflict_findings:
+        lines += [
+            f"> 🚨 **Unresolved conflict markers** - Found {len(conflict_findings)} Git merge conflict "
+            "marker(s) (`<<<<<<<` / `>>>>>>>`) committed in this pull request.",
+            "",
+        ]
     coverage = state.get("coverage_warnings") or []
     if coverage:
         lines += ["> ⚠️ **Partial review** - some code was not reviewed:"]
@@ -789,6 +853,11 @@ def orchestrator_node(state: AgentState):
                 f"{_cell(f.get('category'), 30)} | {_cell(f['message'])}{human_flag} |"
             )
         lines += ["", "_💬 = also posted as an inline comment on the changed line._"]
+    elif state.get("skipped_on_conflict"):
+        lines.append(
+            "⏭️ **Review skipped (`skip_on_conflict: true`):** Full AI review was skipped because this "
+            "pull request has merge conflicts. Resolve the conflicts and push again to trigger a full review."
+        )
     elif not files:
         lines.append("ℹ️ No reviewable files were found in this pull request.")
     elif errors and not raw:
@@ -932,6 +1001,7 @@ def run_review_offline(
     grounding: bool = True,
     validate: Optional[bool] = None,
     repo_config: Optional[RepoConfig] = None,
+    pr_data: Optional[dict] = None,
 ) -> dict:
     """Runs the full multi-agent graph on already-loaded files (evaluation harness).
 
@@ -945,7 +1015,7 @@ def run_review_offline(
     cfg = repo_config or RepoConfig()
     state_in = {
         "payload": {},
-        "pr_data": {},
+        "pr_data": dict(pr_data or {}),
         "repo_config": cfg.to_dict(),
         "files": [dict(f) for f in files],
         "related_context": related_context,

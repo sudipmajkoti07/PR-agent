@@ -73,11 +73,36 @@ def _read_text(repo, path: str, ref: Optional[str]) -> Optional[str]:
     return None
 
 
+def _sync_pr_mergeability(payload: dict, pr) -> dict:
+    """Copies `mergeable` and `mergeable_state` from the GitHub PR object onto `payload['pull_request']`."""
+    pr_dict = payload.setdefault("pull_request", {})
+    if pr is not None:
+        if pr_dict.get("mergeable") is None and getattr(pr, "mergeable", None) is not None:
+            pr_dict["mergeable"] = pr.mergeable
+        if not pr_dict.get("mergeable_state") and getattr(pr, "mergeable_state", None):
+            pr_dict["mergeable_state"] = pr.mergeable_state
+    return pr_dict
+
+
+def check_pr_mergeable(payload: dict) -> dict:
+    """Returns `payload['pull_request']` with `mergeable` / `mergeable_state` refreshed from GitHub if missing."""
+    pr_dict = payload.setdefault("pull_request", {})
+    if pr_dict.get("mergeable") is not None or pr_dict.get("mergeable_state"):
+        return pr_dict
+    try:
+        _, pr = _get_repo_and_pr(payload)
+        return _sync_pr_mergeability(payload, pr)
+    except Exception as e:
+        logger.warning("Could not check PR mergeability: %s", e)
+        return pr_dict
+
+
 def fetch_pr_files(payload: dict) -> List[dict]:
     """Fetches changed files of a PR (diff patch + full content at head commit)."""
     repo, pr = _get_repo_and_pr(payload)
     if not pr:
         return []
+    _sync_pr_mergeability(payload, pr)
     head_sha = payload["pull_request"].get("head", {}).get("sha")
 
     files = []
