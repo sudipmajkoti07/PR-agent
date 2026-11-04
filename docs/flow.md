@@ -91,14 +91,16 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
   - If the PR modifies more than 100 files (`MAX_FILES`), only the first 100 files are fetched, and a coverage warning is recorded.
   - Files exceeding 40K characters are truncated to the first 40K characters and flagged in coverage warnings.
   - Chunks exceeding the 8-chunk limit (`MAX_CHUNKS`) are skipped and flagged in coverage warnings.
+- **PostgreSQL context cache**: Before calling GitHub, `fetch_code` checks PostgreSQL (`get_pr_code`) for cached changed files and surrounding context files (`status='context'`) on the same `(repo_name, pr_number, commit_sha)`. On a worker retry for the same commit, cached files are reused directly without re-fetching from GitHub.
 - **Redacts secrets** (`app/security.py`):
   - Before replacing literal secrets (API keys, passwords, private keys, database URLs) with `[REDACTED]`, `redacted_secret_lines` records the 1-based line numbers of changed diff lines that contained hardcoded secrets (`redacted_lines`).
   - Both `patch` and `content` are then redacted in-place before any database persistence, static analysis, or LLM use.
-- Stores files in PostgreSQL.
 - Loads **imported/related files** and **repository dependency manifests** (`composer.json`, `requirements.txt`, `pyproject.toml`, `Pipfile`, `package.json`, `go.mod`, `Cargo.toml`) as context (Python `import`, JS `require`/`import`, and PHP `require`/`include`/`use` resolution via `app/agents/context.py`).
+- Stores both changed PR files and related context files (`status='context'`) in PostgreSQL (`pr_files`).
 - Splits the code into **chunks** (max 40K chars each, max 8 chunks per agent).
 
 #### 5b. `static_analysis`
+- Checks PostgreSQL (`get_static_results`) first; if all static tools already succeeded for the current `(repo_name, pr_number, commit_sha)` on an earlier attempt, reuses the cached outputs without re-running subprocesses.
 - Runs **Ruff** (Python, `--output-format=concise --no-cache --ignore=I001` to ignore trivial import-order nitpicks), **ESLint 9** (JavaScript/TypeScript `.js/.jsx/.mjs/.cjs/.ts/.tsx`, via local `eslint` binary or `npx --yes eslint@9` with a built-in ruleset), **Semgrep** (`--config=p/default --metrics=off`), and **`dep_audit`** (`app/agents/dep_audit.py`: audits changed and repo-level dependency manifests and source code against OSV.dev advisories, Packagist/PyPI/npm package documentation & abandonment metadata, PHP `CVE-2024-4577`, and library API documentation rules) in parallel on a temporary copy of the files, normalizing file paths to forward slashes (`/`).
 - Stages repository-level manifest files fetched from GitHub under `.repo_manifests/` so `dep_audit` can map vulnerable or abandoned repo dependencies directly onto the changed source lines that import or call them.
 - Synthesizes `<file>:<line>: [ERROR] hardcoded-secret` entries (for changed lines in `redacted_lines`) and `<file>:<line>: [ERROR] git-conflict-marker` entries (from `scan_conflict_markers`) into Semgrep results, ensuring pre-redacted secrets and committed merge conflict markers remain grounded by static analysis.
@@ -109,7 +111,7 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 - Configured agents (subset of `code_quality`, `bug_logic`, `security`, `dependency_audit`) run in parallel.
 - Each agent receives its relevant static tool output + code chunks and returns structured findings via OpenAI function calling (`AgentFindings` schema). Prompts instruct agents to skip trivial nitpicks (e.g., import ordering, minor formatting, purely stylistic preferences), treat `[REDACTED]` in changed lines as hardcoded secret vulnerabilities, and focus on actionable issues.
 - Each chunk runs in a thread pool (max 4 concurrent per agent) with `contextvars.copy_context().run` so `UsageTracker` accumulates LLM call counts and input/output token usage in a thread- and context-isolated bucket per review.
-- The `bug_logic` and `dependency_audit` agents additionally receive surrounding file context (imported files and repository dependency manifests) to detect broken callers, cross-file contract violations, vulnerable libraries, and API calls that violate official library documentation.
+- The `bug_logic`, `security`, and `dependency_audit` agents additionally receive surrounding file context (imported files and repository dependency manifests) to detect broken callers, cross-file contract violations, security sanitizers/helpers, vulnerable libraries, and API calls that violate official library documentation.
 - A failing chunk or agent is reported under "Review notes" — other agents continue. If **every** enabled agent fails and no findings were produced, `run_pr_review` raises `ReviewIncompleteError` instead of returning a misleading clean review.
 - Each finding includes: `file`, `line`, `severity`, `category`, `message`, `suggestion`, `tool_ref`, `confidence`.
 
@@ -135,8 +137,8 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 
 ### 7. Persistence (`app/db_service.py`)
 
-- Review results, telemetry (`elapsed_seconds`, `llm_calls`, `input_tokens`, `output_tokens`), findings (including `confidence`, `needs_human_review`, and comma-joined contributing `agent` names), PR metadata, changed files, and static analysis output are saved to PostgreSQL.
-- Viewable at `/dashboard` (review history with `Telemetry` column and `repo`/`status` filters, plus a **Job Queue Status** table filtered by `repo` showing recent background jobs, attempts, and errors), `/dashboard/review/{id}` (review telemetry header, findings ordered by severity and confidence with confidence scores and `⚠️ needs human review` badges, and posted summary), and `/reviews` (JSON API with `?limit=` 1–200, `?repo=`, `?status=`).
+- Review results (including feedback for all four agents: `code_quality_feedback`, `bug_logic_feedback`, `security_feedback`, `dependency_audit_feedback`), telemetry (`elapsed_seconds`, `llm_calls`, `input_tokens`, `output_tokens`), findings (including `confidence`, `needs_human_review`, and comma-joined contributing `agent` names), PR metadata, changed files + surrounding context files (`status='context'`), and static analysis output are saved to PostgreSQL.
+- Viewable at `/dashboard` (review history with `Telemetry` column and `repo`/`status` filters, plus a **Job Queue Status** table filtered by `repo` showing recent background jobs, attempts, and errors), `/dashboard/review/{id}` (review telemetry header, findings ordered by severity and confidence with inline code snippets from `pr_files`, expandable **Stored PR & Context Files** viewer, and posted summary), and `/reviews` (JSON API with `?limit=` 1–200, `?repo=`, `?status=`).
 - All of these require `DASHBOARD_TOKEN` (`app/auth.py`), sent as a `Bearer` token or as the Basic-auth password; missing/wrong token → 401, `DASHBOARD_TOKEN` unset → 503.
 
 ## Error Handling

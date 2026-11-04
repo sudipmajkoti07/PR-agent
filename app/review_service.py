@@ -64,6 +64,7 @@ def process_pr_review(payload: dict) -> None:
     code_quality = review_result.get("code_quality_feedback")
     bug_logic = review_result.get("bug_logic_feedback")
     security = review_result.get("security_feedback")
+    dependency_audit = review_result.get("dependency_audit_feedback")
     final_findings = review_result.get("final_findings", [])
     inline_comments = review_result.get("inline_comments", [])
     elapsed_seconds = review_result.get("elapsed_seconds")
@@ -99,6 +100,7 @@ def process_pr_review(payload: dict) -> None:
                 code_quality_feedback=code_quality,
                 bug_logic_feedback=bug_logic,
                 security_feedback=security,
+                dependency_audit_feedback=dependency_audit,
                 summary_report=summary_report,
                 status=review_status,
                 elapsed_seconds=elapsed_seconds,

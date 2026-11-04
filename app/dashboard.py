@@ -8,6 +8,7 @@ from app.auth import require_dashboard_auth
 from app.database import get_db
 from app.db_service import (
     get_recent_reviews, get_recent_jobs, get_review, get_findings_for_review, count_findings_by_review,
+    get_pr_files_for_review,
 )
 from app.schemas import SEVERITY_ORDER, SEVERITY_ICON
 
@@ -34,6 +35,11 @@ margin-right:4px;border:1px solid var(--line)}
 .mut{color:var(--mut)}code{background:#0d1328;padding:2px 6px;border-radius:6px;font-size:13px}
 .back{display:inline-block;margin-bottom:18px}.sec{margin:26px 0 12px;font-size:18px}
 .summary{white-space:pre-wrap;padding:18px;line-height:1.55;font-size:14px}
+.snip{margin:6px 0 0;padding:8px 10px;background:#0d1328;border:1px solid var(--line);border-radius:6px;
+overflow-x:auto;font-size:12px;line-height:1.45}
+.file-details{padding:10px 16px;border-bottom:1px solid var(--line)}
+.file-details:last-child{border-bottom:none}
+.file-details summary{cursor:pointer;font-size:13px;font-weight:600}
 .filters{display:flex;gap:10px;margin-bottom:18px;flex-wrap:wrap}
 .filters input,.filters select,.filters button{background:var(--card);color:var(--txt);border:1px solid var(--line);
 border-radius:8px;padding:8px 12px;font-size:13px}.filters button{background:#232f5b;cursor:pointer;font-weight:600}
@@ -142,6 +148,21 @@ def dashboard(
     return _page("PR Review History", body)
 
 
+def _snippet_html(pf, line: Optional[int], window: int = 2) -> str:
+    if not pf or not line or not getattr(pf, "content", None):
+        return ""
+    src_lines = pf.content.splitlines()
+    if line < 1 or line > len(src_lines):
+        return ""
+    start = max(1, line - window)
+    end = min(len(src_lines), line + window)
+    block = "\n".join(
+        f"{'>' if idx == line else ' '} {idx:4d} | {html.escape(src_lines[idx - 1])}"
+        for idx in range(start, end + 1)
+    )
+    return f"<pre class='snip'>{block}</pre>"
+
+
 @router.get("/dashboard/review/{review_id}", response_class=HTMLResponse)
 def dashboard_review(review_id: int, db: Session = Depends(get_db)):
     if not db:
@@ -149,6 +170,13 @@ def dashboard_review(review_id: int, db: Session = Depends(get_db)):
     review = get_review(db, review_id)
     if not review:
         raise HTTPException(status_code=404, detail="Review not found")
+    try:
+        raw_files = get_pr_files_for_review(db, review.repo_name, review.pr_number, getattr(review, "commit_sha", None))
+        pr_files = [pf for pf in (raw_files or []) if isinstance(getattr(pf, "filename", None), str)]
+    except Exception:
+        pr_files = []
+    files_by_name = {pf.filename: pf for pf in pr_files}
+
     findings = sorted(
         get_findings_for_review(db, review_id),
         key=lambda f: (
@@ -170,6 +198,7 @@ def dashboard_review(review_id: int, db: Session = Depends(get_db)):
         f"{'<div class=mut>💡 ' + html.escape(f.suggestion) + '</div>' if f.suggestion else ''}"
         f"{'<div class=mut>tool: ' + html.escape(f.tool_ref) + '</div>' if f.tool_ref else ''}"
         f"{'<div class=mut>note: ' + html.escape(f.resolution_note) + '</div>' if f.resolution_note else ''}"
+        f"{_snippet_html(files_by_name.get(f.file), f.line)}"
         f"</td></tr>"
         for f in findings
     ) or "<tr><td colspan='4' class='mut'>No findings stored for this review.</td></tr>"
@@ -185,6 +214,19 @@ def dashboard_review(review_id: int, db: Session = Depends(get_db)):
         out_t = getattr(review, "output_tokens", 0) or 0
         telem_parts.append(f"tokens <code>{in_t:,} in / {out_t:,} out</code>")
     telem_info = (" · " + " · ".join(telem_parts)) if telem_parts else ""
+    files_section = ""
+    if pr_files:
+        file_items = "".join(
+            f"<details class='file-details'><summary><code>{html.escape(pf.filename)}</code> "
+            f"<span class='pill {'info' if pf.status == 'context' else 'low'}'>"
+            f"{html.escape(pf.status or 'modified')}</span></summary>"
+            f"<pre class='snip'>{html.escape((pf.patch or pf.content or '')[:4000])}</pre></details>"
+            for pf in pr_files
+        )
+        files_section = (
+            "<h2 class='sec'>Stored PR &amp; Context Files</h2>"
+            f"<div class='card'>{file_items}</div>"
+        )
     body = (
         "<a class='back' href='/dashboard'>← All reviews</a>"
         f"<h1>{html.escape(review.repo_name)} · PR #{review.pr_number}</h1>"
@@ -194,6 +236,7 @@ def dashboard_review(review_id: int, db: Session = Depends(get_db)):
         "<h2 class='sec'>Findings (ordered by severity)</h2>"
         "<div class='card'><table><thead><tr><th>Severity</th><th>Location</th><th>Category</th>"
         f"<th>Issue</th></tr></thead><tbody>{rows}</tbody></table></div>"
+        f"{files_section}"
         "<h2 class='sec'>Summary comment</h2>"
         f"<div class='card'><div class='summary'>{html.escape(review.summary_report)}</div></div>"
     )

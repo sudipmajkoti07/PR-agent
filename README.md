@@ -10,7 +10,7 @@ PR Agent is a **GitHub App** that listens to `pull_request` webhooks (`opened`, 
 |-------|-------|-------------|
 | `code_quality` | Maintainability, complexity, resource management, duplication, dead code, naming (skips trivial formatting/import-order nitpicks) | Ruff, ESLint |
 | `bug_logic` | Bugs, logic errors, off-by-one, null/None dereference, unclosed resources, unhandled exceptions/rejections, race conditions/thread-safety, type/division bugs, broken callers/contracts against related files | Ruff, ESLint, Semgrep |
-| `security` | Vulnerabilities, injection, hard-coded secrets, unsafe deserialization, authn/authz | Semgrep |
+| `security` | Vulnerabilities, injection, hard-coded secrets, unsafe deserialization, authn/authz, cross-file security controls/sanitizers in related files | Semgrep |
 | `dependency_audit` | Third-party library & runtime vulnerabilities (Composer/Packagist PHP, PyPI Python, npm JS/TS), abandoned/deprecated packages, unpinned dependencies, and library API calls that violate official library documentation | `dep_audit`, Semgrep |
 
 An orchestrator node then de-duplicates findings, resolves conflicts, assigns final severity (`critical` > `high` > `medium` > `low` > `info`), and posts **inline comments** on changed lines (one PR review) plus a **summary comment** with a findings table that is edited in place on every push. Everything is stored in PostgreSQL and viewable in a built-in dashboard.
@@ -84,11 +84,11 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   - A commit that already has a posted review is skipped (webhook redelivery, `reopened` without new commits).
   - Queued jobs for the same PR are **superseded** by a newer push, and a review that finishes after the PR head moved on is not posted.
 - **Post-merge reviews** — a merged PR (`closed` + `merged: true`) gets a full review with a "Post-merge review" prefix.
-- **Review telemetry & persistence** — thread- and context-safe `UsageTracker` (`contextvars`) records per-review `elapsed_seconds`, `llm_calls`, `input_tokens`, and `output_tokens` on `pr_reviews`, while `review_findings` stores per-finding `confidence`, `needs_human_review`, and multi-agent attribution.
+- **Review telemetry & persistence** — thread- and context-safe `UsageTracker` (`contextvars`) records per-review `elapsed_seconds`, `llm_calls`, `input_tokens`, and `output_tokens` on `pr_reviews` (along with per-agent feedback for all four agents including `dependency_audit_feedback`), while `review_findings` stores per-finding `confidence`, `needs_human_review`, and multi-agent attribution. `pr_files` persists both changed PR files and surrounding context files (`status='context'`, imported files + repo manifests), and `fetch_code_node` / `static_analysis_node` reuse cached `pr_files` and `static_analysis_results` from PostgreSQL on job retries for the same commit.
 - **Dashboard auth** — `/dashboard*` and `/reviews` require `DASHBOARD_TOKEN` (as a `Bearer` token or the Basic-auth password); if it is unset they return 503.
-- **Built-in dashboard** — `/dashboard` displays review history (with latency/token telemetry and `repo`/`status` filters) along with a live **Job Queue Status** table (filtered by `repo`) showing recent background jobs, attempt counts, and errors; `/dashboard/review/{id}` shows review telemetry, findings ordered by severity and confidence (with confidence scores and `⚠️ needs human review` badges), and the posted summary.
+- **Built-in dashboard** — `/dashboard` displays review history (with latency/token telemetry and `repo`/`status` filters) along with a live **Job Queue Status** table (filtered by `repo`) showing recent background jobs, attempt counts, and errors; `/dashboard/review/{id}` shows review telemetry, findings ordered by severity and confidence (with confidence scores, `⚠️ needs human review` badges, and inline source code snippets from `pr_files`), stored PR & context files, and the posted summary.
 - **Structured logging** — stdout event stream (`LOG_LEVEL`, `LOG_FORMAT=text|json`).
-- **Database migrations** — schema changes run as a one-off admin process with Alembic (`alembic upgrade head`, migrations `0001`–`0003`), never at app startup.
+- **Database migrations** — schema changes run as a one-off admin process with Alembic (`alembic upgrade head`, migrations `0001`–`0004`), never at app startup.
 - **Evaluation harness** — benchmarks the multi-agent system against a single-prompt baseline and a no-grounding ablation on labelled PRs with cross-file `related_context` (recall, human-judged precision, duplication, line accuracy, latency, cost, peer inter-annotator agreement, and error analysis): see [`eval/README.md`](eval/README.md).
 
 ## Project Structure
@@ -117,7 +117,7 @@ app/
   db_service.py          Database read/write helpers (reviews, telemetry, findings, jobs, files, static results)
   database.py            Engine / session setup
   logging_config.py      Stdout logging setup (text / JSON format)
-alembic/                 Database migrations (0001_baseline, 0002_review_jobs, 0003_telemetry_columns)
+alembic/                 Database migrations (0001_baseline, 0002_review_jobs, 0003_telemetry_columns, 0004_dependency_audit_feedback)
 Procfile                 release (migrate) / web / worker process types
 docs/                    Flow, requirements, tech stack, proposal
 eval/                    Evaluation harness (see eval/README.md)

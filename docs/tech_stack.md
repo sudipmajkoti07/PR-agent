@@ -41,17 +41,17 @@ Technology stack used by the PR Review Multi-Agent System.
 |-----------|---------|
 | **PostgreSQL** | Primary database (Render-compatible, SSL auto-enabled for render.com URLs) |
 | **SQLAlchemy** | ORM with `psycopg2-binary` / `psycopg[binary]` drivers |
-| **Alembic** | Database schema migrations (`0001_baseline`, `0002_review_jobs`, `0003_telemetry_columns`; run as a one-off admin process, never at app startup) |
+| **Alembic** | Database schema migrations (`0001_baseline`, `0002_review_jobs`, `0003_telemetry_columns`, `0004_dependency_audit_feedback`; run as a one-off admin process, never at app startup) |
 
 ### Database Tables
 
 | Table | Contents |
 |-------|----------|
 | `pull_requests` | PR metadata (repo, number, title, author, URL) |
-| `pr_reviews` | Review results & telemetry (feedback per agent, summary, status, commit SHA, `elapsed_seconds`, `llm_calls`, `input_tokens`, `output_tokens`) |
+| `pr_reviews` | Review results & telemetry (feedback per agent including `dependency_audit_feedback`, summary, status, commit SHA, `elapsed_seconds`, `llm_calls`, `input_tokens`, `output_tokens`) |
 | `review_findings` | Individual de-duplicated findings (file, line, severity, category, multi-agent `agent`, `confidence`, message, suggestion, `tool_ref`, `resolution_note`, `needs_human_review`, `posted_inline`) |
-| `pr_files` | Changed file snapshots (diff patch + full content at commit) |
-| `static_analysis_results` | Raw output from Ruff / ESLint / Semgrep per PR commit |
+| `pr_files` | Changed file snapshots (diff patch + full content) and surrounding context files (`status='context'`: imported files & repo manifests) at commit; reused as a cache on job retries and displayed on the dashboard |
+| `static_analysis_results` | Raw output from Ruff / ESLint / Semgrep / `dep_audit` per PR commit; reused as a cache on job retries |
 | `review_jobs` | Durable job queue (payload — cleared once finished, status, attempts, heartbeat `locked_at`, timestamps; purged after `JOB_RETENTION_DAYS`) |
 
 ## Security & Environment

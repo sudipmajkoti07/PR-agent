@@ -1,4 +1,4 @@
-from typing import Optional, List
+from typing import Optional, List, Tuple, Dict
 from sqlalchemy.orm import Session
 from app.models import PullRequest, PRReview, PRFile, StaticAnalysisResult, ReviewFinding, ReviewJob
 
@@ -75,8 +75,9 @@ def save_pr_code(
     title: Optional[str] = None,
     author: Optional[str] = None,
     pr_url: Optional[str] = None,
+    related_files: Optional[List[dict]] = None,
 ) -> None:
-    """Stores the PR code base (changed files: patch + content) for a commit."""
+    """Stores the PR code base (changed files + surrounding context files) for a commit."""
     pr = _get_or_create_pr(db, repo_name, pr_number, title, author, pr_url)
     # Replace any earlier snapshot of the same commit
     db.query(PRFile).filter(
@@ -84,13 +85,73 @@ def save_pr_code(
         PRFile.pr_number == pr_number,
         PRFile.commit_sha == commit_sha
     ).delete()
+    seen = set()
     for f in files:
+        fn = f["filename"]
+        seen.add(fn)
         db.add(PRFile(
             pull_request_id=pr.id, repo_name=repo_name, pr_number=pr_number,
-            commit_sha=commit_sha, filename=f["filename"], status=f.get("status"),
+            commit_sha=commit_sha, filename=fn, status=f.get("status"),
             patch=f.get("patch"), content=f.get("content"),
         ))
+    for rf in related_files or ():
+        fn = rf.get("filename")
+        if not fn or fn in seen:
+            continue
+        seen.add(fn)
+        db.add(PRFile(
+            pull_request_id=pr.id, repo_name=repo_name, pr_number=pr_number,
+            commit_sha=commit_sha, filename=fn, status="context",
+            patch=None, content=rf.get("content"),
+        ))
     db.commit()
+
+
+def get_pr_code(
+    db: Session,
+    repo_name: str,
+    pr_number: int,
+    commit_sha: Optional[str],
+) -> Tuple[List[dict], List[dict]]:
+    """Loads cached changed files and related context files for a PR commit from PostgreSQL."""
+    if not repo_name or pr_number is None or not commit_sha:
+        return [], []
+    rows = db.query(PRFile).filter(
+        PRFile.repo_name == repo_name,
+        PRFile.pr_number == pr_number,
+        PRFile.commit_sha == commit_sha,
+    ).order_by(PRFile.id.asc()).all()
+    changed_files: List[dict] = []
+    related_files: List[dict] = []
+    for r in rows:
+        if r.status == "context":
+            if r.content:
+                related_files.append({"filename": r.filename, "content": r.content})
+        else:
+            changed_files.append({
+                "filename": r.filename,
+                "status": r.status,
+                "patch": r.patch,
+                "content": r.content,
+            })
+    return changed_files, related_files
+
+
+def get_pr_files_for_review(
+    db: Session,
+    repo_name: str,
+    pr_number: int,
+    commit_sha: Optional[str] = None,
+) -> List[PRFile]:
+    """Retrieves stored PRFile rows (changed + context files) for displaying on the dashboard."""
+    q = db.query(PRFile).filter(
+        PRFile.repo_name == repo_name,
+        PRFile.pr_number == pr_number,
+    )
+    if commit_sha:
+        q = q.filter(PRFile.commit_sha == commit_sha)
+    return q.order_by(PRFile.id.asc()).all()
+
 
 def save_static_results(
     db: Session,
@@ -113,6 +174,24 @@ def save_static_results(
         ))
     db.commit()
 
+
+def get_static_results(
+    db: Session,
+    repo_name: str,
+    pr_number: int,
+    commit_sha: Optional[str],
+) -> Dict[str, str]:
+    """Loads cached static analysis outputs for a PR commit from PostgreSQL."""
+    if not repo_name or pr_number is None or not commit_sha:
+        return {}
+    rows = db.query(StaticAnalysisResult).filter(
+        StaticAnalysisResult.repo_name == repo_name,
+        StaticAnalysisResult.pr_number == pr_number,
+        StaticAnalysisResult.commit_sha == commit_sha,
+    ).all()
+    return {r.tool: r.output for r in rows if r.tool and r.output is not None}
+
+
 def save_pr_review(
     db: Session,
     repo_name: str,
@@ -125,6 +204,7 @@ def save_pr_review(
     code_quality_feedback: Optional[str] = None,
     bug_logic_feedback: Optional[str] = None,
     security_feedback: Optional[str] = None,
+    dependency_audit_feedback: Optional[str] = None,
     summary_report: str = "",
     status: str = "posted",
     elapsed_seconds: Optional[float] = None,
@@ -166,6 +246,7 @@ def save_pr_review(
         code_quality_feedback=code_quality_feedback,
         bug_logic_feedback=bug_logic_feedback,
         security_feedback=security_feedback,
+        dependency_audit_feedback=dependency_audit_feedback,
         summary_report=summary_report,
         status=status,
         elapsed_seconds=elapsed_seconds,

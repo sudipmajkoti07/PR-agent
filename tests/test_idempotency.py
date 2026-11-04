@@ -366,3 +366,32 @@ def test_review_and_finding_telemetry_persisted(db_factory, monkeypatch):
     assert finding.agent == "security, bug_logic"
 
 
+def test_pr_code_context_and_static_cache_persisted_and_reused(db_factory, monkeypatch):
+    import app.agents.orchestrator as orch
+    from app.db_service import get_pr_code, get_static_results, save_pr_code, save_static_results
+
+    db = db_factory()
+    files = [{"filename": "app/main.py", "status": "modified", "patch": "@@ -1 +1 @@\n+x = 1", "content": "x = 1\n"}]
+    related = [{"filename": "requirements.txt", "content": "requests==2.32.0\n"}]
+    save_pr_code(db, "o/r", 7, "sha777", files, related_files=related)
+    save_static_results(db, "o/r", 7, "sha777", {name: "No issues" for name in orch.TOOLS})
+
+    cached_files, cached_rel = get_pr_code(db, "o/r", 7, "sha777")
+    assert len(cached_files) == 1 and cached_files[0]["filename"] == "app/main.py"
+    assert len(cached_rel) == 1 and cached_rel[0]["filename"] == "requirements.txt"
+    assert get_static_results(db, "o/r", 7, "sha777")["ruff"] == "No issues"
+
+    # fetch_code_node and static_analysis_node reuse Postgres cache without calling GitHub or tools
+    monkeypatch.setattr(orch, "SessionLocal", db_factory)
+    monkeypatch.setattr(orch, "fetch_pr_files", lambda p: (_ for _ in ()).throw(AssertionError("should use DB cache")))
+    payload = {"repository": {"full_name": "o/r"}, "pull_request": {"number": 7, "head": {"sha": "sha777"}}}
+    fetched = orch.fetch_code_node({"payload": payload, "repo_config": {}})
+    assert len(fetched["files"]) == 1
+    assert len(fetched["related_files"]) == 1
+    assert "requirements.txt" in fetched["related_context"]
+
+    static_out = orch.static_analysis_node({"payload": payload, "files": fetched["files"]})
+    assert static_out["static_results"]["ruff"] == "No issues"
+
+
+

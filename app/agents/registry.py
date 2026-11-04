@@ -33,8 +33,9 @@ AGENTS = [
     AgentSpec(
         name="security",
         role="application security reviewer",
-        focus="vulnerabilities, injection, hard-coded secrets, unsafe deserialization, authn/authz issues",
+        focus="vulnerabilities, injection, hard-coded secrets, unsafe deserialization, authn/authz issues, cross-file security controls/sanitizers in related files",
         tools=("semgrep",),
+        use_related_context=True,
         default_category="security",
     ),
     AgentSpec(

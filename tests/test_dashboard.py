@@ -247,6 +247,28 @@ class TestDashboardDetail:
         resp = client.get("/dashboard/review/999")
         assert resp.status_code == 404
 
+    def test_detail_shows_stored_pr_and_context_files_and_snippets(self, client, monkeypatch):
+        class FakePRFile:
+            def __init__(self, filename, status, patch, content):
+                self.filename = filename
+                self.status = status
+                self.patch = patch
+                self.content = content
+
+        monkeypatch.setattr("app.dashboard.get_pr_files_for_review", lambda db, repo, pr, sha=None: [
+            FakePRFile("src/app.py", "modified", "@@ -20,3 +20,3 @@\n+cursor.execute(f'SELECT {uid}')",
+                       "\n".join(f"line {i}" for i in range(1, 30))),
+            FakePRFile("requirements.txt", "context", None, "flask==3.0.0\n"),
+        ])
+        resp = client.get("/dashboard/review/1")
+        assert resp.status_code == 200
+        html = resp.text
+        assert "Stored PR &amp; Context Files" in html
+        assert "requirements.txt" in html
+        assert "context" in html
+        assert "  22 | line 22" in html
+
+
 
 class TestDashboardAuth:
     """Dashboard and /reviews require DASHBOARD_TOKEN."""

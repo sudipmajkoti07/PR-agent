@@ -33,6 +33,7 @@ class PRReview(Base):
     code_quality_feedback = Column(Text, nullable=True)
     bug_logic_feedback = Column(Text, nullable=True)
     security_feedback = Column(Text, nullable=True)
+    dependency_audit_feedback = Column(Text, nullable=True)
     summary_report = Column(Text, nullable=False)
     status = Column(String(50), default="posted")
     elapsed_seconds = Column(Float, nullable=True)
@@ -66,7 +67,7 @@ class ReviewFinding(Base):
 
 
 class PRFile(Base):
-    """Code base snapshot: each changed file (diff + full content) of a PR at a commit."""
+    """Code base snapshot: changed PR files (diff + full content) and related context files (status='context') at a commit."""
     __tablename__ = "pr_files"
 
     id = Column(Integer, primary_key=True, index=True)

@@ -20,7 +20,7 @@ from app.agents.dep_audit import MANIFEST_FILENAMES
 from app.agents.registry import AgentSpec, enabled_agents
 from app.agents.tools import TOOLS
 from app.database import SessionLocal
-from app.db_service import save_pr_code, save_static_results
+from app.db_service import get_pr_code, get_static_results, save_pr_code, save_static_results
 from app.diff_utils import valid_right_lines, snap_line
 from app.findings import (
     apply_severity_rules, confidence_of, has_merge_conflict, has_tool_evidence,
@@ -255,6 +255,28 @@ def _redact_files(files: List[dict]) -> None:
         f["content"] = redact_secrets(raw_content)
 
 
+def _restore_redacted_lines(files: List[dict]) -> None:
+    """Reconstructs `redacted_lines` on files loaded from PostgreSQL where secrets are `[REDACTED]`."""
+    for f in files:
+        if f.get("redacted_lines") or not f.get("content"):
+            continue
+        lines = [i for i, ln in enumerate(f["content"].splitlines(), start=1) if "[REDACTED]" in ln]
+        if lines and f.get("patch"):
+            valid = valid_right_lines(f.get("patch"))
+            if valid:
+                lines = [ln for ln in lines if ln in valid]
+        if lines:
+            f["redacted_lines"] = lines
+
+
+def _format_related_context(related_files: List[dict]) -> str:
+    blocks = [
+        f"### Related file: {r['filename']}\n```\n{_numbered(r['content'])}\n```"
+        for r in related_files if r.get("content")
+    ]
+    return "\n\n".join(blocks)[:MAX_RELATED_CHARS]
+
+
 # --------------------------------------------------------------------------- graph nodes
 def fetch_code_node(state: AgentState):
     cfg = RepoConfig.from_dict(state.get("repo_config"))
@@ -304,6 +326,41 @@ def fetch_code_node(state: AgentState):
                 "config_notes": config_notes,
             }
 
+    coverage: List[str] = []
+    changed_total = pr_data.get("changed_files") or 0
+    if changed_total > MAX_FILES:
+        coverage.append(f"This PR changes {changed_total} files; only the first {MAX_FILES} were fetched for review.")
+
+    # Reuse cached PR files and surrounding context from PostgreSQL on job retry for the same commit
+    if SessionLocal and repo_name and pr_number is not None and commit_sha:
+        db = SessionLocal()
+        try:
+            cached_files, cached_related = get_pr_code(db, repo_name, pr_number, commit_sha)
+        except Exception as e:
+            db.rollback()
+            logger.warning("Could not read cached PR files from database: %s", e)
+            cached_files, cached_related = [], []
+        finally:
+            db.close()
+        if cached_files:
+            _restore_redacted_lines(cached_files)
+            files, config_notes = _apply_repo_config(cached_files, cfg)
+            need_related = bool(files and any(a.use_related_context for a in enabled_agents(cfg.agents)))
+            related_files = cached_related if need_related else []
+            related_context = _format_related_context(related_files) if need_related else ""
+            chunks, chunk_warnings = _build_chunks(files)
+            logger.info("Loaded %d cached PR files and %d related files from PostgreSQL.",
+                        len(files), len(related_files))
+            return {
+                "pr_data": pr_data,
+                "files": files,
+                "chunks": chunks,
+                "related_context": related_context,
+                "related_files": related_files,
+                "coverage_warnings": coverage + chunk_warnings,
+                "config_notes": config_notes,
+            }
+
     try:
         files = fetch_pr_files(payload)
     except Exception as e:
@@ -322,30 +379,12 @@ def fetch_code_node(state: AgentState):
             "config_notes": config_notes,
         }
 
-    coverage: List[str] = []
     changed_total = pr_data.get("changed_files") or 0
-    if changed_total > MAX_FILES:
+    if changed_total > MAX_FILES and not coverage:
         coverage.append(f"This PR changes {changed_total} files; only the first {MAX_FILES} were fetched for review.")
 
     # Never persist, log or send secrets from scanned code.
     _redact_files(files)
-
-    # Store code base info in PostgreSQL
-    if SessionLocal and files:
-        db = SessionLocal()
-        try:
-            save_pr_code(
-                db, repo_name, pr_number, commit_sha, files,
-                title=pr_data.get("title"),
-                author=pr_data.get("user", {}).get("login"),
-                pr_url=pr_data.get("html_url"),
-            )
-            logger.info("Stored %d files in database.", len(files))
-        except Exception as e:
-            db.rollback()
-            logger.error("Database error storing code: %s", e)
-        finally:
-            db.close()
 
     # Surrounding file context (imported files and repo dependency manifests not part of the PR)
     related_context = ""
@@ -357,14 +396,28 @@ def fetch_code_node(state: AgentState):
                 {"filename": r["filename"], "content": redact_secrets(r.get("content") or "")}
                 for r in related if r.get("content")
             ]
-            blocks = [
-                f"### Related file: {r['filename']}\n```\n{_numbered(r['content'])}\n```"
-                for r in related_files
-            ]
-            related_context = "\n\n".join(blocks)[:MAX_RELATED_CHARS]
+            related_context = _format_related_context(related_files)
             logger.info("Loaded %d related files for context.", len(related_files))
         except Exception as e:
             logger.warning("Could not load related files: %s", e)
+
+    # Store code base info (changed files + related context files) in PostgreSQL
+    if SessionLocal and files:
+        db = SessionLocal()
+        try:
+            save_pr_code(
+                db, repo_name, pr_number, commit_sha, files,
+                title=pr_data.get("title"),
+                author=pr_data.get("user", {}).get("login"),
+                pr_url=pr_data.get("html_url"),
+                related_files=related_files,
+            )
+            logger.info("Stored %d PR files and %d context files in database.", len(files), len(related_files))
+        except Exception as e:
+            db.rollback()
+            logger.error("Database error storing code: %s", e)
+        finally:
+            db.close()
 
     chunks, chunk_warnings = _build_chunks(files)
     return {
@@ -410,6 +463,28 @@ def static_analysis_node(state: AgentState):
     if state.get("grounding") is False:
         logger.info("Static analysis disabled (grounding ablation).")
         return {"static_results": {name: "Static analysis disabled." for name in TOOLS}}
+
+    # Reuse cached static analysis results from PostgreSQL on job retry for the same commit
+    if not state.get("offline") and SessionLocal and files:
+        payload = state.get("payload") or {}
+        pr_data = payload.get("pull_request", {})
+        repo_name = payload.get("repository", {}).get("full_name")
+        pr_number = pr_data.get("number")
+        commit_sha = pr_data.get("head", {}).get("sha")
+        if repo_name and pr_number is not None and commit_sha:
+            db = SessionLocal()
+            try:
+                cached = get_static_results(db, repo_name, pr_number, commit_sha)
+            except Exception as e:
+                db.rollback()
+                logger.warning("Could not read cached static results from database: %s", e)
+                cached = {}
+            finally:
+                db.close()
+            if cached and all(name in cached and not _is_tool_problem(cached[name]) for name in TOOLS):
+                logger.info("Loaded cached static analysis results from PostgreSQL.")
+                return {"static_results": cached}
+
     logger.info("Running static analysis (ruff, eslint, semgrep, dep_audit)...")
 
     if files:
