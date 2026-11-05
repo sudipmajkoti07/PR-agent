@@ -82,7 +82,7 @@ _PATCH_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 def has_merge_conflict(pr_data: Optional[dict]) -> bool:
     """True when GitHub reports the PR cannot be cleanly merged due to conflicts."""
-    if not pr_data:
+    if not pr_data or pr_data.get("merged") is True:
         return False
     if pr_data.get("mergeable") is False:
         return True

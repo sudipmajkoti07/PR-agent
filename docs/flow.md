@@ -67,10 +67,10 @@ GitHub webhook ─→ POST /webhook ─→ verify HMAC ─→ enqueue job (Postg
 
 ### 4. Review Service (`app/review_service.py`)
 
-Before running the LangGraph workflow, two idempotency checks are performed:
-
-1. **Already reviewed:** if this exact commit SHA already has a posted review in the database, skip it (handles webhook redelivery and `reopened` without new commits).
-2. **Stale head:** after the review completes, if the PR's current head on GitHub has moved on (a new push arrived during the review), the result is discarded and not posted.
+- Normalizes `closed` + `merged: true` events to `action = "merged"`.
+- Before and after running the LangGraph workflow, two idempotency checks are performed:
+  1. **Already reviewed:** if this exact commit SHA already has a posted review in the database (`has_posted_review`), skip it (handles webhook redelivery and `reopened` without new commits). Post-merge reviews (`action == "merged"`) are tracked separately from normal pre-merge reviews (`merged=True`), so merging a PR still triggers its post-merge review even when the head commit was already reviewed before merging.
+  2. **Stale head:** after an open PR review completes, if the PR's current head on GitHub has moved on (a new push arrived during the review), the result is discarded and not posted.
 
 ### 5. LangGraph Workflow (`app/agents/orchestrator.py`)
 
@@ -84,7 +84,7 @@ Before executing the graph, repository-level configuration is loaded:
 The graph has four sequential stages with a parallel fan-out/fan-in in the middle:
 
 #### 5a. `fetch_code`
-- Fetches changed files (diff patch + full content at head commit) via PyGithub and syncs `mergeable` / `mergeable_state` from the GitHub PR object onto `pull_request` (`_sync_pr_mergeability`). If `skip_on_conflict: true` is configured in `.pragent.yml` and the PR has merge conflicts (`mergeable: false` or `mergeable_state: "dirty"`), `fetch_code` short-circuits with `skipped_on_conflict: true` so static analysis and LLM agents are skipped (`0` LLM calls).
+- Fetches changed files (diff patch + full content at head commit) via PyGithub and syncs `mergeable` / `mergeable_state` from the GitHub PR object onto `pull_request` (`_sync_pr_mergeability` and `check_pr_mergeable`, refreshing `"unknown"` webhook states from GitHub). If `skip_on_conflict: true` is configured in `.pragent.yml` and an unmerged PR has merge conflicts (`mergeable: false` or `mergeable_state` in `{"dirty", "conflicting"}`), `fetch_code` short-circuits with `skipped_on_conflict: true` so static analysis and LLM agents are skipped (`0` LLM calls). Already-merged PRs (`merged: true`) never trigger `has_merge_conflict`.
 - If fetching fails (e.g. missing `GITHUB_APP_ID`/private key, no installation ID in the payload, GitHub API error), the node raises `ReviewIncompleteError` so the job is retried instead of posting an empty review.
 - Applies repository `exclude` glob patterns from `.pragent.yml` (e.g., `["docs/**", "*.md"]`), filtering out matching files and recording informational notes for the summary.
 - Skips lock files, binaries, and minified files.
@@ -130,7 +130,10 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 
 - Authenticates as the GitHub App (App ID + private key → installation token, cached in-memory until 60s before expiry with configurable `GITHUB_TIMEOUT_SECONDS`, default 30s).
 - **Inline comments**: groups findings by (file, line), posts as one PR review using `create_review`. Each comment carries a hidden fingerprint (`<!-- pr-agent:fp=... -->`) based on the source line text, so the same issue is never re-posted even if its line number shifts.
-- **Summary comment**: creates or **edits in place** a single comment per PR (identified by a hidden `<!-- pr-agent:summary:review -->` marker) containing:
+- **Summary comment**: creates or **edits in place** a single comment per PR and summary key (`<!-- pr-agent:summary:review -->` for normal PR reviews, or `<!-- pr-agent:summary:merged -->` for post-merge reviews so pre-merge summaries are preserved) containing:
+  - A `> ⚠️ **Merge conflict detected**` banner when the PR has merge conflicts with its base branch (`has_merge_conflict`).
+  - A `> 🚨 **Unresolved conflict markers**` banner when committed `<<<<<<<` / `>>>>>>>` conflict markers were found (`scan_conflict_markers`).
+  - A `⏭️ **Review skipped (skip_on_conflict: true)**` notice when full AI review was skipped due to merge conflicts.
   - An eye-catching `> ⚠️ **Partial review**` callout whenever files or chunks were truncated or omitted due to size limits.
   - A findings table broken down by severity.
   - Review notes (including static analysis tool issues, excluded files / applied `.pragent.yml` options, and agent errors).
@@ -142,13 +145,18 @@ The graph has four sequential stages with a parallel fan-out/fan-in in the middl
 - Viewable at `/dashboard` (review history with `Telemetry` column and `repo`/`status` filters, plus a **Job Queue Status** table filtered by `repo` showing recent background jobs, attempts, and errors), `/dashboard/review/{id}` (review telemetry header, findings ordered by severity and confidence with inline code snippets from `pr_files`, expandable **Stored PR & Context Files** viewer, and posted summary), and `/reviews` (JSON API with `?limit=` 1–200, `?repo=`, `?status=`).
 - All of these require `DASHBOARD_TOKEN` (`app/auth.py`), sent as a `Bearer` token or as the Basic-auth password; missing/wrong token → 401, `DASHBOARD_TOKEN` unset → 503.
 
-## Error Handling
+## Error & Edge-Case Handling
 
 | Scenario | Behaviour |
 |----------|-----------|
 | Webhook secret not configured | Rejected immediately with HTTP 503; error logged |
 | Invalid webhook HMAC signature | Rejected immediately with HTTP 403 |
 | Malformed webhook JSON payload | Rejected immediately with HTTP 400 |
+| PR closed without merge (`merged: false`) | Ignored (`{"status": "ignored"}`); no job enqueued |
+| PR merged (`closed` + `merged: true`) | Enqueued as `action="merged"`, reviewed even if commit was reviewed pre-merge, posted under `<!-- pr-agent:summary:merged -->` |
+| PR has merge conflict (`mergeable: false` / `dirty`) | Refreshes `"unknown"` state from GitHub; adds `⚠️ Merge conflict detected` banner to summary |
+| PR has merge conflict + `skip_on_conflict: true` | Short-circuits before static analysis and LLM calls (`0` LLM calls); posts `⏭️ Review skipped` notice |
+| Committed conflict markers (`<<<<<<<` / `>>>>>>>`) | Emits deterministic `critical` finding (`confidence: 1.0`, `tool_ref: "git-conflict-marker"`), inline comment, and `🚨 Unresolved conflict markers` banner |
 | Invalid/missing `.pragent.yml` | Logged as warning; review continues using server defaults |
 | An agent chunk fails | Error logged; other chunks and agents continue; noted in "Review notes" |
 | Every agent fails / PR files can't be fetched | `ReviewIncompleteError`; nothing is posted and the job is retried (up to `JOB_MAX_ATTEMPTS`) |

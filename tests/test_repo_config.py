@@ -212,3 +212,34 @@ def test_skip_on_conflict_parsed_and_short_circuits_review(monkeypatch):
     assert res["final_findings"] == []
     assert "Merge conflict detected" in res["final_summary"]
     assert "Review skipped (`skip_on_conflict: true`)" in res["final_summary"]
+
+
+def test_unknown_mergeable_state_refreshed_from_github(monkeypatch):
+    import app.github_integration as gi
+    from app.findings import has_merge_conflict
+
+    fake_pr = MagicMock(mergeable=False, mergeable_state="dirty")
+    monkeypatch.setattr(gi, "_get_repo_and_pr", lambda payload: (MagicMock(), fake_pr))
+
+    payload = {
+        "repository": {"full_name": "org/repo"},
+        "pull_request": {"number": 10, "mergeable": None, "mergeable_state": "unknown"},
+    }
+    pr_dict = gi.check_pr_mergeable(payload)
+    assert pr_dict["mergeable"] is False
+    assert pr_dict["mergeable_state"] == "dirty"
+    assert has_merge_conflict(pr_dict) is True
+
+
+def test_merged_pr_never_flagged_as_merge_conflict(fake_llm):
+    from app.findings import has_merge_conflict
+
+    pr_data = {"merged": True, "mergeable": False, "mergeable_state": "dirty", "base": {"ref": "main"}}
+    assert has_merge_conflict(pr_data) is False
+
+    cfg = parse_config("skip_on_conflict: true\n")
+    res = orch.run_review_offline(FILES, repo_config=cfg, pr_data=pr_data)
+    assert "Merge conflict detected" not in res["final_summary"]
+    assert "Review skipped" not in res["final_summary"]
+    assert len(res["final_findings"]) >= 1
+
