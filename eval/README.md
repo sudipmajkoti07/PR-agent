@@ -8,6 +8,7 @@ Benchmarks the **multi-agent** reviewer against a **single-prompt baseline** on 
 | `baseline` | One LLM call, full diff, general review prompt, no tools ([`baseline.py`](baseline.py)) |
 | `multi_agent` | The production LangGraph pipeline (static analysis, 4 agents, orchestrator) replayed offline |
 | `multi_agent_no_grounding` | Optional ablation: same pipeline, but agents get no Ruff/ESLint/Semgrep/`dep_audit` output |
+| `multi_agent_no_validation` | Optional ablation: same pipeline with diff-line and confidence validation disabled (`validate=False`) |
 
 All systems use the same model (`OPENAI_MODEL`), temperature 0, `Finding` schema and secret redaction (with prompts instructing the reviewer that `[REDACTED]` in changed lines represents a redacted hardcoded secret, and `multi_agent` synthesizing `[ERROR] hardcoded-secret` Semgrep alerts for redacted changed lines).
 
@@ -17,12 +18,13 @@ All systems use the same model (`OPENAI_MODEL`), temperature 0, `Finding` schema
 pip install -r requirements-dev.txt
 
 # 1. Build the dataset (20 PRs: 10 Python + 10 JS, 20-500 changed lines each)
+#    Optional: set GITHUB_TOKEN for higher GitHub API rate limits or private repos
 python -m eval.fetch_pr owner/repo#123 --id flask_1234 --language python --kind bugfix [--related]
 #    ...then label issues BEFORE running any system: add rows to eval/dataset/ground_truth.csv
 #    pr_id,file,line,category,severity      (category: quality|bug|security; line = NEW-file line in the diff)
 python -m eval.run_eval validate            # checks every labelled line really is a changed line
 
-# 2. Run (3 repetitions per PR; resumable with --resume DIR)
+# 2. Run (3 repetitions per PR; supports --prs, --out, --resume DIR, --judge-run N)
 python -m eval.run_eval run --systems baseline,multi_agent,multi_agent_no_grounding --runs 3
 
 # 3. Blind relevance judging: fill the `verdict` column of <results>/judging_sheet.csv
@@ -68,7 +70,7 @@ PR snapshots in `eval/dataset/prs/*.json` can also include `related_context` (im
 | Duplication rate | Findings that near-duplicate an earlier finding of the same review / findings |
 | Line accuracy | Finding on a real changed line (exact), and within +-3 lines (what inline posting can still anchor) |
 | Latency | Seconds per review, mean/median/max, and median for PRs < 500 changed lines |
-| Cost | Input/output tokens and estimated USD per review (prices in [`metrics.py`](metrics.py); override with `EVAL_PRICE_IN` / `EVAL_PRICE_OUT` per 1M tokens) |
+| Cost | Input/output tokens and estimated USD per review (built-in rates for `gpt-4o-mini`, `gpt-4o`, `gpt-4.1-mini`, `gpt-4.1` in [`metrics.py`](metrics.py); override with `EVAL_PRICE_IN` / `EVAL_PRICE_OUT` per 1M tokens) |
 | Inter-annotator agreement | Location (F1 within +-3 lines) and category agreement between `ground_truth.csv` and `peer_ground_truth.csv` on re-labelled PRs |
 | Error analysis | Per-system breakdown of missed ground-truth issues (false negatives) and judged `not_relevant` findings (false positives) |
 

@@ -17,7 +17,7 @@ Technology stack used by the PR Review Multi-Agent System.
 |-----------|---------|
 | **LangGraph** | Parallel fan-out/fan-in agent workflow and shared state graph |
 | **LangChain Core** | Base abstractions (callbacks, structured output) |
-| **langchain-openai** (`ChatOpenAI`) | LLM provider interface; model set by `OPENAI_MODEL` (default `gpt-4o-mini`), temperature 0, structured output via function calling |
+| **langchain-openai** (`ChatOpenAI`) | LLM provider interface; model set by `OPENAI_MODEL` (default `gpt-4o-mini`), temperature 0, `max_retries=2`, `timeout=90`, structured output via function calling, with `UsageTracker` callback telemetry |
 
 ## Integrations & APIs
 
@@ -39,7 +39,7 @@ Technology stack used by the PR Review Multi-Agent System.
 
 | Technology | Purpose |
 |-----------|---------|
-| **PostgreSQL** | Primary database (Render-compatible, SSL auto-enabled for render.com URLs) |
+| **PostgreSQL** | Primary database (normalizes `postgres://` to `postgresql://`, `pool_pre_ping=True`, SSL auto-enabled for `render.com` URLs) |
 | **SQLAlchemy** | ORM with `psycopg2-binary` / `psycopg[binary]` drivers |
 | **Alembic** | Database schema migrations (`0001_baseline` through `0005_job_backoff_and_pr_unique`; run as a one-off admin process, never at app startup) |
 
@@ -74,7 +74,8 @@ Technology stack used by the PR Review Multi-Agent System.
 
 | Technology | Purpose |
 |-----------|---------|
-| **pytest** | Test runner for offline unit tests (`tests/`) |
+| **pytest** | Test runner for offline unit tests (`tests/`, isolated via `tests/conftest.py`) |
+| **httpx** | HTTP client for `dep_audit` (OSV.dev & registry doc lookups) and FastAPI `TestClient` tests |
 | **matplotlib** | Generates evaluation comparison charts (`eval/results/<run>/comparison.png`) |
 
 ## Deployment
