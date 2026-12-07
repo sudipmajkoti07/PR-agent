@@ -255,24 +255,20 @@ def _redact_files(files: List[dict]) -> None:
             valid = valid_right_lines(f.get("patch"))
             if valid:
                 secret_lines = [ln for ln in secret_lines if ln in valid]
-        if secret_lines:
-            f["redacted_lines"] = secret_lines
+        f["redacted_lines"] = secret_lines
         f["patch"] = redact_secrets(f.get("patch"))
         f["content"] = redact_secrets(raw_content)
 
 
 def _restore_redacted_lines(files: List[dict]) -> None:
-    """Reconstructs `redacted_lines` on files loaded from PostgreSQL where secrets are `[REDACTED]`."""
+    """Normalizes persisted `redacted_lines` on cached files without scanning literal `[REDACTED]` text."""
     for f in files:
-        if f.get("redacted_lines") or not f.get("content"):
-            continue
-        lines = [i for i, ln in enumerate(f["content"].splitlines(), start=1) if "[REDACTED]" in ln]
+        lines = [int(ln) for ln in (f.get("redacted_lines") or [])]
         if lines and f.get("patch"):
             valid = valid_right_lines(f.get("patch"))
             if valid:
                 lines = [ln for ln in lines if ln in valid]
-        if lines:
-            f["redacted_lines"] = lines
+        f["redacted_lines"] = lines
 
 
 def _format_related_context(related_files: List[dict]) -> str:
@@ -756,17 +752,24 @@ def _inline_body(items: List[dict]) -> str:
 def _fingerprint(path: str, line: int, file_info: Optional[dict], message: str = "") -> str:
     """Stable identity of an inline comment location across pushes.
 
-    Based on the file and the *text* of the flagged source line (not its number, which shifts as the
-    PR changes, and not the LLM's wording, which varies between runs). If the line text is
-    unavailable it falls back to the message so we never collide on an empty basis.
+    Based on the file, the *text* of the flagged source line, and its occurrence index among
+    identical lines in the file (so repeated lines like `return None` do not collide, while
+    unique lines keep their fingerprint when shifted). If the line text is unavailable it falls
+    back to the message so we never collide on an empty basis.
     """
     text = ""
+    occ = 0
     src = (file_info or {}).get("content")
     if src:
         src_lines = src.splitlines()
         if 1 <= line <= len(src_lines):
             text = src_lines[line - 1].strip()
-    basis = text or " ".join((message or "").lower().split())
+            if text:
+                occ = sum(1 for prev in src_lines[: line - 1] if prev.strip() == text)
+    if text:
+        basis = f"{text}#{occ}" if occ else text
+    else:
+        basis = " ".join((message or "").lower().split())
     return hashlib.sha1(f"{path}|{basis}".encode("utf-8")).hexdigest()[:12]
 
 

@@ -10,23 +10,66 @@ TIMEOUT = 180
 # Semgrep refuses `--config=auto` when metrics are off, so an explicit registry ruleset is required.
 SEMGREP_CONFIG = os.getenv("SEMGREP_CONFIG", "p/default")
 
-ESLINT_CONFIG = """export default [
-  {
-    files: ["**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.tsx"],
-    languageOptions: { ecmaVersion: "latest", sourceType: "module" },
-    rules: {
+_ESLINT_RULES = """{
       "no-unused-vars": "warn", "eqeqeq": "warn", "no-eval": "error",
       "no-implied-eval": "error", "no-var": "warn", "prefer-const": "warn",
       "no-redeclare": "error", "no-unreachable": "error", "no-dupe-keys": "error",
       "no-empty": "warn", "no-self-assign": "error", "no-cond-assign": "error",
       "no-fallthrough": "warn", "no-shadow-restricted-names": "error",
       "no-throw-literal": "warn", "no-useless-catch": "warn", "no-prototype-builtins": "warn"
-    }
-  }
+    }"""
+
+ESLINT_CONFIG = f"""const rules = {_ESLINT_RULES};
+const configs = [
+  {{ ignores: ["eslint.config.mjs"] }},
+  {{
+    files: ["**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"],
+    languageOptions: {{
+      ecmaVersion: "latest",
+      sourceType: "module",
+      parserOptions: {{ ecmaFeatures: {{ jsx: true }} }}
+    }},
+    rules
+  }}
 ];
+try {{
+  const tsMod = await import("@typescript-eslint/parser");
+  const tsParser = tsMod.parseForESLint ? tsMod : tsMod.default;
+  configs.push({{
+    files: ["**/*.ts", "**/*.tsx"],
+    languageOptions: {{
+      parser: tsParser,
+      ecmaVersion: "latest",
+      sourceType: "module",
+      parserOptions: {{ ecmaFeatures: {{ jsx: true }} }}
+    }},
+    rules
+  }});
+}} catch {{
+  // Without @typescript-eslint/parser, Espree fails on TypeScript syntax.
+  configs.push({{ ignores: ["**/*.ts", "**/*.tsx"] }});
+}}
+export default configs;
 """
 
-JS_EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx")
+JS_ONLY_EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs")
+TS_EXTENSIONS = (".ts", ".tsx")
+JS_EXTENSIONS = JS_ONLY_EXTENSIONS + TS_EXTENSIONS
+
+
+def _has_ts_eslint_parser(directory_path: str) -> bool:
+    """True when Node can import `@typescript-eslint/parser` from the scan environment."""
+    node = shutil.which("node") or shutil.which("node.exe")
+    if not node:
+        return False
+    try:
+        res = subprocess.run(
+            [node, "--input-type=module", "-e", "await import('@typescript-eslint/parser')"],
+            cwd=directory_path, capture_output=True, text=True, check=False, timeout=10,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
 
 
 def _run(cmd: list, cwd: str) -> subprocess.CompletedProcess:
@@ -62,14 +105,18 @@ def run_ruff(directory_path: str) -> str:
 
 
 def run_eslint(directory_path: str) -> str:
-    """Runs ESLint (JavaScript) with a built-in ruleset and returns concise output."""
+    """Runs ESLint (JavaScript, plus TypeScript when @typescript-eslint/parser is installed)."""
     try:
-        if not has_files(directory_path, JS_EXTENSIONS):
+        has_js = has_files(directory_path, JS_ONLY_EXTENSIONS)
+        has_ts = has_files(directory_path, TS_EXTENSIONS)
+        if not has_js and not has_ts:
             return "No JavaScript files to check."
         eslint_bin = shutil.which("eslint") or shutil.which("eslint.cmd")
         npx = shutil.which("npx") or shutil.which("npx.cmd")
         if not eslint_bin and not npx:
             return "ESLint not available (Node/npx not installed) - skipped."
+        if has_ts and not has_js and not _has_ts_eslint_parser(directory_path):
+            return "ESLint TypeScript parser not available (@typescript-eslint/parser not installed) - skipped."
         with open(os.path.join(directory_path, "eslint.config.mjs"), "w", encoding="utf-8") as f:
             f.write(ESLINT_CONFIG)
         cmd = (

@@ -723,4 +723,113 @@ class TestDependencyAudit:
         assert _is_pinned_version("5.3.1") is True
         assert _is_pinned_version("^5.3.1") is False
 
+    def test_go_mod_and_cargo_toml_parsing_and_osv_anchoring(self, tmp_path, monkeypatch):
+        from app.agents import dep_audit
+
+        monkeypatch.setenv("DEP_AUDIT_ONLINE", "true")
+        (tmp_path / "go.mod").write_text(
+            "module example.com/demo\n\n"
+            "go 1.22\n\n"
+            "require github.com/gin-gonic/gin v1.9.0\n\n"
+            "require (\n"
+            "\tgolang.org/x/net v0.17.0 // indirect\n"
+            "\tgithub.com/acme/pseudo v0.0.0-20240101120000-abcdef123456\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "main.go").write_text(
+            'package main\n\nimport (\n\t"github.com/gin-gonic/gin"\n)\n',
+            encoding="utf-8",
+        )
+        (tmp_path / "Cargo.toml").write_text(
+            '[package]\nname = "demo"\nversion = "0.1.0"\n\n'
+            '[dependencies]\n'
+            'serde = "1.0.197"\n'
+            'wild = "*"\n'
+            'insecure = { git = "http://example.com/insecure.git" }\n'
+            'my_tokio = { package = "tokio", version = "1.35.0", features = ["full"] }\n\n'
+            '[dev-dependencies.hyper]\n'
+            'version = "0.14.27"\n',
+            encoding="utf-8",
+        )
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "lib.rs").write_text(
+            "use serde::Serialize;\nuse tokio::runtime::Runtime;\n",
+            encoding="utf-8",
+        )
+
+        # Verify pseudo-version is not truncated to (0, 0, 0)
+        go_deps, _ = dep_audit._parse_go_mod("go.mod", (tmp_path / "go.mod").read_text(encoding="utf-8"))
+        by_name = {d["name"]: d for d in go_deps}
+        assert by_name["github.com/gin-gonic/gin"]["parsed_version"] == (1, 9, 0)
+        assert by_name["golang.org/x/net"]["parsed_version"] == (0, 17, 0)
+        assert by_name["github.com/acme/pseudo"]["parsed_version"] is None
+
+        cargo_deps, cargo_alerts = dep_audit._parse_cargo_toml("Cargo.toml", (tmp_path / "Cargo.toml").read_text(encoding="utf-8"))
+        assert {d["name"] for d in cargo_deps} >= {"serde", "tokio", "hyper", "wild", "insecure"}
+        assert any("unpinned-dependency" in a and "wild" in a for a in cargo_alerts)
+        assert any("insecure-dependency-url" in a and "insecure" in a for a in cargo_alerts)
+
+        class FakeResp:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        seen_queries = []
+
+        def fake_post(url, json=None, timeout=None):
+            seen_queries.extend((json or {}).get("queries") or [])
+            results = []
+            for q in (json or {}).get("queries") or []:
+                pkg = q["package"]["name"]
+                if pkg == "github.com/gin-gonic/gin":
+                    results.append({"vulns": [{"id": "GO-2023-1737", "aliases": ["CVE-2023-29401"], "summary": "Gin issue"}]})
+                elif pkg == "serde":
+                    results.append({"vulns": [{"id": "RUSTSEC-0000-0001", "summary": "Serde test advisory"}]})
+                else:
+                    results.append({})
+            return FakeResp(200, {"results": results})
+
+        monkeypatch.setattr(dep_audit.httpx, "post", fake_post)
+        monkeypatch.setattr(dep_audit.httpx, "get", lambda *a, **kw: FakeResp(404, {}))
+
+        out = dep_audit.run_dep_audit(str(tmp_path))
+        assert all(q["package"]["name"] != "github.com/acme/pseudo" for q in seen_queries)
+        assert "go.mod:5: [ERROR] CVE-2023-29401" in out
+        assert "main.go:4: [ERROR] CVE-2023-29401" in out
+        assert "Cargo.toml:6: [ERROR] RUSTSEC-0000-0001" in out
+        assert "src/lib.rs:1: [ERROR] RUSTSEC-0000-0001" in out
+
+
+class TestEslintRunner:
+    def test_ts_only_skips_when_ts_parser_missing(self, tmp_path, monkeypatch):
+        from app.agents import tools
+
+        (tmp_path / "index.ts").write_text("const x: number = 1;\n", encoding="utf-8")
+        monkeypatch.setattr(tools.shutil, "which", lambda name: "eslint" if name == "eslint" else None)
+        monkeypatch.setattr(tools, "_has_ts_eslint_parser", lambda d: False)
+        monkeypatch.setattr(tools, "_run", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not invoke eslint")))
+
+        out = tools.run_eslint(str(tmp_path))
+        assert "not available" in out and "@typescript-eslint/parser" in out
+
+    def test_mixed_js_and_ts_writes_ts_fallback_and_jsx_config(self, tmp_path, monkeypatch):
+        import subprocess
+        from app.agents import tools
+
+        (tmp_path / "app.jsx").write_text("export const A = () => <div />;\n", encoding="utf-8")
+        (tmp_path / "types.ts").write_text("export interface Foo { a: string }\n", encoding="utf-8")
+        monkeypatch.setattr(tools.shutil, "which", lambda name: "eslint" if name == "eslint" else None)
+        monkeypatch.setattr(tools, "_run", lambda cmd, cwd: subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr=""))
+
+        assert tools.run_eslint(str(tmp_path)) == "No ESLint issues found."
+        cfg = (tmp_path / "eslint.config.mjs").read_text(encoding="utf-8")
+        assert "@typescript-eslint/parser" in cfg
+        assert 'ignores: ["**/*.ts", "**/*.tsx"]' in cfg
+        assert "jsx: true" in cfg
+
+
 

@@ -82,6 +82,7 @@ class PRFile(Base):
     status = Column(String(50), nullable=True)
     patch = Column(Text, nullable=True)
     content = Column(Text, nullable=True)
+    redacted_lines = Column(Text, nullable=True)  # JSON list of 1-based lines redacted by redact_secrets
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
 

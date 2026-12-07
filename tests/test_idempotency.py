@@ -122,6 +122,39 @@ def test_inline_failure_falls_back_to_summary_only(pr, monkeypatch):
     assert len(pr.issue_comments) == 1
 
 
+def test_inline_422_retries_individually_and_keeps_valid_comments(pr, monkeypatch):
+    from github import GithubException
+
+    real_create = pr.create_review
+
+    def partial_fail(commit, event, comments, body):
+        if any(c["line"] == 99 for c in comments):
+            raise GithubException(422, {"message": "line 99 not in diff"}, None)
+        return real_create(commit=commit, event=event, comments=comments, body=body)
+
+    monkeypatch.setattr(pr, "create_review", partial_fail)
+    items = [C("a" * 12, line=3), C("b" * 12, line=99), C("c" * 12, line=5)]
+    assert gi.post_pr_review(PAYLOAD, "S", items) is True
+    posted_lines = [c["line"] for rev in pr.reviews for c in rev["comments"]]
+    assert posted_lines == [3, 5]
+    assert len(pr.issue_comments) == 1
+
+
+def test_inline_non_422_does_not_retry_individually(pr, monkeypatch):
+    from github import GithubException
+
+    calls = {"n": 0}
+
+    def server_err(**kw):
+        calls["n"] += 1
+        raise GithubException(500, {"message": "boom"}, None)
+
+    monkeypatch.setattr(pr, "create_review", server_err)
+    assert gi.post_pr_review(PAYLOAD, "S", [C("a" * 12, line=3), C("b" * 12, line=5)]) is False
+    assert calls["n"] == 1
+    assert len(pr.issue_comments) == 1
+
+
 # --------------------------------------------------------------------------- fingerprints
 def test_fingerprint_follows_line_text_not_line_number_or_wording():
     v1 = {"content": "x = 1\nquery = 'SELECT ' + name\n"}
@@ -131,6 +164,17 @@ def test_fingerprint_follows_line_text_not_line_number_or_wording():
     assert _fingerprint("a.py", 2, v1) != _fingerprint("a.py", 2, v3)
     assert _fingerprint("b.py", 2, v1) != _fingerprint("a.py", 2, v1)
     assert len(_fingerprint("a.py", 99, None, "msg")) == 12          # falls back to the message
+
+
+def test_fingerprint_distinguishes_repeated_identical_lines():
+    v1 = {"content": "def f(a):\n    if not a:\n        return None\ndef g(b):\n    if not b:\n        return None\n"}
+    fp1 = _fingerprint("a.py", 3, v1)
+    fp2 = _fingerprint("a.py", 6, v1)
+    assert fp1 != fp2
+    # Shifting both down preserves each occurrence's fingerprint
+    v2 = {"content": "# header\n\n" + v1["content"]}
+    assert _fingerprint("a.py", 5, v2) == fp1
+    assert _fingerprint("a.py", 8, v2) == fp2
 
 
 # --------------------------------------------------------------------------- queue + service (SQLite)
@@ -412,6 +456,46 @@ def test_pr_code_context_and_static_cache_persisted_and_reused(db_factory, monke
 
     static_out = orch.static_analysis_node({"payload": payload, "files": fetched["files"]})
     assert static_out["static_results"]["ruff"] == "No issues"
+
+
+def test_cached_retry_does_not_flag_literal_redacted_marker(db_factory, monkeypatch):
+    import app.agents.orchestrator as orch
+    from app.db_service import save_pr_code
+
+    raw_files = [
+        {
+            "filename": "tests/test_mask.py",
+            "status": "added",
+            "patch": '@@ -0,0 +1,2 @@\n+def test_mask():\n+    assert "[REDACTED]" in out\n',
+            "content": 'def test_mask():\n    assert "[REDACTED]" in out\n',
+        },
+        {
+            "filename": "app/cfg.py",
+            "status": "added",
+            "patch": "@@ -0,0 +1,2 @@\n+x = 1\n+api_key = 'sk-proj-abc123defghijklmnopqrstuvwxyz'\n",
+            "content": "x = 1\napi_key = 'sk-proj-abc123defghijklmnopqrstuvwxyz'\n",
+        },
+    ]
+    orch._redact_files(raw_files)
+    assert raw_files[0]["redacted_lines"] == []
+    assert raw_files[1]["redacted_lines"] == [2]
+
+    db = db_factory()
+    save_pr_code(db, "o/r", 9, "sha999", raw_files)
+
+    monkeypatch.setattr(orch, "SessionLocal", db_factory)
+    monkeypatch.setattr(orch, "TOOLS", {"semgrep": lambda d: "No Semgrep issues found."})
+    payload = {"repository": {"full_name": "o/r"}, "pull_request": {"number": 9, "head": {"sha": "sha999"}}}
+
+    fetched = orch.fetch_code_node({"payload": payload, "repo_config": {}})
+    by_name = {f["filename"]: f for f in fetched["files"]}
+    assert by_name["tests/test_mask.py"]["redacted_lines"] == []
+    assert by_name["app/cfg.py"]["redacted_lines"] == [2]
+
+    static_out = orch.static_analysis_node({"payload": payload, "files": fetched["files"]})
+    semgrep_out = static_out["static_results"]["semgrep"]
+    assert "app/cfg.py:2: [ERROR] hardcoded-secret" in semgrep_out
+    assert "tests/test_mask.py" not in semgrep_out
 
 
 

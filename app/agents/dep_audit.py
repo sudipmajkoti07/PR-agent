@@ -452,6 +452,193 @@ def _parse_package_json(rel_path: str, content: str) -> Tuple[List[dict], List[s
     return deps, alerts
 
 
+_GO_REQ_ENTRY_RE = re.compile(r'^([^\s"\']+|"[^"]+")\s+(v[^\s]+)')
+_GO_PSEUDO_VER_RE = re.compile(r"-\d{14}-[0-9a-f]{12}(?:\+incompatible)?$", re.IGNORECASE)
+
+
+def _parse_go_mod(rel_path: str, content: str) -> Tuple[List[dict], List[str]]:
+    """Parses Go `go.mod` `require` directives (single-line and parenthesized blocks)."""
+    deps: List[dict] = []
+    alerts: List[str] = []
+    in_require = False
+
+    def _add_entry(entry: str, line_no: int) -> None:
+        m = _GO_REQ_ENTRY_RE.match(entry.strip())
+        if not m:
+            return
+        mod = m.group(1).strip('"')
+        ver_str = m.group(2).strip()
+        ver_norm = ver_str.split("+", 1)[0]
+        parsed = None if _GO_PSEUDO_VER_RE.search(ver_norm) else _parse_version(ver_norm)
+        deps.append({
+            "ecosystem": "Go",
+            "name": mod,
+            "version": ver_str,
+            "parsed_version": parsed,
+            "file": rel_path,
+            "line": line_no,
+        })
+
+    for idx, raw in enumerate(content.splitlines(), start=1):
+        line = raw.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if in_require:
+            if line == ")":
+                in_require = False
+                continue
+            if line.endswith(")"):
+                _add_entry(line[:-1], idx)
+                in_require = False
+            else:
+                _add_entry(line, idx)
+            continue
+        if line == "require (" or (line.startswith("require") and len(line) > 7 and line[7].isspace() or line.startswith("require(")):
+            rest = line[len("require"):].strip()
+            if rest.startswith("("):
+                inner = rest[1:].strip()
+                if inner.endswith(")"):
+                    inner = inner[:-1].strip()
+                    if inner:
+                        _add_entry(inner, idx)
+                else:
+                    in_require = True
+                    if inner:
+                        _add_entry(inner, idx)
+            elif rest:
+                _add_entry(rest, idx)
+    return deps, alerts
+
+
+_CARGO_SECTION_RE = re.compile(r"^\[([^\[\]]+)\]$")
+_CARGO_KV_RE = re.compile(r"^([A-Za-z0-9_\-]+)\s*=\s*(.+)$")
+_CARGO_STR_RE = re.compile(r"""^['"]([^'"]*)['"]$""")
+_CARGO_INLINE_VER_RE = re.compile(r"""\bversion\s*=\s*['"]([^'"]*)['"]""")
+_CARGO_INLINE_GIT_RE = re.compile(r"""\bgit\s*=\s*['"]([^'"]+)['"]""")
+_CARGO_INLINE_PKG_RE = re.compile(r"""\bpackage\s*=\s*['"]([^'"]+)['"]""")
+_CARGO_DEP_KINDS = ("dependencies", "dev-dependencies", "build-dependencies")
+
+
+def _strip_toml_comment(line: str) -> str:
+    quote = None
+    escaped = False
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote == '"':
+            escaped = True
+            continue
+        if ch in ('"', "'"):
+            quote = None if quote == ch else (ch if quote is None else quote)
+        elif ch == "#" and quote is None:
+            return line[:i].strip()
+    return line.strip()
+
+
+def _cargo_dep_section(header: str) -> Tuple[bool, Optional[str]]:
+    """Returns (is_dep_section, subtable_crate_name_or_None) for a Cargo.toml table header."""
+    h = header.strip()
+    if h in _CARGO_DEP_KINDS or h == "workspace.dependencies":
+        return True, None
+    for kind in _CARGO_DEP_KINDS:
+        if h.endswith(f".{kind}") and h.startswith("target."):
+            return True, None
+        prefix = f"{kind}."
+        if h.startswith(prefix):
+            crate = h[len(prefix):].strip().strip("\"'")
+            return (True, crate) if crate and "." not in crate else (False, None)
+        marker = f".{kind}."
+        if marker in h and (h.startswith("target.") or h.startswith("workspace.")):
+            crate = h.rsplit(marker, 1)[1].strip().strip("\"'")
+            return (True, crate) if crate and "." not in crate else (False, None)
+    return False, None
+
+
+def _parse_cargo_toml(rel_path: str, content: str) -> Tuple[List[dict], List[str]]:
+    """Parses Rust `Cargo.toml` dependency tables (plain, inline tables, and sub-tables)."""
+    deps: List[dict] = []
+    alerts: List[str] = []
+    in_deps = False
+    subtable_crate: Optional[str] = None
+    subtable_info: Dict[str, object] = {}
+
+    def _record(pkg: str, ver_str: str, line_no: int, git_url: Optional[str] = None) -> None:
+        if git_url and git_url.startswith("http://"):
+            alerts.append(
+                f"{rel_path}:{line_no}: [ERROR] insecure-dependency-url - "
+                f"Cargo crate '{pkg}' is fetched over plaintext HTTP ({git_url})"
+            )
+        if ver_str == "*":
+            alerts.append(
+                f"{rel_path}:{line_no}: [WARNING] unpinned-dependency - "
+                f"Cargo crate '{pkg}' uses wildcard '*' instead of a pinned semver range"
+            )
+        if ver_str or git_url:
+            deps.append({
+                "ecosystem": "crates.io",
+                "name": pkg,
+                "version": ver_str,
+                "parsed_version": _parse_version(ver_str),
+                "file": rel_path,
+                "line": line_no,
+            })
+
+    def _flush_subtable() -> None:
+        nonlocal subtable_crate, subtable_info
+        if subtable_crate:
+            pkg = str(subtable_info.get("package") or subtable_crate)
+            ver = str(subtable_info.get("version") or "")
+            git_url = subtable_info.get("git")
+            ln = int(subtable_info.get("line") or 1)
+            _record(pkg, ver, ln, str(git_url) if git_url else None)
+        subtable_crate = None
+        subtable_info = {}
+
+    for idx, raw in enumerate(content.splitlines(), start=1):
+        line = _strip_toml_comment(raw)
+        if not line:
+            continue
+        sec = _CARGO_SECTION_RE.match(line)
+        if sec:
+            _flush_subtable()
+            in_deps, subtable_crate = _cargo_dep_section(sec.group(1))
+            if subtable_crate:
+                subtable_info = {"line": idx}
+            continue
+        if not in_deps:
+            continue
+        kv = _CARGO_KV_RE.match(line)
+        if not kv:
+            continue
+        key, val = kv.group(1).strip(), kv.group(2).strip()
+        if subtable_crate:
+            sm = _CARGO_STR_RE.match(val)
+            if sm and key in ("version", "git", "package"):
+                subtable_info[key] = sm.group(1).strip()
+                if key == "version":
+                    subtable_info["line"] = idx
+            continue
+        sm = _CARGO_STR_RE.match(val)
+        if sm:
+            _record(key, sm.group(1).strip(), idx)
+        elif val.startswith("{"):
+            pm = _CARGO_INLINE_PKG_RE.search(val)
+            vm = _CARGO_INLINE_VER_RE.search(val)
+            gm = _CARGO_INLINE_GIT_RE.search(val)
+            pkg = pm.group(1).strip() if pm else key
+            ver = vm.group(1).strip() if vm else ""
+            git_url = gm.group(1).strip() if gm else None
+            _record(pkg, ver, idx, git_url)
+    _flush_subtable()
+    return deps, alerts
+
+
+_GO_SINGLE_IMP_RE = re.compile(r'^\s*import\s+(?:[A-Za-z_.\w]*\s+)?"([^"]+)"')
+_GO_BLOCK_IMP_RE = re.compile(r'^\s*(?:[A-Za-z_.\w]*\s+)?"([^"]+)"')
+_RS_USE_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:use\s+([A-Za-z_][A-Za-z0-9_]*)\s*::|extern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*))")
+
+
 # --------------------------------------------------------------------------- import mapping in code files
 _PY_IMP_RE = re.compile(r"^\s*(?:from|import)\s+([A-Za-z_][A-Za-z0-9_]*)")
 _JS_IMP_RE = re.compile(r"""(?:from\s+|require\(\s*|import\s+)['"](@?[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)?)['"]""")
@@ -491,6 +678,7 @@ def _find_import_locations(directory_path: str) -> Dict[str, List[Tuple[str, int
             except OSError:
                 continue
 
+            in_go_import_block = False
             for idx, ln in enumerate(lines, start=1):
                 if name.endswith(".py"):
                     m = _PY_IMP_RE.match(ln)
@@ -521,6 +709,29 @@ def _find_import_locations(directory_path: str) -> Dict[str, List[Tuple[str, int
                                 usage.setdefault(_IMPORT_TO_PKG[prefix], []).append((rel, idx))
                         if parts[0] in _IMPORT_TO_PKG:
                             usage.setdefault(_IMPORT_TO_PKG[parts[0]], []).append((rel, idx))
+                elif name.endswith(".go"):
+                    stripped = ln.split("//", 1)[0].strip()
+                    if in_go_import_block:
+                        if stripped == ")":
+                            in_go_import_block = False
+                            continue
+                        gm = _GO_BLOCK_IMP_RE.match(stripped)
+                    elif stripped.startswith("import") and "(" in stripped:
+                        in_go_import_block = not stripped.endswith(")")
+                        gm = _GO_BLOCK_IMP_RE.match(stripped.split("(", 1)[1].rstrip(")"))
+                    else:
+                        gm = _GO_SINGLE_IMP_RE.match(stripped)
+                    if gm:
+                        imp = gm.group(1).lower()
+                        parts = imp.split("/")
+                        for k in range(1, len(parts) + 1):
+                            usage.setdefault("/".join(parts[:k]), []).append((rel, idx))
+                elif name.endswith(".rs"):
+                    rm = _RS_USE_RE.match(ln)
+                    if rm:
+                        crate = (rm.group(1) or rm.group(2)).lower()
+                        if crate not in ("self", "super", "crate", "std", "core", "alloc"):
+                            usage.setdefault(crate, []).append((rel, idx))
     return usage
 
 
@@ -672,6 +883,22 @@ def run_dep_audit(directory_path: str) -> str:
                     deps.extend(d)
                 elif base == "package.json":
                     d, a = _parse_package_json(rel, content)
+                    if is_context_manifest:
+                        for item in d:
+                            item["context_only"] = True
+                    else:
+                        alerts.extend(a)
+                    deps.extend(d)
+                elif base == "go.mod":
+                    d, a = _parse_go_mod(rel, content)
+                    if is_context_manifest:
+                        for item in d:
+                            item["context_only"] = True
+                    else:
+                        alerts.extend(a)
+                    deps.extend(d)
+                elif base == "Cargo.toml":
+                    d, a = _parse_cargo_toml(rel, content)
                     if is_context_manifest:
                         for item in d:
                             item["context_only"] = True

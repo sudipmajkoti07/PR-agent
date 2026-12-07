@@ -40,8 +40,8 @@ Technology stack used by the PR Review Multi-Agent System.
 | Technology | Purpose |
 |-----------|---------|
 | **PostgreSQL** | Primary database (normalizes `postgres://` to `postgresql://`, `pool_pre_ping=True`, SSL auto-enabled for `render.com` URLs) |
-| **SQLAlchemy** | ORM with `psycopg2-binary` / `psycopg[binary]` drivers |
-| **Alembic** | Database schema migrations (`0001_baseline` through `0005_job_backoff_and_pr_unique`; run as a one-off admin process, never at app startup) |
+| **SQLAlchemy** | ORM with `psycopg2-binary` driver |
+| **Alembic** | Database schema migrations (`0001_baseline` through `0006_pr_file_redacted_lines`; run as a one-off admin process, never at app startup) |
 
 ### Database Tables
 
@@ -93,6 +93,6 @@ langgraph==1.2.11         langchain-core==1.6.3         langchain-openai==1.6.2
 pydantic==2.13.5          python-dotenv==1.0.1          httpx==0.28.1
 ruff==0.16.8              semgrep==1.177.0
 PyGithub==2.10.0          cryptography==50.0.1
-sqlalchemy==2.0.36        psycopg2-binary==2.9.13       psycopg[binary]==3.3.6
+sqlalchemy==2.0.36        psycopg2-binary==2.9.13
 alembic==1.20.0           PyYAML>=6.0
 ```

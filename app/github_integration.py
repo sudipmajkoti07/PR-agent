@@ -281,13 +281,43 @@ def post_pr_review(payload: dict, summary: str, inline_comments: List[dict], sum
                     }
                     for c in fresh
                 ]
-                pr.create_review(
-                    commit=commit, event="COMMENT", comments=comments,
-                    body=f"🤖 PR Agent: {len(fresh)} new inline comment(s). The full review is in the summary comment.",
+                try:
+                    pr.create_review(
+                        commit=commit, event="COMMENT", comments=comments,
+                        body=f"🤖 PR Agent: {len(fresh)} new inline comment(s). The full review is in the summary comment.",
+                    )
+                    posted = len(comments)
+                except GithubException as e:
+                    if e.status != 422 or len(comments) == 1:
+                        raise
+                    logger.warning(
+                        "Batch inline review failed with 422 on PR #%s (%s); retrying %d comment(s) individually.",
+                        pr.number, e.data, len(comments),
+                    )
+                    posted = 0
+                    for comment in comments:
+                        try:
+                            pr.create_review(
+                                commit=commit, event="COMMENT", comments=[comment],
+                                body="🤖 PR Agent: 1 new inline comment. The full review is in the summary comment.",
+                            )
+                            posted += 1
+                        except GithubException as item_err:
+                            logger.warning(
+                                "Skipping inline comment on %s:%s (%s): %s",
+                                comment["path"], comment["line"], item_err.status, item_err.data,
+                            )
+                logger.info(
+                    "Inline comments on PR #%s: %d/%d new posted, %d already posted.",
+                    pr.number, posted, len(fresh), len(inline_comments) - len(fresh),
                 )
-            logger.info("Inline comments on PR #%s: %d new, %d already posted.",
-                        pr.number, len(fresh), len(inline_comments) - len(fresh))
-            inline_ok = True
+                inline_ok = posted > 0
+            else:
+                logger.info(
+                    "Inline comments on PR #%s: 0 new, %d already posted.",
+                    pr.number, len(inline_comments),
+                )
+                inline_ok = True
         except GithubException as e:
             logger.warning("Inline review failed (%s); posting summary only: %s", e.status, e.data)
 

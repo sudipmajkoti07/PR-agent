@@ -1,3 +1,4 @@
+import json
 from typing import Optional, List, Tuple, Dict
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -104,10 +105,13 @@ def save_pr_code(
     for f in files:
         fn = f["filename"]
         seen.add(fn)
+        raw_redacted = f.get("redacted_lines")
+        redacted_json = json.dumps([int(x) for x in raw_redacted]) if raw_redacted is not None else None
         db.add(PRFile(
             pull_request_id=pr.id, repo_name=repo_name, pr_number=pr_number,
             commit_sha=commit_sha, filename=fn, status=f.get("status"),
             patch=f.get("patch"), content=f.get("content"),
+            redacted_lines=redacted_json,
         ))
     for rf in related_files or ():
         fn = rf.get("filename")
@@ -143,11 +147,20 @@ def get_pr_code(
             if r.content:
                 related_files.append({"filename": r.filename, "content": r.content})
         else:
+            parsed_redacted: List[int] = []
+            if r.redacted_lines:
+                try:
+                    loaded = json.loads(r.redacted_lines)
+                    if isinstance(loaded, list):
+                        parsed_redacted = [int(x) for x in loaded]
+                except (ValueError, TypeError):
+                    parsed_redacted = []
             changed_files.append({
                 "filename": r.filename,
                 "status": r.status,
                 "patch": r.patch,
                 "content": r.content,
+                "redacted_lines": parsed_redacted,
             })
     return changed_files, related_files
 
