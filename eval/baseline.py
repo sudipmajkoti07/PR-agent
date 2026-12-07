@@ -1,7 +1,7 @@
 """Single-prompt baseline: ONE LLM call, the full PR diff, a general review prompt, no tools.
 
 This mirrors a simple AI-reviewer integration and is the comparison point for the multi-agent
-system. It uses the same model, temperature and output schema (Finding) as the multi-agent run, and
+system. It uses the same model and output schema (Finding) as the multi-agent run, and
 the same secret redaction, so the only difference is the architecture.
 
 Note: the baseline sees only the raw unified diff (as proposed), so it must derive new-file line
@@ -50,7 +50,7 @@ def run_baseline(files: List[dict]) -> dict:
     diff = _full_diff(files)
     if diff:
         try:
-            llm = _get_llm().with_structured_output(AgentFindings, method="function_calling")
+            llm = _get_llm().with_structured_output(AgentFindings, method="json_schema")
             result: AgentFindings = llm.invoke(PROMPT.format(diff=diff))
             for f in result.findings:
                 d = f.model_dump()

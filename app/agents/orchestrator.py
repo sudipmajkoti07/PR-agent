@@ -15,7 +15,7 @@ from typing import Annotated, Dict, List, Optional, Set, Tuple, TypedDict
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langgraph.graph import StateGraph, START, END
-from langchain_openai import ChatOpenAI
+from langchain_google_genai import ChatGoogleGenerativeAI
 
 from app.agents.context import resolve_related
 from app.agents.dep_audit import MANIFEST_FILENAMES
@@ -135,33 +135,80 @@ class UsageTracker(BaseCallbackHandler):
 
     def on_llm_end(self, response, **kwargs):
         inp = out = 0
+        msg = None
         try:
             msg = response.generations[0][0].message
             meta = getattr(msg, "usage_metadata", None) or {}
-            inp, out = meta.get("input_tokens", 0), meta.get("output_tokens", 0)
+            inp = meta.get("input_tokens") or 0
+            out = meta.get("output_tokens") or 0
         except Exception:
-            usage = (response.llm_output or {}).get("token_usage", {})
-            inp, out = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
+            pass
+        if not inp and not out and msg is not None:
+            rmeta = (getattr(msg, "response_metadata", None) or {}).get("usage_metadata") or {}
+            if rmeta:
+                inp = rmeta.get("prompt_token_count") or rmeta.get("input_tokens") or 0
+                cand = rmeta.get("candidates_token_count") or rmeta.get("output_tokens") or 0
+                thoughts = rmeta.get("thoughts_token_count") or 0
+                out = cand + thoughts
+        if not inp and not out:
+            llm_out = response.llm_output or {}
+            usage = llm_out.get("token_usage") or llm_out.get("usage_metadata") or {}
+            inp = usage.get("prompt_tokens") or usage.get("prompt_token_count") or 0
+            out = (
+                usage.get("completion_tokens")
+                or ((usage.get("candidates_token_count") or 0) + (usage.get("thoughts_token_count") or 0))
+                or 0
+            )
         with self._lock:
             b = self._bucket()
             b["calls"] += 1
-            b["input_tokens"] += inp or 0
-            b["output_tokens"] += out or 0
+            b["input_tokens"] += inp
+            b["output_tokens"] += out
 
 
 USAGE = UsageTracker()
 
 
 # --------------------------------------------------------------------------- helpers
-def _get_llm() -> ChatOpenAI:
-    return ChatOpenAI(
-        model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-        api_key=os.getenv("OPENAI_API_KEY"),
-        temperature=0,
-        max_retries=2,
-        timeout=90,
-        callbacks=[USAGE],
-    )
+DEFAULT_GEMINI_MODEL = "gemini-4-neon"
+
+
+def get_model_name() -> str:
+    return (os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+
+
+def _use_vertexai(api_key: str) -> bool:
+    raw = (os.getenv("GOOGLE_GENAI_USE_VERTEXAI") or "").strip().lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    # Vertex AI Express Mode API keys use the `AQ.` prefix (vs `AIza...` for AI Studio).
+    return api_key.startswith("AQ.")
+
+
+def _get_llm() -> ChatGoogleGenerativeAI:
+    api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+    if not api_key:
+        raise ValueError(
+            "Missing Gemini API key: set GEMINI_API_KEY (or GOOGLE_API_KEY) in the environment."
+        )
+    model = get_model_name()
+    kwargs = {
+        "model": model,
+        "api_key": api_key,
+        "max_retries": 2,
+        "timeout": 90,
+        "callbacks": [USAGE],
+    }
+    if _use_vertexai(api_key):
+        # Express Mode uses api_key + vertexai=True without project/location (mutually exclusive in google-genai).
+        kwargs["vertexai"] = True
+    elif (os.getenv("GOOGLE_GENAI_USE_VERTEXAI") or "").strip():
+        kwargs["vertexai"] = False
+    if model.startswith(("gemini-1.", "gemini-2.")):
+        kwargs["temperature"] = 0
+    return ChatGoogleGenerativeAI(**kwargs)
 
 
 def _numbered(content: str) -> str:
@@ -737,7 +784,7 @@ def _agent_prompt(spec: AgentSpec, state: AgentState, chunk: str) -> str:
 
 
 def _run_agent_chunk(spec: AgentSpec, state: AgentState, chunk: str) -> List[dict]:
-    llm = _get_llm().with_structured_output(AgentFindings, method="function_calling")
+    llm = _get_llm().with_structured_output(AgentFindings, method="json_schema")
     result: AgentFindings = llm.invoke(_agent_messages(spec, state, chunk))
     out = []
     for f in result.findings:
@@ -832,7 +879,7 @@ def _dedupe(findings: List[dict]) -> List[dict]:
 
 def _llm_reconcile(findings: List[dict], static_notes: str) -> Optional[ReconciledReview]:
     nonce = secrets.token_hex(6)
-    llm = _get_llm().with_structured_output(ReconciledReview, method="function_calling")
+    llm = _get_llm().with_structured_output(ReconciledReview, method="json_schema")
     slim = [
         {k: f.get(k) for k in ("file", "line", "severity", "category", "agent", "message", "suggestion", "suggested_code", "tool_ref")}
         for f in findings

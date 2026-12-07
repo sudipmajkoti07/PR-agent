@@ -9,6 +9,7 @@ _PATTERNS = [
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),                # GitHub tokens
     re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}\b"),             # Slack
     re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"),                    # Google API key
+    re.compile(r"\bAQ\.[0-9A-Za-z_\-]{40,}\b"),                  # Google Vertex AI Express Mode API key
     re.compile(r"(?i)\b(postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^\s:@/]+:[^\s@/]+@"),
 ]
 _ASSIGNMENT = re.compile(

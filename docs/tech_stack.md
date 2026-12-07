@@ -9,7 +9,7 @@ Technology stack used by the PR Review Multi-Agent System.
 | **Python 3.x** | Core language |
 | **FastAPI** | Web framework: webhook receiver, JSON API, HTML dashboard |
 | **Uvicorn** | ASGI server |
-| **Pydantic** | Validation, schemas, and structured LLM output (function calling) |
+| **Pydantic** | Validation, schemas, and structured LLM output (native JSON schema) |
 
 ## AI & Agent Orchestration
 
@@ -17,7 +17,7 @@ Technology stack used by the PR Review Multi-Agent System.
 |-----------|---------|
 | **LangGraph** | Parallel fan-out/fan-in agent workflow and shared state graph |
 | **LangChain Core** | Base abstractions (callbacks, structured output) |
-| **langchain-openai** (`ChatOpenAI`) | LLM provider interface; model set by `OPENAI_MODEL` (default `gpt-4o-mini`), temperature 0, `max_retries=2`, `timeout=90`, structured output via function calling, with `UsageTracker` callback telemetry |
+| **langchain-google-genai** (`ChatGoogleGenerativeAI`) | LLM provider interface; model set by `GEMINI_MODEL` (default `gemini-4-neon`), key via `GEMINI_API_KEY` (`GOOGLE_API_KEY` fallback), auto Vertex AI Express Mode for `AQ.` keys (`GOOGLE_GENAI_USE_VERTEXAI`), `max_retries=2`, `timeout=90`, structured output via native JSON schema (`method="json_schema"`), with `UsageTracker` callback telemetry |
 
 ## Integrations & APIs
 
@@ -90,7 +90,7 @@ Technology stack used by the PR Review Multi-Agent System.
 
 ```
 fastapi==0.115.6          uvicorn==0.34.0
-langgraph==1.2.11         langchain-core==1.6.3         langchain-openai==1.6.2
+langgraph==1.2.11         langchain-core==1.6.3         langchain-google-genai==4.5.4
 pydantic==2.13.5          python-dotenv==1.0.1          httpx==0.28.1
 ruff==0.16.8              semgrep==1.177.0
 PyGithub==2.10.0          cryptography==50.0.1

@@ -66,6 +66,6 @@ Manual code review is time-consuming. Single-prompt AI reviewers tend to produce
 ## Future Enhancements
 * Resolving/minimizing outdated inline comments automatically (needs the GraphQL API); today GitHub marks them outdated when the code changes.
 * Embedding-based semantic de-duplication (cosine similarity ≥ 0.85 for near-duplicate findings).
-* Support for additional LLM providers (Anthropic, Google Gemini).
+* Support for additional LLM providers (OpenAI, Anthropic).
 * Configurable rulesets for static analysis tools.
 * PR-level caching to avoid re-running unchanged files.

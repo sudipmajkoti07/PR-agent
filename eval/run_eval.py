@@ -34,8 +34,8 @@ TARGETS = {  # from the proposal's success criteria
 
 # --------------------------------------------------------------------------- running
 def _model_name() -> str:
-    import os
-    return os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    from app.agents.orchestrator import get_model_name
+    return get_model_name()
 
 
 def run_system(system: str, pr: dict) -> dict:

@@ -418,6 +418,15 @@ class TestSecretRedaction:
         assert "sk-proj-" not in result
         assert "[REDACTED]" in result
 
+    def test_redact_google_gemini_keys(self):
+        from app.security import redact_secrets
+        ai_studio = "key = 'AIzaSyDummyKeyForUnitTestRedaction12345'"
+        express = "key = 'AQ.DummyVertexExpressKeyForUnitTestRedaction1234567890'"
+        for raw, prefix in ((ai_studio, "AIza"), (express, "AQ.")):
+            redacted = redact_secrets(raw)
+            assert prefix not in redacted
+            assert "[REDACTED]" in redacted
+
     def test_redact_github_token(self):
         from app.security import redact_secrets
         text = "token = ghp_1234567890abcdefghijklmnopqrstuvwx"
@@ -968,6 +977,122 @@ class TestPerformanceOptimizations:
         assert len(prs) >= 20
         langs = {p.get("language") for p in prs}
         assert {"python", "javascript", "typescript", "php"} <= langs
+
+
+class TestGeminiConfig:
+    """Verifies Gemini model defaults, Vertex AI Express Mode detection, and token telemetry."""
+
+    def test_default_model_and_override(self, monkeypatch):
+        import app.agents.orchestrator as orch
+
+        monkeypatch.delenv("GEMINI_MODEL", raising=False)
+        assert orch.get_model_name() == "gemini-4-neon"
+        monkeypatch.setenv("GEMINI_MODEL", "  gemini-4-hydrogen  ")
+        assert orch.get_model_name() == "gemini-4-hydrogen"
+        monkeypatch.setenv("GEMINI_MODEL", "   ")
+        assert orch.get_model_name() == "gemini-4-neon"
+
+    def test_missing_api_key_raises_clear_error(self, monkeypatch):
+        import app.agents.orchestrator as orch
+
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        with pytest.raises(ValueError, match="GEMINI_API_KEY"):
+            orch._get_llm()
+
+    def test_ai_studio_vs_vertex_express_mode(self, monkeypatch):
+        import app.agents.orchestrator as orch
+
+        captured = []
+
+        class FakeChat:
+            def __init__(self, **kwargs):
+                captured.append(kwargs)
+
+        monkeypatch.setattr(orch, "ChatGoogleGenerativeAI", FakeChat)
+        monkeypatch.delenv("GEMINI_MODEL", raising=False)
+        monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+        # Standard AI Studio key -> default Developer API (no vertexai=True, no temperature=0 on Gemini 4)
+        monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyDummyKeyForUnitTestConfig12345678")
+        orch._get_llm()
+        assert captured[-1]["model"] == "gemini-4-neon"
+        assert "vertexai" not in captured[-1]
+        assert "temperature" not in captured[-1]
+
+        # Vertex AI Express Mode (`AQ.`) key -> auto-enables vertexai=True without project/location
+        monkeypatch.setenv("GEMINI_API_KEY", "AQ.DummyVertexExpressKeyForUnitTestConfig1234567890")
+        orch._get_llm()
+        assert captured[-1]["vertexai"] is True
+        assert "project" not in captured[-1] and "location" not in captured[-1]
+
+        # Explicit GOOGLE_GENAI_USE_VERTEXAI=false overrides auto-detection
+        monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "false")
+        orch._get_llm()
+        assert captured[-1]["vertexai"] is False
+
+        # Fallback to GOOGLE_API_KEY and temperature=0 for legacy Gemini 2.x models
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+        monkeypatch.setenv("GOOGLE_API_KEY", "AIzaSyFallbackDummyKeyForUnitTest123456")
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+        orch._get_llm()
+        assert captured[-1]["api_key"] == "AIzaSyFallbackDummyKeyForUnitTest123456"
+        assert captured[-1]["temperature"] == 0
+
+    def test_structured_output_uses_json_schema(self, monkeypatch):
+        import app.agents.orchestrator as orch
+
+        methods = []
+
+        def fake_get_llm():
+            mock = MagicMock()
+
+            def make_structured(schema, **kwargs):
+                methods.append((schema.__name__, kwargs.get("method")))
+                inner = MagicMock()
+                if schema == AgentFindings:
+                    inner.invoke.return_value = AgentFindings(findings=[])
+                else:
+                    inner.invoke.return_value = ReconciledReview(findings=[], overall_summary="ok")
+                return inner
+
+            mock.with_structured_output.side_effect = make_structured
+            return mock
+
+        monkeypatch.setattr(orch, "_get_llm", fake_get_llm)
+        orch._run_agent_chunk(AGENTS[0], {"static_results": {}}, "### File: a.py (added)\n+x = 1")
+        orch._llm_reconcile([{"file": "a.py", "line": 1, "severity": "low", "message": "m"}], "")
+        assert methods == [("AgentFindings", "json_schema"), ("ReconciledReview", "json_schema")]
+
+    def test_usage_tracker_handles_gemini_response_metadata_fallback(self):
+        from types import SimpleNamespace
+        from app.agents.orchestrator import UsageTracker
+
+        tracker = UsageTracker()
+        tracker.reset()
+
+        # Standardized AIMessage.usage_metadata
+        msg1 = SimpleNamespace(usage_metadata={"input_tokens": 120, "output_tokens": 45}, response_metadata={})
+        resp1 = SimpleNamespace(generations=[[SimpleNamespace(message=msg1)]], llm_output=None)
+        tracker.on_llm_end(resp1)
+
+        # Fallback to Gemini raw response_metadata.usage_metadata (including thinking tokens)
+        msg2 = SimpleNamespace(
+            usage_metadata={},
+            response_metadata={
+                "usage_metadata": {
+                    "prompt_token_count": 200,
+                    "candidates_token_count": 50,
+                    "thoughts_token_count": 30,
+                }
+            },
+        )
+        resp2 = SimpleNamespace(generations=[[SimpleNamespace(message=msg2)]], llm_output=None)
+        tracker.on_llm_end(resp2)
+
+        assert tracker.snapshot() == {"llm_calls": 2, "input_tokens": 320, "output_tokens": 125}
 
 
 
