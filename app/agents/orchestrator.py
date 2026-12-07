@@ -170,7 +170,7 @@ USAGE = UsageTracker()
 
 
 # --------------------------------------------------------------------------- helpers
-DEFAULT_GEMINI_MODEL = "gemini-4-neon"
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 
 
 def get_model_name() -> str:

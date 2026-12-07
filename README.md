@@ -160,7 +160,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `GITHUB_PRIVATE_KEY` | Yes* | — | Private key contents (alternative to the path; use for deployment) |
 | `DATABASE_URL` | Yes | — | PostgreSQL connection string |
 | `GEMINI_API_KEY` | Yes | — | Google Gemini API key (`GOOGLE_API_KEY` also accepted) |
-| `GEMINI_MODEL` | No | `gemini-4-neon` | Gemini model name for all LLM calls |
+| `GEMINI_MODEL` | No | `gemini-4-hydrogen` | Gemini model name for all LLM calls |
 | `GOOGLE_GENAI_USE_VERTEXAI` | No | auto | Route via Vertex AI (`true`/`false`); auto-enabled for `AQ.` Express Mode API keys |
 | `DASHBOARD_TOKEN` | Yes† | — | Token for `/dashboard*` and `/reviews` (Bearer token or Basic-auth password, any username) |
 | `ENABLED_AGENTS` | No | all four | Comma-separated subset, e.g. `code_quality,security,dependency_audit` |

@@ -986,11 +986,11 @@ class TestGeminiConfig:
         import app.agents.orchestrator as orch
 
         monkeypatch.delenv("GEMINI_MODEL", raising=False)
-        assert orch.get_model_name() == "gemini-4-neon"
-        monkeypatch.setenv("GEMINI_MODEL", "  gemini-4-hydrogen  ")
         assert orch.get_model_name() == "gemini-4-hydrogen"
-        monkeypatch.setenv("GEMINI_MODEL", "   ")
+        monkeypatch.setenv("GEMINI_MODEL", "  gemini-4-neon  ")
         assert orch.get_model_name() == "gemini-4-neon"
+        monkeypatch.setenv("GEMINI_MODEL", "   ")
+        assert orch.get_model_name() == "gemini-4-hydrogen"
 
     def test_missing_api_key_raises_clear_error(self, monkeypatch):
         import app.agents.orchestrator as orch
@@ -1017,7 +1017,7 @@ class TestGeminiConfig:
         # Standard AI Studio key -> default Developer API (no vertexai=True, no temperature=0 on Gemini 4)
         monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyDummyKeyForUnitTestConfig12345678")
         orch._get_llm()
-        assert captured[-1]["model"] == "gemini-4-neon"
+        assert captured[-1]["model"] == "gemini-4-hydrogen"
         assert "vertexai" not in captured[-1]
         assert "temperature" not in captured[-1]
 
