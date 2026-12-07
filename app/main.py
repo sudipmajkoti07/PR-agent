@@ -8,7 +8,7 @@ import threading
 from contextlib import asynccontextmanager
 
 from typing import Optional
-from fastapi import FastAPI, Request, HTTPException, Depends, BackgroundTasks, Query
+from fastapi import FastAPI, Request, Response, HTTPException, Depends, BackgroundTasks, Query
 from sqlalchemy.orm import Session
 from dotenv import load_dotenv
 
@@ -91,6 +91,14 @@ def process_pr_review_background(payload: dict):
         process_pr_review(payload)
     except Exception:
         logger.exception("Error processing background PR review")
+
+@app.api_route("/", methods=["GET", "HEAD"])
+def root(request: Request):
+    """Lightweight liveness endpoint for Render and uptime monitors (no DB query)."""
+    if request.method == "HEAD":
+        return Response(status_code=200)
+    return {"status": "ok"}
+
 
 @app.get("/health")
 def health_check(db: Session = Depends(get_db)):

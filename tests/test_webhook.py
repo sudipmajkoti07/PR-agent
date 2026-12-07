@@ -281,3 +281,12 @@ class TestHealthEndpoint:
         data = resp.json()
         assert data["status"] == "ok"
         assert "database_connected" in data
+
+    def test_root_get_and_head_return_ok(self, client):
+        get_resp = client.get("/")
+        assert get_resp.status_code == 200
+        assert get_resp.json() == {"status": "ok"}
+
+        head_resp = client.head("/")
+        assert head_resp.status_code == 200
+        assert head_resp.content == b""
