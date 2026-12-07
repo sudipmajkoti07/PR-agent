@@ -21,6 +21,7 @@ from app.logging_config import setup_logging  # noqa: E402
 setup_logging()
 
 from app.database import SessionLocal  # noqa: E402
+from app.db_service import purge_old_snapshots  # noqa: E402
 from app.job_queue import (  # noqa: E402
     JOB_TIMEOUT_SECONDS, claim_next_job, heartbeat, mark_done, mark_failed, purge_old_jobs, recover_stale_jobs,
 )
@@ -60,6 +61,7 @@ def run_worker(stop: Optional[threading.Event] = None) -> None:
             if time.monotonic() - last_purge >= PURGE_EVERY_SECONDS:
                 last_purge = time.monotonic()
                 purge_old_jobs(db)
+                purge_old_snapshots(db)
             recover_stale_jobs(db)
             job = claim_next_job(db)
             job_id = job.id if job else None

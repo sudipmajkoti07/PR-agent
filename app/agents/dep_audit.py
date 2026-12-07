@@ -10,10 +10,13 @@ to detect:
      `mysql_*` functions, Guzzle/Requests `verify=False`, PyYAML `yaml.load` without `SafeLoader`,
      unverified `jwt.decode`, Pydantic v1/Python 3.12 deprecated APIs, etc.).
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
 import re
+import threading
+import time
 from typing import Dict, List, Optional, Tuple
 
 import httpx
@@ -22,6 +25,11 @@ logger = logging.getLogger(__name__)
 
 HTTP_TIMEOUT = 4.0
 MAX_ONLINE_PACKAGES = 25
+REGISTRY_WORKERS = 6
+REGISTRY_CACHE_TTL = 3600.0
+REGISTRY_CACHE_MAX = 512
+_REGISTRY_CACHE: Dict[Tuple[str, str], Tuple[dict, float]] = {}
+_REGISTRY_LOCK = threading.Lock()
 
 MANIFEST_FILENAMES = (
     "composer.json",
@@ -788,8 +796,15 @@ def _query_osv(deps: List[dict]) -> Dict[int, List[Tuple[str, str]]]:
 def _fetch_registry_doc_info(dep: dict) -> Optional[dict]:
     """Fetches package documentation metadata & deprecation/abandoned status from PyPI, npm, or Packagist."""
     eco, name = dep["ecosystem"], dep["name"]
-    if name.lower() == "php":
+    if name.lower() == "php" or eco not in ("Packagist", "PyPI", "npm"):
         return None
+    cache_key = (eco, name.lower())
+    now = time.monotonic()
+    with _REGISTRY_LOCK:
+        cached = _REGISTRY_CACHE.get(cache_key)
+        if cached and cached[1] > now:
+            return cached[0]
+    info_out: Optional[dict] = None
     try:
         if eco == "Packagist" and "/" in name:
             r = httpx.get(f"https://repo.packagist.org/p2/{name.lower()}.json", timeout=HTTP_TIMEOUT)
@@ -797,7 +812,7 @@ def _fetch_registry_doc_info(dep: dict) -> Optional[dict]:
                 versions = ((r.json() or {}).get("packages") or {}).get(name.lower()) or []
                 if versions:
                     latest = versions[0]
-                    return {
+                    info_out = {
                         "latest": latest.get("version"),
                         "abandoned": latest.get("abandoned"),
                         "description": (latest.get("description") or "")[:160],
@@ -810,7 +825,7 @@ def _fetch_registry_doc_info(dep: dict) -> Optional[dict]:
                 info = (r.json() or {}).get("info") or {}
                 classifiers = info.get("classifiers") or []
                 inactive = any("7 - Inactive" in c for c in classifiers)
-                return {
+                info_out = {
                     "latest": info.get("version"),
                     "abandoned": "Package marked Development Status :: 7 - Inactive on PyPI" if inactive else None,
                     "description": (info.get("summary") or "")[:160],
@@ -821,7 +836,7 @@ def _fetch_registry_doc_info(dep: dict) -> Optional[dict]:
             r = httpx.get(f"https://registry.npmjs.org/{name}/latest", timeout=HTTP_TIMEOUT)
             if r.status_code == 200:
                 info = r.json() or {}
-                return {
+                info_out = {
                     "latest": info.get("version"),
                     "abandoned": info.get("deprecated"),
                     "description": (info.get("description") or "")[:160],
@@ -829,7 +844,12 @@ def _fetch_registry_doc_info(dep: dict) -> Optional[dict]:
                 }
     except Exception as e:
         logger.debug("Registry doc lookup skipped for %s: %s", name, e)
-    return None
+    if info_out is not None:
+        with _REGISTRY_LOCK:
+            if len(_REGISTRY_CACHE) >= REGISTRY_CACHE_MAX:
+                _REGISTRY_CACHE.clear()
+            _REGISTRY_CACHE[cache_key] = (info_out, time.monotonic() + REGISTRY_CACHE_TTL)
+    return info_out
 
 
 # --------------------------------------------------------------------------- main runner
@@ -959,8 +979,29 @@ def run_dep_audit(directory_path: str) -> str:
                             alerts.append(line_str)
                             seen_alerts.add(line_str)
 
-            for dep in deps[:10]:
-                meta = _fetch_registry_doc_info(dep)
+            unique_deps: List[dict] = []
+            seen_pkg_keys = set()
+            prioritized = sorted(
+                deps,
+                key=lambda d: (0 if (not d.get("context_only") or _locations_for_dep(d, import_locs)) else 1),
+            )
+            for d in prioritized:
+                key = (d["ecosystem"], d["name"].lower())
+                if key in seen_pkg_keys or d["ecosystem"] not in ("Packagist", "PyPI", "npm"):
+                    continue
+                seen_pkg_keys.add(key)
+                unique_deps.append(d)
+                if len(unique_deps) >= 10:
+                    break
+
+            meta_results: List[Optional[dict]] = []
+            if len(unique_deps) <= 1:
+                meta_results = [_fetch_registry_doc_info(d) for d in unique_deps]
+            else:
+                with ThreadPoolExecutor(max_workers=min(REGISTRY_WORKERS, len(unique_deps))) as pool:
+                    meta_results = list(pool.map(_fetch_registry_doc_info, unique_deps))
+
+            for dep, meta in zip(unique_deps, meta_results):
                 if not meta:
                     continue
                 if meta.get("abandoned"):

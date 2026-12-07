@@ -1,5 +1,6 @@
 import html
 from typing import Optional
+from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
@@ -44,6 +45,23 @@ overflow-x:auto;font-size:12px;line-height:1.45}
 .filters input,.filters select,.filters button{background:var(--card);color:var(--txt);border:1px solid var(--line);
 border-radius:8px;padding:8px 12px;font-size:13px}.filters button{background:#232f5b;cursor:pointer;font-weight:600}
 """
+
+
+def _safe_https_url(url: Optional[str]) -> Optional[str]:
+    """Allows only `https://` URLs with a host (blocks `javascript:`, `data:`, `http:`, protocol-relative)."""
+    if not url or not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+        return None
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return None
+    return cleaned
+
+
+def _sev_class(severity: Optional[str]) -> str:
+    return severity if severity in SEVERITY_ORDER else "info"
 
 
 def _page(title: str, body: str) -> HTMLResponse:
@@ -187,7 +205,7 @@ def dashboard_review(review_id: int, db: Session = Depends(get_db)):
         ),
     )
     rows = "".join(
-        f"<tr><td><span class='pill {f.severity}'>{SEVERITY_ICON.get(f.severity, '')} {f.severity}</span></td>"
+        f"<tr><td><span class='pill {_sev_class(f.severity)}'>{SEVERITY_ICON.get(f.severity, '')} {html.escape(f.severity or '')}</span></td>"
         f"<td><code>{html.escape(f.file)}{':' + str(f.line) if f.line else ''}</code>"
         f"{' 💬' if f.posted_inline else ''}</td>"
         f"<td>{html.escape(f.category or '')}<div class='mut'>{html.escape(f.agent or '')}</div>"
@@ -202,8 +220,11 @@ def dashboard_review(review_id: int, db: Session = Depends(get_db)):
         f"</td></tr>"
         for f in findings
     ) or "<tr><td colspan='4' class='mut'>No findings stored for this review.</td></tr>"
-    link = f"<a href='{html.escape(review.pull_request.pr_url)}'>open on GitHub</a>" \
-        if review.pull_request and review.pull_request.pr_url else ""
+    safe_url = _safe_https_url(review.pull_request.pr_url) if review.pull_request else None
+    link = (
+        f"<a href='{html.escape(safe_url, quote=True)}' rel='noopener noreferrer' target='_blank'>open on GitHub</a>"
+        if safe_url else ""
+    )
     telem_parts = []
     if getattr(review, "elapsed_seconds", None) is not None:
         telem_parts.append(f"latency <code>{review.elapsed_seconds:.1f}s</code>")

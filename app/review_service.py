@@ -3,7 +3,7 @@ import logging
 from app.agents.orchestrator import run_pr_review
 from app.database import SessionLocal
 from app.db_service import save_pr_review, save_findings, has_posted_review
-from app.github_integration import post_pr_review, get_head_sha
+from app.github_integration import post_pr_review, get_head_sha, github_review_session
 
 logger = logging.getLogger(__name__)
 
@@ -46,43 +46,44 @@ def process_pr_review(payload: dict) -> None:
                         pr_number, commit_sha[:7], action)
             return
 
-    # Run the review process (LangGraph)
-    review_result = run_pr_review(payload)
+    with github_review_session():
+        # Run the review process (LangGraph)
+        review_result = run_pr_review(payload)
 
-    # Idempotency 2: the author pushed again while this review was running. A newer job exists for the
-    # new head, so posting this one would only add stale comments.
-    if not is_merged_review and commit_sha:
-        current_head = get_head_sha(payload)
-        if current_head and current_head != commit_sha:
-            logger.info("PR #%s moved on (%s -> %s) during the review; not posting the stale result.",
-                        pr_number, commit_sha[:7], current_head[:7])
-            return
+        # Idempotency 2: the author pushed again while this review was running. A newer job exists for the
+        # new head, so posting this one would only add stale comments.
+        if not is_merged_review and commit_sha:
+            current_head = get_head_sha(payload)
+            if current_head and current_head != commit_sha:
+                logger.info("PR #%s moved on (%s -> %s) during the review; not posting the stale result.",
+                            pr_number, commit_sha[:7], current_head[:7])
+                return
 
-    summary_report = review_result.get("final_summary", "Review failed to generate.")
-    if action == "merged":
-        summary_report = "**Post-merge review** (this PR has been merged)\n\n" + summary_report
-    code_quality = review_result.get("code_quality_feedback")
-    bug_logic = review_result.get("bug_logic_feedback")
-    security = review_result.get("security_feedback")
-    dependency_audit = review_result.get("dependency_audit_feedback")
-    final_findings = review_result.get("final_findings", [])
-    inline_comments = review_result.get("inline_comments", [])
-    elapsed_seconds = review_result.get("elapsed_seconds")
-    usage = review_result.get("usage") or {}
+        summary_report = review_result.get("final_summary", "Review failed to generate.")
+        if action == "merged":
+            summary_report = "**Post-merge review** (this PR has been merged)\n\n" + summary_report
+        code_quality = review_result.get("code_quality_feedback")
+        bug_logic = review_result.get("bug_logic_feedback")
+        security = review_result.get("security_feedback")
+        dependency_audit = review_result.get("dependency_audit_feedback")
+        final_findings = review_result.get("final_findings", [])
+        inline_comments = review_result.get("inline_comments", [])
+        elapsed_seconds = review_result.get("elapsed_seconds")
+        usage = review_result.get("usage") or {}
 
-    logger.info("Generated report for PR #%s:\n%s", pr_number, summary_report)
+        logger.info("Generated report for PR #%s:\n%s", pr_number, summary_report)
 
-    # Post inline comments + summary review back to GitHub
-    review_status = "posted"
-    posted_inline = False
-    try:
-        posted_inline = post_pr_review(
-            payload, summary_report, inline_comments,
-            summary_key="merged" if is_merged_review else "review",
-        )
-    except Exception:
-        logger.exception("Error posting PR review for #%s", pr_number)
-        review_status = "failed_to_post"
+        # Post inline comments + summary review back to GitHub
+        review_status = "posted"
+        posted_inline = False
+        try:
+            posted_inline = post_pr_review(
+                payload, summary_report, inline_comments,
+                summary_key="merged" if is_merged_review else "review",
+            )
+        except Exception:
+            logger.exception("Error posting PR review for #%s", pr_number)
+            review_status = "failed_to_post"
 
     # Save review, findings and PR metadata into PostgreSQL
     if SessionLocal:

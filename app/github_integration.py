@@ -1,3 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import contextvars
 import hashlib
 import logging
 import os
@@ -14,6 +17,7 @@ logger = logging.getLogger(__name__)
 MAX_FILES = 100
 MAX_FILE_BYTES = 200_000
 MAX_RELATED_FILES = 10
+FETCH_WORKERS = 6
 
 SKIP_FILENAMES = {
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "Pipfile.lock",
@@ -28,6 +32,20 @@ SKIP_SUFFIXES = (
 GITHUB_TIMEOUT = int(os.getenv("GITHUB_TIMEOUT_SECONDS", "30"))
 _TOKEN_CACHE: Dict[Tuple[str, str, int], Tuple[str, float]] = {}
 _TOKEN_LOCK = threading.Lock()
+_REVIEW_CACHE: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("_REVIEW_CACHE", default=None)
+
+
+@contextmanager
+def github_review_session():
+    """Reuses GitHub `repo` and `pr` objects across API calls within a single review run."""
+    if _REVIEW_CACHE.get() is not None:
+        yield
+        return
+    token = _REVIEW_CACHE.set({})
+    try:
+        yield
+    finally:
+        _REVIEW_CACHE.reset(token)
 
 
 def _should_skip(filename: str) -> bool:
@@ -74,9 +92,23 @@ def _get_github_client(payload: dict) -> Github:
 
 
 def _get_repo_and_pr(payload: dict):
-    g = _get_github_client(payload)
-    repo = g.get_repo(payload["repository"]["full_name"])
-    pr = repo.get_pull(payload["pull_request"]["number"])
+    repo_name = payload["repository"]["full_name"]
+    pr_number = payload["pull_request"]["number"]
+    inst_id = (payload.get("installation") or {}).get("id")
+    cache = _REVIEW_CACHE.get()
+    repo_key = ("repo", inst_id, repo_name)
+    pr_key = ("pr", inst_id, repo_name, pr_number)
+    if cache is not None and repo_key in cache and pr_key in cache:
+        return cache[repo_key], cache[pr_key]
+    repo = cache.get(repo_key) if cache is not None else None
+    if repo is None:
+        g = _get_github_client(payload)
+        repo = g.get_repo(repo_name)
+        if cache is not None:
+            cache[repo_key] = repo
+    pr = repo.get_pull(pr_number)
+    if cache is not None:
+        cache[pr_key] = pr
     return repo, pr
 
 
@@ -88,6 +120,20 @@ def _read_text(repo, path: str, ref: Optional[str]) -> Optional[str]:
     except Exception as e:
         logger.warning("Skipping content of %s: %s", path, e)
     return None
+
+
+def _read_many(repo, paths: List[str], ref: Optional[str]) -> Dict[str, Optional[str]]:
+    """Fetches file contents concurrently (bounded pool), returning `{path: content_or_None}`."""
+    if not paths:
+        return {}
+    if len(paths) == 1:
+        return {paths[0]: _read_text(repo, paths[0], ref)}
+    results: Dict[str, Optional[str]] = {}
+    with ThreadPoolExecutor(max_workers=min(FETCH_WORKERS, len(paths))) as pool:
+        futures = {pool.submit(_read_text, repo, p, ref): p for p in paths}
+        for fut, path in futures.items():
+            results[path] = fut.result()
+    return results
 
 
 def _is_known_mergeable_state(state: Optional[str]) -> bool:
@@ -127,19 +173,18 @@ def fetch_pr_files(payload: dict) -> List[dict]:
     _sync_pr_mergeability(payload, pr)
     head_sha = payload["pull_request"].get("head", {}).get("sha")
 
-    files = []
-    for f in pr.get_files()[:MAX_FILES]:
-        if _should_skip(f.filename):
-            continue
-        content = None
-        if f.status != "removed":
-            content = _read_text(repo, f.filename, head_sha)
-        files.append({
+    kept = [f for f in pr.get_files()[:MAX_FILES] if not _should_skip(f.filename)]
+    to_fetch = [f.filename for f in kept if f.status != "removed"]
+    contents = _read_many(repo, to_fetch, head_sha)
+    files = [
+        {
             "filename": f.filename,
             "status": f.status,
             "patch": f.patch,
-            "content": content,
-        })
+            "content": None if f.status == "removed" else contents.get(f.filename),
+        }
+        for f in kept
+    ]
     return files
 
 
@@ -166,12 +211,13 @@ def fetch_related_files(payload: dict, files: List[dict]) -> List[dict]:
             for p in resolve_related(f["filename"], f["content"], tree_paths):
                 if p not in changed and p not in related and not _should_skip(p):
                     related.append(p)
-    result = []
-    for p in related[:MAX_RELATED_FILES]:
-        content = _read_text(repo, p, head_sha)
-        if content:
-            result.append({"filename": p, "content": content})
-    return result
+    targets = related[:MAX_RELATED_FILES]
+    contents = _read_many(repo, targets, head_sha)
+    return [
+        {"filename": p, "content": contents[p]}
+        for p in targets
+        if contents.get(p)
+    ]
 
 
 def fetch_repo_config_text(payload: dict) -> Optional[str]:
@@ -210,6 +256,17 @@ def post_pr_comment(payload: dict, comment_body: str):
 def get_head_sha(payload: dict) -> Optional[str]:
     """Current head commit of the PR on GitHub (None if it cannot be determined)."""
     try:
+        cache = _REVIEW_CACHE.get()
+        if cache is not None:
+            cache.pop(
+                (
+                    "pr",
+                    (payload.get("installation") or {}).get("id"),
+                    (payload.get("repository") or {}).get("full_name"),
+                    (payload.get("pull_request") or {}).get("number"),
+                ),
+                None,
+            )
         _, pr = _get_repo_and_pr(payload)
         return pr.head.sha if pr else None
     except Exception as e:

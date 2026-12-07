@@ -498,4 +498,69 @@ def test_cached_retry_does_not_flag_literal_redacted_marker(db_factory, monkeypa
     assert "tests/test_mask.py" not in semgrep_out
 
 
+def test_github_review_session_reuses_repo_and_pr_except_fresh_head(monkeypatch):
+    counts = {"repo": 0, "pr": 0}
+
+    class FakePull:
+        def __init__(self, sha):
+            self.head = type("H", (), {"sha": sha})()
+
+    class FakeGhRepo:
+        def get_pull(self, num):
+            counts["pr"] += 1
+            return FakePull(f"sha{counts['pr']}")
+
+    class FakeGh:
+        def get_repo(self, name):
+            counts["repo"] += 1
+            return FakeGhRepo()
+
+    monkeypatch.setattr(gi, "_get_github_client", lambda payload: FakeGh())
+    payload = {"installation": {"id": 1}, "repository": {"full_name": "o/r"}, "pull_request": {"number": 7}}
+    with gi.github_review_session():
+        r1, p1 = gi._get_repo_and_pr(payload)
+        r2, p2 = gi._get_repo_and_pr(payload)
+        assert r1 is r2 and p1 is p2
+        assert counts == {"repo": 1, "pr": 1}
+        assert gi.get_head_sha(payload) == "sha2"
+        assert counts == {"repo": 1, "pr": 2}
+
+
+def test_count_findings_group_by_and_purge_old_snapshots(db_factory):
+    from datetime import timedelta
+    from app.db_service import count_findings_by_review, purge_old_snapshots, save_findings, save_pr_code, save_pr_review, save_static_results
+    from app.job_queue import _now
+    from app.models import PRFile, StaticAnalysisResult
+
+    db = db_factory()
+    r1 = save_pr_review(db, "o/r", 1, "opened", summary_report="s1")
+    r2 = save_pr_review(db, "o/r", 2, "opened", summary_report="s2")
+    save_findings(db, r1.id, [
+        {"file": "a.py", "line": 1, "severity": "high", "message": "m1"},
+        {"file": "a.py", "line": 2, "severity": "high", "message": "m2"},
+        {"file": "a.py", "line": 3, "severity": "low", "message": "m3"},
+    ])
+    save_findings(db, r2.id, [{"file": "b.py", "line": 1, "severity": "critical", "message": "m4"}])
+    assert count_findings_by_review(db, [r1.id, r2.id]) == {
+        r1.id: {"high": 2, "low": 1},
+        r2.id: {"critical": 1},
+    }
+
+    save_pr_code(db, "o/r", 1, "oldsha", [{"filename": "a.py", "status": "added", "patch": None, "content": "x"}])
+    save_pr_code(db, "o/r", 2, "newsha", [{"filename": "b.py", "status": "added", "patch": None, "content": "y"}])
+    save_static_results(db, "o/r", 1, "oldsha", {"ruff": "ok"})
+    save_static_results(db, "o/r", 2, "newsha", {"ruff": "ok"})
+
+    old_ts = _now() - timedelta(days=45)
+    db.query(PRFile).filter_by(commit_sha="oldsha").update({"created_at": old_ts})
+    db.query(StaticAnalysisResult).filter_by(commit_sha="oldsha").update({"created_at": old_ts})
+    db.commit()
+
+    df, ds = purge_old_snapshots(db, retention_days=30)
+    assert (df, ds) == (1, 1)
+    assert db.query(PRFile).count() == 1
+    assert db.query(StaticAnalysisResult).count() == 1
+
+
+
 

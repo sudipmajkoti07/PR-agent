@@ -14,7 +14,7 @@ Tunables (environment): MIN_CONFIDENCE (default 0.5), VALIDATE_DIFF_LINES (defau
 import os
 import re
 from collections import Counter
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from app.diff_utils import snap_line, valid_right_lines
 from app.schemas import SEVERITY_ORDER
@@ -159,33 +159,138 @@ def scan_conflict_markers(files: List[dict]) -> List[dict]:
     return findings
 
 
-def verify_tool_refs(findings: List[dict], static_results: Optional[Dict[str, str]]) -> List[dict]:
+_TOOL_LINE_RE = re.compile(
+    r"^(?:\./)?(.+?):(\d+)(?::\d+)?:\s*"
+    r"(?:\[(?:ERROR|WARNING|WARN|INFO|HIGH|MEDIUM|LOW|CRITICAL)\]\s+)?"
+    r"([@A-Za-z0-9_.\-/]+)"
+)
+_TOOL_REF_NOISE = {
+    "error", "warning", "warn", "info", "rule", "check", "line", "col",
+    "severity", "high", "medium", "low", "critical", "none", "null",
+}
+_TOOL_LINE_TOLERANCE = 5
+
+
+def _norm_path(path: Optional[str]) -> str:
+    p = (path or "").replace("\\", "/")
+    return p[2:] if p.startswith("./") else p
+
+
+def _rule_forms(rule_id: str) -> Set[str]:
+    """Normalized rule ID and its dotted trailing suffixes (for shortened Semgrep check IDs)."""
+    low = rule_id.strip().lower()
+    if not low or low in ("none", "null"):
+        return set()
+    forms = {low}
+    if "." in low:
+        parts = [p for p in low.split(".") if p]
+        for i in range(1, len(parts)):
+            suffix = ".".join(parts[i:])
+            if len(suffix) >= 2:
+                forms.add(suffix)
+    return forms
+
+
+def _parse_tool_lines(output: str) -> List[Tuple[str, int, Set[str]]]:
+    entries: List[Tuple[str, int, Set[str]]] = []
+    for raw in (output or "").replace("\\", "/").splitlines():
+        m = _TOOL_LINE_RE.match(raw.strip())
+        if not m:
+            continue
+        forms = _rule_forms(m.group(3))
+        if forms:
+            entries.append((_norm_path(m.group(1)), int(m.group(2)), forms))
+    return entries
+
+
+def _line_close(finding_line: Optional[int], tool_line: int) -> bool:
+    if finding_line is None:
+        return True
+    try:
+        return abs(int(finding_line) - tool_line) <= _TOOL_LINE_TOLERANCE
+    except (TypeError, ValueError):
+        return True
+
+
+def verify_tool_refs(
+    findings: List[dict],
+    static_results: Optional[Dict[str, str]],
+    conflict_locations: Optional[Iterable[Tuple[str, Optional[int]]]] = None,
+) -> List[dict]:
     """Clears a `tool_ref` the static tools did not actually produce.
 
-    A tool_ref only counts as evidence if the named tool's real output mentions the finding's file and
-    (when the reference carries a rule id) that rule id. Otherwise an LLM could invent a reference to
-    pass as "grounded" and bypass the confidence filter.
+    A `tool_ref` only counts as evidence when:
+      - `git-conflict-marker` matches a deterministic conflict location from `scan_conflict_markers`
+        or an actual `git-conflict-marker` line in static output for the same file and line.
+      - Any other reference names a tool, cites at least one non-generic rule identifier, and
+        matches a real parsed rule ID on the same file (and within ±5 lines when lined).
     """
+    parsed_tools = {
+        tool: _parse_tool_lines(output or "")
+        for tool, output in (static_results or {}).items()
+    }
+    norm_conflicts: Set[Tuple[str, Optional[int]]] = {
+        (_norm_path(fp), ln) for fp, ln in (conflict_locations or ())
+    }
+
     out = []
     for original in findings:
         f = dict(original)
         ref = (f.get("tool_ref") or "").strip()
         if ref:
-            if ref == "git-conflict-marker":
-                out.append(f)
-                continue
+            fname = _norm_path(f.get("file"))
+            fline = f.get("line")
             verified = False
-            fname = (f.get("file") or "").replace("\\", "/").removeprefix("./")
-            for tool, output in (static_results or {}).items():
-                if tool.lower() not in ref.lower():
-                    continue
-                text = (output or "").replace("\\", "/")
-                if fname and fname in text:
-                    tokens = [t for t in re.split(r"[\s:,/\[\]()]+", ref) if t and t.lower() != tool.lower()]
-                    tokens += [t.rsplit(".", 1)[-1] for t in tokens if "." in t]  # LLMs shorten semgrep ids
-                    verified = not tokens or any(t in text for t in tokens)
-                if verified:
-                    break
+            if ref.lower() == "git-conflict-marker":
+                if fname and (
+                    (fname, fline) in norm_conflicts
+                    or any(
+                        cf == fname and (cl is None or _line_close(fline, cl))
+                        for cf, cl in norm_conflicts
+                    )
+                ):
+                    verified = True
+                elif fname:
+                    for entries in parsed_tools.values():
+                        if any(
+                            p == fname and _line_close(fline, ln) and "git-conflict-marker" in forms
+                            for p, ln, forms in entries
+                        ):
+                            verified = True
+                            break
+            elif fname:
+                ref_low = ref.lower()
+                for tool, entries in parsed_tools.items():
+                    tool_low = tool.lower()
+                    if not re.search(rf"\b{re.escape(tool_low)}\b", ref_low):
+                        continue
+                    raw_tokens = [t for t in re.split(r"[\s:,()\[\]]+", ref) if t]
+                    rule_tokens: List[str] = []
+                    for tok in raw_tokens:
+                        tl = _norm_path(tok).lower()
+                        if (
+                            not tl
+                            or tl == tool_low
+                            or tl == fname.lower()
+                            or tl in _TOOL_REF_NOISE
+                            or tl.isdigit()
+                        ):
+                            continue
+                        rule_tokens.append(tl)
+                        if "." in tl:
+                            tail = tl.rsplit(".", 1)[-1]
+                            if tail and tail not in _TOOL_REF_NOISE and not tail.isdigit():
+                                rule_tokens.append(tail)
+                    if not rule_tokens:
+                        continue
+                    if any(
+                        p == fname
+                        and _line_close(fline, ln)
+                        and any(rt in forms for rt in rule_tokens)
+                        for p, ln, forms in entries
+                    ):
+                        verified = True
+                        break
             if not verified:
                 f["tool_ref"] = None
         out.append(f)

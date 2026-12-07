@@ -224,6 +224,25 @@ class TestDashboardDetail:
         resp = client.get("/dashboard/review/1")
         html = resp.text
         assert "open on GitHub" in html
+        assert "noopener noreferrer" in html
+
+    @pytest.mark.parametrize("bad_url", [
+        "javascript:alert(1)",
+        "JAVASCRIPT:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "http://github.com/test/repo/pull/1",
+        "//evil.example/pull/1",
+        "https://",
+        "https://github.com/a\njavascript:alert(1)",
+    ])
+    def test_detail_drops_unsafe_pr_url_schemes(self, client, monkeypatch, bad_url):
+        bad_review = FakeReview(99, "org/repo-a", 1, "opened", "posted")
+        bad_review.pull_request = FakePullRequest(pr_url=bad_url)
+        monkeypatch.setattr("app.dashboard.get_review", lambda db, rid: bad_review if rid == 99 else None)
+        resp = client.get("/dashboard/review/99")
+        assert resp.status_code == 200
+        assert "open on GitHub" not in resp.text
+        assert "javascript:" not in resp.text.lower()
 
     def test_detail_shows_back_link(self, client):
         resp = client.get("/dashboard/review/1")

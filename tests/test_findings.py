@@ -161,3 +161,30 @@ def test_verify_tool_refs_handles_brackets_and_windows_paths():
     assert verified[0]["tool_ref"] == "ruff (F401)"
     assert verified[1]["tool_ref"] == "semgrep [ERROR] eval-detected"
 
+
+def test_verify_tool_refs_rejects_spoofed_generic_cross_file_and_conflict_refs():
+    static_results = {
+        "ruff": "src/app.py:3:1: F401 unused import\nsrc/other.py:3:1: E501 line too long",
+        "semgrep": "src/app.py:7: [ERROR] python.lang.security.audit.eval-detected - eval found",
+    }
+    findings = [
+        {"file": "src/app.py", "line": 7, "tool_ref": "semgrep [ERROR] fake-rule"},   # generic ERROR must not match
+        {"file": "src/app.py", "line": 3, "tool_ref": "ruff"},                        # bare tool name rejected
+        {"file": "src/app.py", "line": 3, "tool_ref": "ruff unused"},                 # message prose, not rule id
+        {"file": "src/app.py", "line": 3, "tool_ref": "ruff E501"},                   # rule belongs to src/other.py
+        {"file": "src/app.py", "line": 50, "tool_ref": "ruff F401"},                  # wrong line (far from line 3)
+        {"file": "src/app.py", "line": 2, "tool_ref": "git-conflict-marker"},         # spoofed conflict marker
+    ]
+    verified = verify_tool_refs(findings, static_results)
+    assert [f["tool_ref"] for f in verified] == [None] * len(findings)
+
+    # Real conflict marker verified only at actual conflict location
+    real_and_fake = [
+        {"file": "src/app.py", "line": 2, "tool_ref": "git-conflict-marker"},
+        {"file": "src/app.py", "line": 40, "tool_ref": "git-conflict-marker"},
+    ]
+    checked = verify_tool_refs(real_and_fake, {}, conflict_locations={("src/app.py", 2)})
+    assert checked[0]["tool_ref"] == "git-conflict-marker"
+    assert checked[1]["tool_ref"] is None
+
+

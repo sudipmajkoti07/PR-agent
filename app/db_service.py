@@ -1,8 +1,15 @@
+from datetime import datetime, timedelta, timezone
 import json
+import logging
+import os
 from typing import Optional, List, Tuple, Dict
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.models import PullRequest, PRReview, PRFile, StaticAnalysisResult, ReviewFinding, ReviewJob
+
+logger = logging.getLogger(__name__)
+DEFAULT_SNAPSHOT_RETENTION_DAYS = int(os.getenv("SNAPSHOT_RETENTION_DAYS", os.getenv("JOB_RETENTION_DAYS", "30")))
 
 
 def _clip(value: Optional[str], limit: int) -> Optional[str]:
@@ -50,12 +57,41 @@ def get_findings_for_review(db: Session, review_id: int) -> List[ReviewFinding]:
 def count_findings_by_review(db: Session, review_ids: List[int]) -> dict:
     if not review_ids:
         return {}
-    rows = db.query(ReviewFinding).filter(ReviewFinding.review_id.in_(review_ids)).all()
+    rows = (
+        db.query(ReviewFinding.review_id, ReviewFinding.severity, func.count(ReviewFinding.id))
+        .filter(ReviewFinding.review_id.in_(review_ids))
+        .group_by(ReviewFinding.review_id, ReviewFinding.severity)
+        .all()
+    )
     counts: dict = {}
-    for r in rows:
-        counts.setdefault(r.review_id, {})
-        counts[r.review_id][r.severity] = counts[r.review_id].get(r.severity, 0) + 1
+    for review_id, severity, total in rows:
+        counts.setdefault(review_id, {})[severity] = int(total)
     return counts
+
+
+def purge_old_snapshots(db: Session, retention_days: Optional[int] = None) -> Tuple[int, int]:
+    """Deletes `pr_files` and `static_analysis_results` rows older than `retention_days`."""
+    days = DEFAULT_SNAPSHOT_RETENTION_DAYS if retention_days is None else retention_days
+    if days <= 0:
+        return 0, 0
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    deleted_files = (
+        db.query(PRFile)
+        .filter(PRFile.created_at < cutoff)
+        .delete(synchronize_session=False)
+    )
+    deleted_static = (
+        db.query(StaticAnalysisResult)
+        .filter(StaticAnalysisResult.created_at < cutoff)
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    if deleted_files or deleted_static:
+        logger.info(
+            "Purged %d PR file(s) and %d static analysis result(s) older than %d days.",
+            deleted_files, deleted_static, days,
+        )
+    return int(deleted_files), int(deleted_static)
 
 def _get_or_create_pr(db: Session, repo_name: str, pr_number: int, title=None, author=None, pr_url=None) -> PullRequest:
     pr = db.query(PullRequest).filter(
