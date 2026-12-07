@@ -23,17 +23,17 @@ Technology stack used by the PR Review Multi-Agent System.
 
 | Technology | Purpose |
 |-----------|---------|
-| **PyGithub** | GitHub App auth (JWT from App ID + private key, with in-memory installation token caching and configurable `GITHUB_TIMEOUT_SECONDS`), fetch files/tree, post reviews and comments |
+| **PyGithub** | GitHub App auth (JWT + in-memory installation token caching, `GITHUB_TIMEOUT_SECONDS`), per-review `repo`/`pr` session cache, parallel file reads, inline/summary reviews, and Check Runs |
 | **ngrok** | Exposes local server to the internet during development |
 
 ## Static Analysis
 
 | Tool | Languages | Notes |
 |------|----------|-------|
-| **Ruff** | Python | Fast Python linter, run via `python -m ruff check --output-format=concise --no-cache --ignore=I001` |
-| **ESLint 9** | JavaScript / TypeScript | Checks `.js/.jsx/.mjs/.cjs/.ts/.tsx` via local `eslint` binary or `npx --yes eslint@9` with a built-in ruleset; skipped if Node/npx is unavailable |
+| **Ruff** | Python | Fast Python linter, run via `python -m ruff check --output-format=concise --no-cache --extend-select=B,PLE --ignore=I001` |
+| **ESLint 9** | JavaScript / TypeScript | JSX enabled; ignores `eslint.config.mjs`; dynamically imports `@typescript-eslint/parser` for `.ts/.tsx` with ignore fallback (skips TS-only PRs when absent) |
 | **Semgrep** | Python, JS, PHP, and more | `semgrep scan --config=p/default --metrics=off` (ruleset via `SEMGREP_CONFIG`) (needs network access); skipped if not installed |
-| **`dep_audit`** | PHP (Composer), Python (PyPI), JS/TS (npm) | Built-in dependency & library documentation auditor (`app/agents/dep_audit.py`): checks `composer.json`, `requirements.txt`, `pyproject.toml`, `Pipfile`, `package.json`, and `.php/.py/.js/.ts` files against OSV.dev vulnerability advisories, Packagist/PyPI/npm registry documentation & abandonment metadata, PHP `CVE-2024-4577`, and library API usage rules |
+| **`dep_audit`** | PHP, Python, JS/TS, Go, Rust | Built-in auditor (`app/agents/dep_audit.py`): parses `composer.json`, `requirements.txt`, `pyproject.toml`, `Pipfile`, `package.json`, `go.mod`, `Cargo.toml` with `.php/.py/.js/.ts/.go/.rs` import anchoring, OSV.dev advisories, parallel 1-hour TTL-cached Packagist/PyPI/npm metadata, PHP `CVE-2024-4577`, and API misuse rules |
 
 ## Database & Persistence
 
@@ -41,7 +41,7 @@ Technology stack used by the PR Review Multi-Agent System.
 |-----------|---------|
 | **PostgreSQL** | Primary database (normalizes `postgres://` to `postgresql://`, `pool_pre_ping=True`, SSL auto-enabled for `render.com` URLs) |
 | **SQLAlchemy** | ORM with `psycopg2-binary` driver |
-| **Alembic** | Database schema migrations (`0001_baseline` through `0006_pr_file_redacted_lines`; run as a one-off admin process, never at app startup) |
+| **Alembic** | Database schema migrations (`0001_baseline` through `0007_review_job_delivery_id`; run as a one-off admin process, never at app startup) |
 
 ### Database Tables
 
@@ -50,9 +50,9 @@ Technology stack used by the PR Review Multi-Agent System.
 | `pull_requests` | PR metadata (repo, number, title, author, URL; unique constraint `uq_pull_requests_repo_pr` on `(repo_name, pr_number)`) |
 | `pr_reviews` | Review results & telemetry (feedback per agent including `dependency_audit_feedback`, summary, status, commit SHA, `elapsed_seconds`, `llm_calls`, `input_tokens`, `output_tokens`) |
 | `review_findings` | Individual de-duplicated findings (file, line, severity, category, multi-agent `agent`, `confidence`, message, suggestion, `tool_ref`, `resolution_note`, `needs_human_review`, `posted_inline`) |
-| `pr_files` | Changed file snapshots (diff patch + full content) and surrounding context files (`status='context'`: imported files & repo manifests) at commit; reused as a cache on job retries and displayed on the dashboard |
-| `static_analysis_results` | Raw output from Ruff / ESLint / Semgrep / `dep_audit` per PR commit; reused as a cache on job retries |
-| `review_jobs` | Durable job queue (payload — cleared once finished, status, attempts, `run_after` exponential retry backoff, heartbeat `locked_at`, timestamps; purged after `JOB_RETENTION_DAYS`) |
+| `pr_files` | Changed file snapshots (diff patch, full content, persisted `redacted_lines` JSON) and context files (`status='context'`); reused on retries, pruned after `SNAPSHOT_RETENTION_DAYS` |
+| `static_analysis_results` | Raw output from Ruff / ESLint / Semgrep / `dep_audit` per PR commit; reused on retries, pruned after `SNAPSHOT_RETENTION_DAYS` |
+| `review_jobs` | Durable job queue (`delivery_id` unique index for `X-GitHub-Delivery` dedupe, cleared payloads, status, attempts, `run_after` backoff, `locked_at` heartbeat; purged after `JOB_RETENTION_DAYS`) |
 
 ## Security & Environment
 
@@ -62,7 +62,8 @@ Technology stack used by the PR Review Multi-Agent System.
 | **HMAC SHA-256** | Webhook verification (`X-Hub-Signature-256`) |
 | **`DASHBOARD_TOKEN`** | Bearer / Basic-auth token for the dashboard and `/reviews`, compared in constant time (`hmac.compare_digest`) |
 | **cryptography** | GitHub App JWT signing (App ID + private key) |
-| **Regex-based secret redaction** | Detects and redacts API keys, passwords, private keys, and database URLs before storage or LLM use (`redact_secrets`), while tracking changed secret lines (`redacted_secret_lines`) for Semgrep `hardcoded-secret` synthesis |
+| **Regex-based secret redaction** | Redacts API keys, passwords, private keys, and DB URLs before storage/LLM use (`redact_secrets`) and persists `pr_files.redacted_lines` for Semgrep `hardcoded-secret` synthesis |
+| **Prompt injection & XSS guards** | `system`/`human` role split with nonce-tagged `<untrusted_*_{nonce}>` blocks in LLM calls; strict `(file, line, rule_id)` `tool_ref` verification; `https://`-only PR links & severity allowlisting in dashboard |
 
 ## Configuration & Parsing
 

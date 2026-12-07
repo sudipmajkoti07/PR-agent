@@ -32,11 +32,14 @@ python -m eval.run_eval run --systems baseline,multi_agent,multi_agent_no_ground
 python -m eval.run_eval report --run-dir eval/results/<timestamp>
 ```
 
-`python -m eval.make_sample` creates two **synthetic** smoke-test PRs (`sample_*`) so you can try the harness
-before real PRs exist. Remove them with `python -m eval.make_sample --remove` before the real run.
-PR snapshots in `eval/dataset/prs/*.json` can also include `related_context` (imported/surrounding files and repository dependency manifests) so the `bug_logic` and `dependency_audit` agents receive the same cross-file context offline as in production.
+The included dataset (`eval/dataset/`) currently holds **20 validated PR snapshots (88 ground-truth labels)** across Python (8), JavaScript (6), TypeScript (3), and PHP (3) — comprising 5 `real_*`, 2 `sample_*`, and 13 synthetic `case_*` PRs (`"synthetic": true`), with category counts: 40 `security`, 37 `bug`, 11 `quality`.
+
+`python -m eval.make_sample` creates the two smoke-test PRs (`sample_*`). Remove them with `python -m eval.make_sample --remove` before a real-only run.
+PR snapshots in `eval/dataset/prs/*.json` can also include `related_context` (imported/surrounding files and repository dependency manifests) so the `bug_logic`, `security`, and `dependency_audit` agents receive the same cross-file context offline as in production.
 
 ## Latest Benchmark Results ([`eval/results/20261022-185035/report.md`](results/20261022-185035/report.md))
+
+> Note: These baseline numbers are from the earlier **7-PR (35-label)** run prior to expanding the dataset to 20 PRs (88 labels) and upgrading `bug_logic` recall. Re-run `python -m eval.run_eval run` to measure the expanded set.
 
 35 ground-truth issues across 7 PRs (3 repetitions per PR = 21 runs per system):
 
