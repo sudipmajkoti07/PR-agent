@@ -161,7 +161,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `DATABASE_URL` | Yes | — | PostgreSQL connection string |
 | `GEMINI_API_KEY` | Yes | — | Google Gemini API key (`GOOGLE_API_KEY` also accepted) |
 | `GEMINI_MODEL` | No | `gemini-4-hydrogen` | Gemini model name for all LLM calls |
-| `GOOGLE_GENAI_USE_VERTEXAI` | No | auto | Route via Vertex AI (`true`/`false`); auto-enabled for `AQ.` Express Mode API keys |
+| `GOOGLE_GENAI_USE_VERTEXAI` | No | `false` | Set `true` to route via Vertex AI Express Mode (AI Studio `AQ.` auth keys use the Gemini Developer API by default) |
 | `DASHBOARD_TOKEN` | Yes† | — | Token for `/dashboard*` and `/reviews` (Bearer token or Basic-auth password, any username) |
 | `ENABLED_AGENTS` | No | all four | Comma-separated subset, e.g. `code_quality,security,dependency_audit` |
 | `LOG_LEVEL` | No | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |

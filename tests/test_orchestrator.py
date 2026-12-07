@@ -1021,13 +1021,18 @@ class TestGeminiConfig:
         assert "vertexai" not in captured[-1]
         assert "temperature" not in captured[-1]
 
-        # Vertex AI Express Mode (`AQ.`) key -> auto-enables vertexai=True without project/location
-        monkeypatch.setenv("GEMINI_API_KEY", "AQ.DummyVertexExpressKeyForUnitTestConfig1234567890")
+        # AI Studio Authorization (`AQ.`) key -> default Gemini Developer API (not Vertex AI)
+        monkeypatch.setenv("GEMINI_API_KEY", "AQ.DummyAIStudioAuthKeyForUnitTestConfig1234567890")
+        orch._get_llm()
+        assert "vertexai" not in captured[-1]
+
+        # Explicit GOOGLE_GENAI_USE_VERTEXAI=true enables Vertex AI Express Mode without project/location
+        monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
         orch._get_llm()
         assert captured[-1]["vertexai"] is True
         assert "project" not in captured[-1] and "location" not in captured[-1]
 
-        # Explicit GOOGLE_GENAI_USE_VERTEXAI=false overrides auto-detection
+        # Explicit GOOGLE_GENAI_USE_VERTEXAI=false passes vertexai=False
         monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "false")
         orch._get_llm()
         assert captured[-1]["vertexai"] is False

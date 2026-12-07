@@ -177,14 +177,9 @@ def get_model_name() -> str:
     return (os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
 
 
-def _use_vertexai(api_key: str) -> bool:
+def _use_vertexai() -> bool:
     raw = (os.getenv("GOOGLE_GENAI_USE_VERTEXAI") or "").strip().lower()
-    if raw in ("1", "true", "yes"):
-        return True
-    if raw in ("0", "false", "no"):
-        return False
-    # Vertex AI Express Mode API keys use the `AQ.` prefix (vs `AIza...` for AI Studio).
-    return api_key.startswith("AQ.")
+    return raw in ("1", "true", "yes")
 
 
 def _get_llm() -> ChatGoogleGenerativeAI:
@@ -201,7 +196,7 @@ def _get_llm() -> ChatGoogleGenerativeAI:
         "timeout": 90,
         "callbacks": [USAGE],
     }
-    if _use_vertexai(api_key):
+    if _use_vertexai():
         # Express Mode uses api_key + vertexai=True without project/location (mutually exclusive in google-genai).
         kwargs["vertexai"] = True
     elif (os.getenv("GOOGLE_GENAI_USE_VERTEXAI") or "").strip():
