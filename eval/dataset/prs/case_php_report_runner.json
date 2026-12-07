@@ -1,0 +1,15 @@
+{
+ "id": "case_php_report_runner",
+ "language": "php",
+ "kind": "bug",
+ "title": "Add PHP legacy sales report exporter",
+ "synthetic": true,
+ "files": [
+  {
+   "filename": "src/ReportRunner.php",
+   "status": "added",
+   "patch": "@@ -0,0 +1,14 @@\n+<?php\n+function exportSalesReport(string $outFile): float {\n+    $format = $_GET['format'] ?? 'csv';\n+    $res = mysql_query(\"SELECT amount FROM sales\");\n+    $rows = [];\n+    while ($r = mysql_fetch_assoc($res)) {\n+        $rows[] = (float)$r['amount'];\n+    }\n+    $avg = array_sum($rows) / count($rows);\n+    $fh = fopen($outFile, 'w');\n+    fwrite($fh, \"avg=$avg\\n\");\n+    shell_exec(\"convert_report --format=\" . $format . \" \" . $outFile);\n+    return $avg;\n+}",
+   "content": "<?php\nfunction exportSalesReport(string $outFile): float {\n    $format = $_GET['format'] ?? 'csv';\n    $res = mysql_query(\"SELECT amount FROM sales\");\n    $rows = [];\n    while ($r = mysql_fetch_assoc($res)) {\n        $rows[] = (float)$r['amount'];\n    }\n    $avg = array_sum($rows) / count($rows);\n    $fh = fopen($outFile, 'w');\n    fwrite($fh, \"avg=$avg\\n\");\n    shell_exec(\"convert_report --format=\" . $format . \" \" . $outFile);\n    return $avg;\n}\n"
+  }
+ ]
+}

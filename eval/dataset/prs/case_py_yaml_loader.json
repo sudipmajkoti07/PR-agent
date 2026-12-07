@@ -1,0 +1,16 @@
+{
+ "id": "case_py_yaml_loader",
+ "language": "python",
+ "kind": "security",
+ "title": "Load tenant YAML configs and sync webhook metadata",
+ "synthetic": true,
+ "files": [
+  {
+   "filename": "config/loader.py",
+   "status": "added",
+   "patch": "@@ -0,0 +1,16 @@\n+import os\n+import requests\n+import yaml\n+\n+BASE_DIR = \"/srv/tenants\"\n+\n+\n+def load_tenant_config(tenant_name: str) -> dict:\n+    path = os.path.join(BASE_DIR, tenant_name + \".yml\")\n+    fh = open(path, \"r\", encoding=\"utf-8\")\n+    return yaml.load(fh.read())\n+\n+\n+def fetch_remote_schema(url: str) -> dict:\n+    resp = requests.get(url, verify=False)\n+    return resp.json()",
+   "content": "import os\nimport requests\nimport yaml\n\nBASE_DIR = \"/srv/tenants\"\n\n\ndef load_tenant_config(tenant_name: str) -> dict:\n    path = os.path.join(BASE_DIR, tenant_name + \".yml\")\n    fh = open(path, \"r\", encoding=\"utf-8\")\n    return yaml.load(fh.read())\n\n\ndef fetch_remote_schema(url: str) -> dict:\n    resp = requests.get(url, verify=False)\n    return resp.json()\n"
+  }
+ ],
+ "related_context": "### Related file: requirements.txt\n```\n1: pyyaml==5.3.1\n2: requests==2.31.0\n```"
+}

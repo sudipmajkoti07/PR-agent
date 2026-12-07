@@ -1,0 +1,16 @@
+{
+ "id": "case_ts_query_builder",
+ "language": "typescript",
+ "kind": "security",
+ "title": "Add paginated search query builder",
+ "synthetic": true,
+ "files": [
+  {
+   "filename": "src/queryBuilder.ts",
+   "status": "added",
+   "patch": "@@ -0,0 +1,17 @@\n+export interface PageParams {\n+  search: string;\n+  sortBy: string;\n+  page: number;\n+  pageSize: number;\n+}\n+\n+export function buildProductQuery(params: PageParams): string {\n+  const debugMode = false;\n+  const offset = params.page * params.pageSize;\n+  return (\n+    `SELECT id, name, price FROM products ` +\n+    `WHERE name LIKE '%${params.search}%' ` +\n+    `ORDER BY ${params.sortBy} ` +\n+    `LIMIT ${params.pageSize} OFFSET ${offset}`\n+  );\n+}",
+   "content": "export interface PageParams {\n  search: string;\n  sortBy: string;\n  page: number;\n  pageSize: number;\n}\n\nexport function buildProductQuery(params: PageParams): string {\n  const debugMode = false;\n  const offset = params.page * params.pageSize;\n  return (\n    `SELECT id, name, price FROM products ` +\n    `WHERE name LIKE '%${params.search}%' ` +\n    `ORDER BY ${params.sortBy} ` +\n    `LIMIT ${params.pageSize} OFFSET ${offset}`\n  );\n}\n"
+  }
+ ],
+ "related_context": "### Related file: src/constants.ts\n```\n1: export const FIRST_PAGE = 1;\n2: export const MAX_PAGE_SIZE = 100;\n```"
+}

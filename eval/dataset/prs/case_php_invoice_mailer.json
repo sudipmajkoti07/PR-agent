@@ -1,0 +1,16 @@
+{
+ "id": "case_php_invoice_mailer",
+ "language": "php",
+ "kind": "security",
+ "title": "Add PHP invoice sync and notification controller",
+ "synthetic": true,
+ "files": [
+  {
+   "filename": "src/InvoiceController.php",
+   "status": "added",
+   "patch": "@@ -0,0 +1,12 @@\n+<?php\n+use GuzzleHttp\\Client;\n+\n+class InvoiceController {\n+    public function sync(array $invoices): string {\n+        $client = new Client(['verify' => false]);\n+        $payload = unserialize($_POST['invoice_data']);\n+        $record = $invoices[$payload['id']] ?? null;\n+        $client->post('https://billing.internal/hook', ['json' => $record->toArray()]);\n+        return 'ok';\n+    }\n+}",
+   "content": "<?php\nuse GuzzleHttp\\Client;\n\nclass InvoiceController {\n    public function sync(array $invoices): string {\n        $client = new Client(['verify' => false]);\n        $payload = unserialize($_POST['invoice_data']);\n        $record = $invoices[$payload['id']] ?? null;\n        $client->post('https://billing.internal/hook', ['json' => $record->toArray()]);\n        return 'ok';\n    }\n}\n"
+  }
+ ],
+ "related_context": "### Related file: composer.json\n```\n1: {\n2:   \"require\": {\n3:     \"php\": \"8.1.10\",\n4:     \"guzzlehttp/guzzle\": \"7.2.0\"\n5:   }\n6: }\n```"
+}

@@ -93,7 +93,11 @@ def run_ruff(directory_path: str) -> str:
         if not has_files(directory_path, (".py",)):
             return "No Python files to check."
         result = _run(
-            [sys.executable, "-m", "ruff", "check", "--output-format=concise", "--no-cache", "--ignore=I001", "."],
+            [
+                sys.executable, "-m", "ruff", "check",
+                "--output-format=concise", "--no-cache",
+                "--extend-select=B,PLE", "--ignore=I001", ".",
+            ],
             directory_path,
         )
         out = (result.stdout or "").strip().replace("\\", "/")

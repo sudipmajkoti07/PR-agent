@@ -562,5 +562,49 @@ def test_count_findings_group_by_and_purge_old_snapshots(db_factory):
     assert db.query(StaticAnalysisResult).count() == 1
 
 
+def test_enqueue_review_deduplicates_by_delivery_id(db_factory):
+    db = db_factory()
+    j1 = enqueue_review(db, _job_payload(40, "opened"), delivery_id="uuid-aaa")
+    j2 = enqueue_review(db, _job_payload(40, "opened"), delivery_id="uuid-aaa")
+    assert j1.id == j2.id
+    assert db.query(ReviewJob).count() == 1
+    assert j1.status == "queued"  # duplicate did NOT supersede itself
+
+
+def test_post_check_run_gates_on_severity_and_handles_403(monkeypatch):
+    from github import GithubException
+
+    created = []
+
+    class FakeCheckRepo:
+        full_name = "o/r"
+
+        def create_check_run(self, **kw):
+            created.append(kw)
+
+    monkeypatch.setattr(gi, "_get_repo_and_pr", lambda p: (FakeCheckRepo(), None))
+    monkeypatch.setenv("ENABLE_CHECK_RUNS", "true")
+
+    c1 = gi.post_check_run(PAYLOAD, [{"file": "a.py", "line": 3, "severity": "high", "message": "bug"}], "S", fail_on="high")
+    assert c1 == "failure" and created[-1]["conclusion"] == "failure"
+    assert created[-1]["output"]["annotations"][0]["annotation_level"] == "failure"
+
+    c2 = gi.post_check_run(PAYLOAD, [{"file": "a.py", "line": 3, "severity": "medium", "message": "warn"}], "S", fail_on="high")
+    assert c2 == "success" and created[-1]["conclusion"] == "success"
+
+    c3 = gi.post_check_run(PAYLOAD, [], "S", skipped=True)
+    assert c3 == "neutral"
+
+    class ForbiddenRepo:
+        full_name = "o/r"
+
+        def create_check_run(self, **kw):
+            raise GithubException(403, {"message": "Resource not accessible by integration"}, None)
+
+    monkeypatch.setattr(gi, "_get_repo_and_pr", lambda p: (ForbiddenRepo(), None))
+    assert gi.post_check_run(PAYLOAD, [], "S") is None
+
+
+
 
 

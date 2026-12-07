@@ -1,0 +1,15 @@
+{
+ "id": "case_js_cart_totals",
+ "language": "javascript",
+ "kind": "bug",
+ "title": "Add shopping cart subtotal and shipping estimator",
+ "synthetic": true,
+ "files": [
+  {
+   "filename": "src/cart.js",
+   "status": "added",
+   "patch": "@@ -0,0 +1,16 @@\n+export function calculateSubtotal(items) {\n+  var total = 0;\n+  for (let i = 0; i <= items.length; i++) {\n+    total += items[i].price * items[i].qty;\n+  }\n+  return total;\n+}\n+\n+export function applyPromo(subtotal, code) {\n+  if (code == 0) {\n+    return subtotal;\n+  }\n+  if (code === \"HALF\") {\n+    return subtotal * 0.5;\n+  }\n+}",
+   "content": "export function calculateSubtotal(items) {\n  var total = 0;\n  for (let i = 0; i <= items.length; i++) {\n    total += items[i].price * items[i].qty;\n  }\n  return total;\n}\n\nexport function applyPromo(subtotal, code) {\n  if (code == 0) {\n    return subtotal;\n  }\n  if (code === \"HALF\") {\n    return subtotal * 0.5;\n  }\n}\n"
+  }
+ ]
+}

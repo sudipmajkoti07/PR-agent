@@ -1,0 +1,15 @@
+{
+ "id": "case_ts_session_store",
+ "language": "typescript",
+ "kind": "security",
+ "title": "Add TypeScript session token manager and upstream client",
+ "synthetic": true,
+ "files": [
+  {
+   "filename": "src/sessions.ts",
+   "status": "added",
+   "patch": "@@ -0,0 +1,22 @@\n+import https from \"https\";\n+\n+export interface Session {\n+  userId: string;\n+  expiresAt: number;\n+}\n+\n+const SIGNING_SECRET = \"prod-jwt-signing-secret-987654321\";\n+const sessions = new Map<string, Session>();\n+\n+export function createSession(userId: string, ttlMs: number): string {\n+  const token = Math.random().toString(36).slice(2);\n+  sessions.set(token, { userId, expiresAt: Date.now() + ttlMs });\n+  return `${token}.${SIGNING_SECRET}`;\n+}\n+\n+export function getSessionUser(token: string): string {\n+  const sess = sessions.get(token)!;\n+  return sess.userId;\n+}\n+\n+export const upstreamAgent = new https.Agent({ rejectUnauthorized: false });",
+   "content": "import https from \"https\";\n\nexport interface Session {\n  userId: string;\n  expiresAt: number;\n}\n\nconst SIGNING_SECRET = \"prod-jwt-signing-secret-987654321\";\nconst sessions = new Map<string, Session>();\n\nexport function createSession(userId: string, ttlMs: number): string {\n  const token = Math.random().toString(36).slice(2);\n  sessions.set(token, { userId, expiresAt: Date.now() + ttlMs });\n  return `${token}.${SIGNING_SECRET}`;\n}\n\nexport function getSessionUser(token: string): string {\n  const sess = sessions.get(token)!;\n  return sess.userId;\n}\n\nexport const upstreamAgent = new https.Agent({ rejectUnauthorized: false });\n"
+  }
+ ]
+}

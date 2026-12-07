@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import ReviewJob
@@ -38,13 +39,33 @@ def _now() -> datetime:
 
 # Actions that review the PR's current head; a newer one makes an older, not-yet-started one pointless.
 # ('merged' is excluded: a post-merge review is wanted in addition to the last push's review.)
-COALESCE_ACTIONS = ("opened", "synchronize", "reopened")
+COALESCE_ACTIONS = ("opened", "synchronize", "reopened", "ready_for_review")
 
 
-def enqueue_review(db: Session, payload: dict, action: Optional[str] = None) -> ReviewJob:
+def get_job_by_delivery_id(db: Session, delivery_id: Optional[str]) -> Optional[ReviewJob]:
+    """Returns an existing ReviewJob for the given `X-GitHub-Delivery` UUID, if any."""
+    cleaned = (delivery_id or "").strip()[:100]
+    if not cleaned:
+        return None
+    return db.query(ReviewJob).filter(ReviewJob.delivery_id == cleaned).first()
+
+
+def enqueue_review(
+    db: Session,
+    payload: dict,
+    action: Optional[str] = None,
+    delivery_id: Optional[str] = None,
+) -> ReviewJob:
     repo_name = payload.get("repository", {}).get("full_name")
     pr_number = payload.get("pull_request", {}).get("number")
     action = action or payload.get("action")
+    clean_delivery = (delivery_id or "").strip()[:100] or None
+
+    if clean_delivery:
+        existing = get_job_by_delivery_id(db, clean_delivery)
+        if existing is not None:
+            logger.info("Ignoring duplicate webhook delivery %s (existing job %s).", clean_delivery, existing.id)
+            return existing
 
     if action in COALESCE_ACTIONS and repo_name and pr_number is not None:
         superseded = (
@@ -65,13 +86,25 @@ def enqueue_review(db: Session, payload: dict, action: Optional[str] = None) -> 
             logger.info("Superseded %d queued job(s) for %s#%s.", superseded, repo_name, pr_number)
 
     job = ReviewJob(
+        delivery_id=clean_delivery,
         repo_name=repo_name,
         pr_number=pr_number,
         action=action,
         payload=json.dumps(payload),
         status="queued",
     )
-    db.add(job)
+    try:
+        with db.begin_nested():
+            db.add(job)
+            db.flush()
+    except IntegrityError:
+        db.rollback()
+        if clean_delivery:
+            existing = get_job_by_delivery_id(db, clean_delivery)
+            if existing is not None:
+                logger.info("Deduplicated concurrent webhook delivery %s (job %s).", clean_delivery, existing.id)
+                return existing
+        raise
     db.commit()
     db.refresh(job)
     return job

@@ -3,7 +3,7 @@ import logging
 from app.agents.orchestrator import run_pr_review
 from app.database import SessionLocal
 from app.db_service import save_pr_review, save_findings, has_posted_review
-from app.github_integration import post_pr_review, get_head_sha, github_review_session
+from app.github_integration import post_check_run, post_pr_review, get_head_sha, github_review_session
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +84,18 @@ def process_pr_review(payload: dict) -> None:
         except Exception:
             logger.exception("Error posting PR review for #%s", pr_number)
             review_status = "failed_to_post"
+
+        if not is_merged_review and review_status == "posted":
+            try:
+                post_check_run(
+                    payload,
+                    final_findings,
+                    summary_report,
+                    fail_on=review_result.get("fail_on", "high"),
+                    skipped=bool(review_result.get("skipped_on_conflict")),
+                )
+            except Exception as e:
+                logger.warning("Skipping Check Run for PR #%s: %s", pr_number, e)
 
     # Save review, findings and PR metadata into PostgreSQL
     if SessionLocal:

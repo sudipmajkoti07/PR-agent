@@ -17,6 +17,13 @@ class Finding(BaseModel):
     category: str = Field(description="Short category, e.g. style, bug, logic, security")
     message: str = Field(description="Clear, actionable description of the issue")
     suggestion: Optional[str] = Field(default=None, description="How to fix it")
+    suggested_code: Optional[str] = Field(
+        default=None,
+        description=(
+            "Exact single-line replacement code for the flagged line (no markdown backticks or line numbers, "
+            "preserving indentation); null unless the fix is a safe, exact replacement"
+        ),
+    )
     tool_ref: Optional[str] = Field(
         default=None,
         description="Static analysis rule backing this finding, e.g. 'ruff F401' or 'semgrep <rule>'; null if none",

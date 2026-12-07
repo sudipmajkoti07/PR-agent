@@ -1,0 +1,15 @@
+{
+ "id": "case_ts_rate_limiter",
+ "language": "typescript",
+ "kind": "bug",
+ "title": "Add token-bucket rate limiter middleware",
+ "synthetic": true,
+ "files": [
+  {
+   "filename": "src/rateLimiter.ts",
+   "status": "added",
+   "patch": "@@ -0,0 +1,21 @@\n+interface Bucket {\n+  tokens: number;\n+  lastRefill: number;\n+}\n+\n+const buckets = new Map<string, Bucket>();\n+\n+export function allowRequest(clientId: string, capacity: number, refillPerSec: number): boolean {\n+  const now = Date.now();\n+  const existing = buckets.get(clientId) ?? { tokens: capacity, lastRefill: now };\n+  const elapsedSec = (now - existing.lastRefill) / 1000;\n+  const waitNeeded = 1 / refillPerSec;\n+  existing.tokens = Math.min(capacity, existing.tokens + elapsedSec * refillPerSec);\n+  existing.lastRefill = now;\n+  buckets.set(clientId, existing);\n+  if (existing.tokens > 1) {\n+    existing.tokens -= 1;\n+    return true;\n+  }\n+  return waitNeeded < 0;\n+}",
+   "content": "interface Bucket {\n  tokens: number;\n  lastRefill: number;\n}\n\nconst buckets = new Map<string, Bucket>();\n\nexport function allowRequest(clientId: string, capacity: number, refillPerSec: number): boolean {\n  const now = Date.now();\n  const existing = buckets.get(clientId) ?? { tokens: capacity, lastRefill: now };\n  const elapsedSec = (now - existing.lastRefill) / 1000;\n  const waitNeeded = 1 / refillPerSec;\n  existing.tokens = Math.min(capacity, existing.tokens + elapsedSec * refillPerSec);\n  existing.lastRefill = now;\n  buckets.set(clientId, existing);\n  if (existing.tokens > 1) {\n    existing.tokens -= 1;\n    return true;\n  }\n  return waitNeeded < 0;\n}\n"
+  }
+ ]
+}

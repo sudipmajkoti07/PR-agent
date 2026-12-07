@@ -1,0 +1,15 @@
+{
+ "id": "case_js_file_export",
+ "language": "javascript",
+ "kind": "security",
+ "title": "Add CSV archive export helper",
+ "synthetic": true,
+ "files": [
+  {
+   "filename": "src/export.js",
+   "status": "added",
+   "patch": "@@ -0,0 +1,18 @@\n+const { exec } = require(\"child_process\");\n+const fs = require(\"fs/promises\");\n+\n+function mergeOptions(target, source) {\n+  for (const key in source) {\n+    target[key] = source[key];\n+  }\n+  return target;\n+}\n+\n+async function exportArchive(outPath, rows, opts) {\n+  const unusedFlag = true;\n+  const cfg = mergeOptions({}, opts);\n+  fs.writeFile(outPath, rows.join(\"\\n\"));\n+  exec(`tar -czf ${cfg.archiveName}.tar.gz ${outPath}`);\n+}\n+\n+module.exports = { exportArchive };",
+   "content": "const { exec } = require(\"child_process\");\nconst fs = require(\"fs/promises\");\n\nfunction mergeOptions(target, source) {\n  for (const key in source) {\n    target[key] = source[key];\n  }\n  return target;\n}\n\nasync function exportArchive(outPath, rows, opts) {\n  const unusedFlag = true;\n  const cfg = mergeOptions({}, opts);\n  fs.writeFile(outPath, rows.join(\"\\n\"));\n  exec(`tar -czf ${cfg.archiveName}.tar.gz ${outPath}`);\n}\n\nmodule.exports = { exportArchive };\n"
+  }
+ ]
+}

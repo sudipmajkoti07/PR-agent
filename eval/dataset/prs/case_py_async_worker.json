@@ -1,0 +1,15 @@
+{
+ "id": "case_py_async_worker",
+ "language": "python",
+ "kind": "bug",
+ "title": "Add async batch notification worker",
+ "synthetic": true,
+ "files": [
+  {
+   "filename": "workers/notify.py",
+   "status": "added",
+   "patch": "@@ -0,0 +1,19 @@\n+import asyncio\n+import time\n+from typing import List\n+\n+\n+async def send_email(recipient: str, body: str) -> None:\n+    await asyncio.sleep(0.01)\n+\n+\n+async def process_batch(recipients: List[str], body: str) -> float:\n+    sent = 0\n+    for addr in recipients:\n+        try:\n+            send_email(addr, body)\n+            sent += 1\n+        except:\n+            pass\n+        time.sleep(0.2)\n+    return sent / len(recipients)",
+   "content": "import asyncio\nimport time\nfrom typing import List\n\n\nasync def send_email(recipient: str, body: str) -> None:\n    await asyncio.sleep(0.01)\n\n\nasync def process_batch(recipients: List[str], body: str) -> float:\n    sent = 0\n    for addr in recipients:\n        try:\n            send_email(addr, body)\n            sent += 1\n        except:\n            pass\n        time.sleep(0.2)\n    return sent / len(recipients)\n"
+  }
+ ]
+}

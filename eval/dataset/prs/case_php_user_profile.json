@@ -1,0 +1,15 @@
+{
+ "id": "case_php_user_profile",
+ "language": "php",
+ "kind": "security",
+ "title": "Add PHP user profile update endpoint",
+ "synthetic": true,
+ "files": [
+  {
+   "filename": "src/ProfileService.php",
+   "status": "added",
+   "patch": "@@ -0,0 +1,13 @@\n+<?php\n+use Illuminate\\Support\\Facades\\DB;\n+\n+function updateProfile(): array {\n+    extract($_POST);\n+    $userId = $_GET['id'];\n+    $hash = md5($password);\n+    $rows = DB::select(DB::raw(\"SELECT * FROM users WHERE id = $userId\"));\n+    if ($token == $rows[0]->reset_token) {\n+        return ['status' => 'updated', 'hash' => $hash];\n+    }\n+    return ['status' => 'denied'];\n+}",
+   "content": "<?php\nuse Illuminate\\Support\\Facades\\DB;\n\nfunction updateProfile(): array {\n    extract($_POST);\n    $userId = $_GET['id'];\n    $hash = md5($password);\n    $rows = DB::select(DB::raw(\"SELECT * FROM users WHERE id = $userId\"));\n    if ($token == $rows[0]->reset_token) {\n        return ['status' => 'updated', 'hash' => $hash];\n    }\n    return ['status' => 'denied'];\n}\n"
+  }
+ ]
+}

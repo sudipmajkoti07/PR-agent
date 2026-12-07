@@ -381,3 +381,97 @@ def post_pr_review(payload: dict, summary: str, inline_comments: List[dict], sum
     upsert_summary(pr, summary, summary_key, head_sha)
     return inline_ok
 
+
+_SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+_ANNOTATION_LEVEL = {
+    "critical": "failure",
+    "high": "failure",
+    "medium": "warning",
+    "low": "notice",
+    "info": "notice",
+}
+MAX_CHECK_ANNOTATIONS = 50
+
+
+def check_runs_enabled() -> bool:
+    return os.getenv("ENABLE_CHECK_RUNS", "true").lower() in ("1", "true", "yes")
+
+
+def check_run_conclusion(
+    findings: List[dict],
+    fail_on: str = "high",
+    skipped: bool = False,
+) -> Tuple[str, str]:
+    """Returns `(conclusion, title)` for a GitHub Check Run based on blocking severity threshold."""
+    if skipped:
+        return "neutral", "Review skipped (merge conflict)"
+    threshold_key = (fail_on or "high").strip().lower()
+    if threshold_key != "none" and threshold_key in _SEV_ORDER:
+        limit = _SEV_ORDER[threshold_key]
+        blocking = [f for f in findings if _SEV_ORDER.get(f.get("severity") or "info", 9) <= limit]
+        if blocking:
+            return (
+                "failure",
+                f"{len(blocking)} blocking issue(s) at severity >= {threshold_key}",
+            )
+    if findings:
+        return "success", f"Passed with {len(findings)} non-blocking finding(s)"
+    return "success", "No issues found"
+
+
+def post_check_run(
+    payload: dict,
+    findings: List[dict],
+    summary: str,
+    fail_on: str = "high",
+    skipped: bool = False,
+) -> Optional[str]:
+    """Creates a GitHub Check Run gating on `fail_on` (default: critical/high).
+
+    Returns the conclusion (`success` | `failure` | `neutral`), or `None` if disabled, missing a
+    head SHA, or if the GitHub App lacks `Checks: write` permission (never fails the review).
+    """
+    if not check_runs_enabled():
+        return None
+    head_sha = (payload.get("pull_request") or {}).get("head", {}).get("sha")
+    if not head_sha:
+        return None
+    conclusion, title = check_run_conclusion(findings, fail_on=fail_on, skipped=skipped)
+    annotations = []
+    for f in findings:
+        line = f.get("inline_line") or f.get("line")
+        path = f.get("file")
+        if not path or not line:
+            continue
+        annotations.append({
+            "path": path,
+            "start_line": int(line),
+            "end_line": int(line),
+            "annotation_level": _ANNOTATION_LEVEL.get(f.get("severity") or "info", "notice"),
+            "title": f"{(f.get('severity') or 'info').upper()} · {f.get('category') or 'general'}"[:255],
+            "message": (f.get("message") or "")[:4000],
+        })
+        if len(annotations) >= MAX_CHECK_ANNOTATIONS:
+            break
+    try:
+        repo, _ = _get_repo_and_pr(payload)
+        if not repo:
+            return None
+        repo.create_check_run(
+            name="PR Agent Review",
+            head_sha=head_sha,
+            status="completed",
+            conclusion=conclusion,
+            output={
+                "title": title[:255],
+                "summary": (summary or title)[:65000],
+                "annotations": annotations,
+            },
+        )
+        logger.info("Created Check Run on %s@%s: %s (%s).", repo.full_name, head_sha[:7], conclusion, title)
+        return conclusion
+    except GithubException as e:
+        logger.warning("Check Run skipped (%s; ensure Checks: write permission is granted): %s", e.status, e.data)
+        return None
+
+

@@ -1,0 +1,16 @@
+{
+ "id": "case_py_cache_ttl",
+ "language": "python",
+ "kind": "bug",
+ "title": "Add in-memory TTL cache for user profiles",
+ "synthetic": true,
+ "files": [
+  {
+   "filename": "app/cache.py",
+   "status": "added",
+   "patch": "@@ -0,0 +1,24 @@\n+import json\n+import threading\n+import time\n+from typing import Any, Dict, List, Optional\n+\n+_store: Dict[str, tuple] = {}\n+_lock = threading.Lock()\n+\n+\n+def set_item(key: str, value: Any, ttl: float = 60.0, tags: List[str] = []) -> None:\n+    tags.append(key)\n+    expires_at = time.time() + ttl\n+    _store[key] = (value, expires_at, tags)\n+\n+\n+def get_item(key: str) -> Optional[Any]:\n+    entry = _store.get(key)\n+    if entry is None:\n+        return None\n+    value, expires_at, _ = entry\n+    if time.time() < expires_at:\n+        del _store[key]\n+        return None\n+    return value",
+   "content": "import json\nimport threading\nimport time\nfrom typing import Any, Dict, List, Optional\n\n_store: Dict[str, tuple] = {}\n_lock = threading.Lock()\n\n\ndef set_item(key: str, value: Any, ttl: float = 60.0, tags: List[str] = []) -> None:\n    tags.append(key)\n    expires_at = time.time() + ttl\n    _store[key] = (value, expires_at, tags)\n\n\ndef get_item(key: str) -> Optional[Any]:\n    entry = _store.get(key)\n    if entry is None:\n        return None\n    value, expires_at, _ = entry\n    if time.time() < expires_at:\n        del _store[key]\n        return None\n    return value\n"
+  }
+ ],
+ "related_context": "### Related file: app/settings.py\n```\n1: DEFAULT_CACHE_TTL = 60\n2: MAX_CACHE_ENTRIES = 1000\n```"
+}

@@ -231,6 +231,38 @@ class TestWebhookEndpoint:
         assert resp.status_code == 503
         assert self.bg_calls == []
 
+    def test_draft_pr_skipped_and_ready_for_review_accepted(self, client, monkeypatch):
+        monkeypatch.setenv("SKIP_DRAFT_PRS", "true")
+        draft_payload = _pr_payload(action="opened")
+        draft_payload["pull_request"]["draft"] = True
+        r1 = client.post("/webhook", json=draft_payload, headers={"X-GitHub-Event": "pull_request"})
+        assert r1.status_code == 200 and r1.json() == {"status": "ignored", "reason": "draft"}
+        assert len(self.bg_calls) == 0
+
+        ready_payload = _pr_payload(action="ready_for_review")
+        ready_payload["pull_request"]["draft"] = False
+        r2 = client.post("/webhook", json=ready_payload, headers={"X-GitHub-Event": "pull_request"})
+        assert r2.status_code == 200 and r2.json()["status"] == "accepted"
+        assert r2.json()["action"] == "ready_for_review"
+        assert len(self.bg_calls) == 1
+
+        # Can be disabled via SKIP_DRAFT_PRS=false
+        monkeypatch.setenv("SKIP_DRAFT_PRS", "false")
+        r3 = client.post("/webhook", json=draft_payload, headers={"X-GitHub-Event": "pull_request"})
+        assert r3.status_code == 200 and r3.json()["status"] == "accepted"
+
+    def test_duplicate_github_delivery_id_ignored(self, client):
+        import app.main as m
+        m._SEEN_DELIVERIES.clear()
+        payload = _pr_payload(action="synchronize")
+        hdrs = {"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "deliv-uuid-1234"}
+        r1 = client.post("/webhook", json=payload, headers=hdrs)
+        r2 = client.post("/webhook", json=payload, headers=hdrs)
+        assert r1.status_code == 200 and r1.json()["status"] == "accepted"
+        assert r2.status_code == 200 and r2.json()["status"] == "duplicate"
+        assert len(self.bg_calls) == 1
+        m._SEEN_DELIVERIES.clear()
+
 
 class TestHealthEndpoint:
     """Tests the /health endpoint."""

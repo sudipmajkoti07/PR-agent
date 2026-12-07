@@ -12,6 +12,7 @@ class AgentSpec:
     tools: Tuple[str, ...] = ()          # static tools whose output grounds this agent
     use_related_context: bool = False    # also receive surrounding (imported) files
     default_category: str = "general"
+    checklist: Tuple[str, ...] = ()      # concrete defect checks appended to this agent's system prompt
 
 
 AGENTS = [
@@ -29,6 +30,13 @@ AGENTS = [
         tools=("ruff", "eslint", "semgrep"),
         use_related_context=True,
         default_category="bug",
+        checklist=(
+            "Direct indexing (`d['k']`, `arr[0]`) or attribute access on untrusted/nullable values (e.g. `request.get_json()`, query/CSV/API rows) without `None`/key/bounds checks.",
+            "Uncaught parsing or conversion errors (`int()`, `float()`, `json.loads()`, `JSON.parse()`, date parsing) on external inputs.",
+            "Arithmetic, boundary, and formula defects: zero denominators, float vs integer division truncation dropping tail items, off-by-one loops/slices, inverted conditions, or formulas contradicting constants/helpers in related files.",
+            "Concurrency & state bugs: shared mutable globals/caches mutated across threads or requests without using declared locks, state never cleared between invocations, and check-then-act races.",
+            "Resource & async bugs: files/sockets/DB connections opened without context managers or `close()`/`finally`, unawaited promises/coroutines, swallowed errors, or missing error handling on network/IO calls.",
+        ),
     ),
     AgentSpec(
         name="security",

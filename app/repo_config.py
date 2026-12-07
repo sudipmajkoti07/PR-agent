@@ -26,12 +26,15 @@ logger = logging.getLogger(__name__)
 
 CONFIG_FILENAMES = (".pragent.yml", ".pragent.yaml")
 DEFAULT_MIN_SEVERITY = "info"
+DEFAULT_FAIL_ON = "high"
+VALID_FAIL_ON = set(SEVERITY_ORDER) | {"none"}
 
 
 @dataclass(frozen=True)
 class RepoConfig:
     agents: Optional[Tuple[str, ...]] = None      # None = every agent enabled on the server
     min_severity: str = DEFAULT_MIN_SEVERITY
+    fail_on: str = DEFAULT_FAIL_ON                # Check Run failure threshold (severity or 'none')
     exclude: Tuple[str, ...] = ()
     skip_on_conflict: bool = False
     warnings: Tuple[str, ...] = field(default=(), compare=False)
@@ -40,6 +43,7 @@ class RepoConfig:
         return {
             "agents": list(self.agents) if self.agents is not None else None,
             "min_severity": self.min_severity,
+            "fail_on": self.fail_on,
             "exclude": list(self.exclude),
             "skip_on_conflict": self.skip_on_conflict,
             "warnings": list(self.warnings),
@@ -50,9 +54,11 @@ class RepoConfig:
         if not d:
             return cls()
         agents = d.get("agents")
+        raw_fail = str(d.get("fail_on") or DEFAULT_FAIL_ON).strip().lower()
         return cls(
             agents=tuple(agents) if agents is not None else None,
             min_severity=d.get("min_severity") or DEFAULT_MIN_SEVERITY,
+            fail_on=raw_fail if raw_fail in VALID_FAIL_ON else DEFAULT_FAIL_ON,
             exclude=tuple(d.get("exclude") or ()),
             skip_on_conflict=bool(d.get("skip_on_conflict", False)),
             warnings=tuple(d.get("warnings") or ()),
@@ -109,6 +115,14 @@ def parse_config(text: Optional[str]) -> RepoConfig:
         else:
             warnings.append(f"invalid min_severity '{sev}' in .pragent.yml ignored")
 
+    fail_on = DEFAULT_FAIL_ON
+    if "fail_on" in data:
+        fo = str(data["fail_on"]).strip().lower()
+        if fo in VALID_FAIL_ON:
+            fail_on = fo
+        else:
+            warnings.append(f"invalid fail_on '{fo}' in .pragent.yml ignored")
+
     exclude: Tuple[str, ...] = ()
     if "exclude" in data:
         raw = data["exclude"]
@@ -132,6 +146,7 @@ def parse_config(text: Optional[str]) -> RepoConfig:
     return RepoConfig(
         agents=agents,
         min_severity=min_severity,
+        fail_on=fail_on,
         exclude=exclude,
         skip_on_conflict=skip_on_conflict,
         warnings=tuple(warnings),

@@ -1,3 +1,5 @@
+from collections import OrderedDict
+import json
 import os
 import hmac
 import hashlib
@@ -19,7 +21,7 @@ setup_logging()
 from app.auth import require_dashboard_auth  # noqa: E402
 from app.database import get_db, SessionLocal  # noqa: E402
 from app.db_service import get_recent_reviews  # noqa: E402
-from app.job_queue import enqueue_review  # noqa: E402
+from app.job_queue import enqueue_review, get_job_by_delivery_id  # noqa: E402
 from app.review_service import process_pr_review  # noqa: E402
 from app.dashboard import router as dashboard_router  # noqa: E402
 
@@ -54,6 +56,27 @@ app = FastAPI(title="PR Agent", lifespan=lifespan)
 app.include_router(dashboard_router)
 
 GITHUB_WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET")
+_SEEN_DELIVERIES: "OrderedDict[str, None]" = OrderedDict()
+_SEEN_DELIVERIES_LOCK = threading.Lock()
+_MAX_SEEN_DELIVERIES = 1024
+
+
+def _skip_draft_prs() -> bool:
+    return os.getenv("SKIP_DRAFT_PRS", "true").lower() in ("1", "true", "yes")
+
+
+def _record_delivery_in_memory(delivery_id: Optional[str]) -> bool:
+    """Returns True if `delivery_id` was already seen (used when no DB queue is configured)."""
+    cleaned = (delivery_id or "").strip()[:100]
+    if not cleaned:
+        return False
+    with _SEEN_DELIVERIES_LOCK:
+        if cleaned in _SEEN_DELIVERIES:
+            return True
+        _SEEN_DELIVERIES[cleaned] = None
+        if len(_SEEN_DELIVERIES) > _MAX_SEEN_DELIVERIES:
+            _SEEN_DELIVERIES.popitem(last=False)
+    return False
 
 def verify_signature(payload_body: bytes, signature_header: str) -> bool:
     if not signature_header or not GITHUB_WEBHOOK_SECRET:
@@ -125,26 +148,47 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks, db
         raise HTTPException(status_code=403, detail="Invalid signature")
 
     try:
-        payload = await request.json()
+        payload = json.loads(body.decode("utf-8"))
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
     event_type = request.headers.get("X-GitHub-Event")
+    delivery_id = (request.headers.get("X-GitHub-Delivery") or "").strip()[:100] or None
 
     if event_type == "pull_request":
         action = payload.get("action")
-        is_merged = action == "closed" and payload.get("pull_request", {}).get("merged") is True
-        if action in ["opened", "synchronize", "reopened"] or is_merged:
+        pr_data = payload.get("pull_request", {})
+        is_merged = action == "closed" and pr_data.get("merged") is True
+        if action in ("opened", "synchronize", "reopened", "ready_for_review") or is_merged:
+            if not is_merged and _skip_draft_prs() and pr_data.get("draft") is True:
+                logger.info("Skipping draft PR #%s (%s) on %s.",
+                            pr_data.get("number"), action, payload.get("repository", {}).get("full_name"))
+                return {"status": "ignored", "reason": "draft"}
             if is_merged:
                 action = "merged"
-            pr_data = payload.get("pull_request", {})
             pr_number = pr_data.get("number")
             repo_name = payload.get("repository", {}).get("full_name")
 
             if db:
+                if delivery_id and get_job_by_delivery_id(db, delivery_id) is not None:
+                    logger.info("Duplicate webhook delivery %s for %s#%s; ignoring.", delivery_id, repo_name, pr_number)
+                    return {
+                        "status": "duplicate",
+                        "delivery_id": delivery_id,
+                        "pr_number": pr_number,
+                        "action": action,
+                    }
                 # Durable queue: survives restarts; a separate worker process runs the review.
-                job = enqueue_review(db, payload, action)
+                job = enqueue_review(db, payload, action, delivery_id=delivery_id)
                 logger.info("Received PR %s: #%s on %s. Enqueued job %s.", action, pr_number, repo_name, job.id)
             else:
+                if _record_delivery_in_memory(delivery_id):
+                    logger.info("Duplicate webhook delivery %s for %s#%s; ignoring.", delivery_id, repo_name, pr_number)
+                    return {
+                        "status": "duplicate",
+                        "delivery_id": delivery_id,
+                        "pr_number": pr_number,
+                        "action": action,
+                    }
                 logger.info("Received PR %s: #%s on %s. No database; running in-process.", action, pr_number, repo_name)
                 background_tasks.add_task(process_pr_review_background, payload)
             return {

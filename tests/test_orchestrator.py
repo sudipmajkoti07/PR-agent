@@ -930,6 +930,46 @@ class TestPerformanceOptimizations:
         assert calls["n"] == 1
         dep_audit._REGISTRY_CACHE.clear()
 
+    def test_inline_body_renders_committable_suggestion_block_and_bug_checklist(self):
+        from app.agents.orchestrator import _agent_messages, _inline_body
+        from app.agents.registry import AGENTS
+
+        body = _inline_body([{
+            "file": "a.py",
+            "line": 4,
+            "severity": "high",
+            "category": "bug",
+            "agent": "bug_logic",
+            "message": "Use strict equality",
+            "suggestion": "Replace == with ===",
+            "suggested_code": "  if (code === 0) {",
+        }])
+        assert "```suggestion\n  if (code === 0) {\n```" in body
+
+        # Nested backticks use 4-backtick fence
+        fenced = _inline_body([{
+            "file": "a.md",
+            "line": 1,
+            "severity": "low",
+            "message": "fix fence",
+            "suggested_code": "```py",
+        }])
+        assert "````suggestion\n```py\n````" in fenced
+
+        bug_sys = _agent_messages(AGENTS[1], {"static_results": {}}, "### File: a.py (added)\n+x")[0][1]
+        assert "Defect checklist" in bug_sys
+        assert "suggested_code" in bug_sys
+
+    def test_eval_dataset_validates_with_20_prs_including_php_and_ts(self):
+        from eval.dataset import load_prs, validate
+
+        assert validate() == []
+        prs = load_prs()
+        assert len(prs) >= 20
+        langs = {p.get("language") for p in prs}
+        assert {"python", "javascript", "typescript", "php"} <= langs
+
+
 
 
 

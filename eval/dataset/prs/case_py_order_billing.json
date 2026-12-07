@@ -1,0 +1,16 @@
+{
+ "id": "case_py_order_billing",
+ "language": "python",
+ "kind": "bug",
+ "title": "Add order total and coupon billing module",
+ "synthetic": true,
+ "files": [
+  {
+   "filename": "billing/calc.py",
+   "status": "added",
+   "patch": "@@ -0,0 +1,14 @@\n+from typing import Dict, List\n+\n+STRIPE_KEY = \"sk_live_0123456789abcdefghijklmnopqrstuvwxyz\"\n+\n+\n+def compute_total(items: List[Dict], coupon_pct: str) -> float:\n+    subtotal = sum(float(i[\"price\"]) * int(i[\"qty\"]) for i in items)\n+    pct = float(coupon_pct)\n+    if pct > 0:\n+        discount = subtotal * (pct / 10)\n+    else:\n+        discount = 0.0\n+    final = subtotal - discount\n+    return int(final)",
+   "content": "from typing import Dict, List\n\nSTRIPE_KEY = \"sk_live_0123456789abcdefghijklmnopqrstuvwxyz\"\n\n\ndef compute_total(items: List[Dict], coupon_pct: str) -> float:\n    subtotal = sum(float(i[\"price\"]) * int(i[\"qty\"]) for i in items)\n    pct = float(coupon_pct)\n    if pct > 0:\n        discount = subtotal * (pct / 10)\n    else:\n        discount = 0.0\n    final = subtotal - discount\n    return int(final)\n"
+  }
+ ],
+ "related_context": "### Related file: billing/constants.py\n```\n1: MAX_COUPON_PCT = 50.0\n2: CURRENCY_DECIMALS = 2\n```"
+}

@@ -42,7 +42,11 @@ def norm_category(raw: Optional[str]) -> str:
     c = (raw or "").lower()
     if any(k in c for k in ("secur", "vuln", "inject", "secret", "xss", "auth", "cve", "dep")):
         return "security"
-    if any(k in c for k in ("bug", "logic", "error", "edge", "race", "crash", "correct", "null")):
+    if any(k in c for k in (
+        "bug", "logic", "error", "edge", "race", "crash", "correct", "null", "none",
+        "leak", "concurr", "thread", "exception", "unhandled", "async", "await",
+        "divis", "off-by", "boundary", "resource", "state", "truncat", "type",
+    )):
         return "bug"
     return "quality"
 

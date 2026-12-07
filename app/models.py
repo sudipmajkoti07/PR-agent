@@ -105,6 +105,7 @@ class ReviewJob(Base):
     __tablename__ = "review_jobs"
 
     id = Column(Integer, primary_key=True, index=True)
+    delivery_id = Column(String(100), nullable=True, unique=True, index=True)
     repo_name = Column(String(255), nullable=True, index=True)
     pr_number = Column(Integer, nullable=True)
     action = Column(String(50), nullable=True)
