@@ -10,7 +10,7 @@ Benchmarks the **multi-agent** reviewer against a **single-prompt baseline** on 
 | `multi_agent_no_grounding` | Optional ablation: same pipeline, but agents get no Ruff/ESLint/Semgrep/`dep_audit` output |
 | `multi_agent_no_validation` | Optional ablation: same pipeline with diff-line and confidence validation disabled (`validate=False`) |
 
-All systems use the same model (`GEMINI_MODEL`, default `gemini-4-hydrogen`), `Finding` schema and secret redaction (with prompts instructing the reviewer that `[REDACTED]` in changed lines represents a redacted hardcoded secret, and `multi_agent` synthesizing `[ERROR] hardcoded-secret` Semgrep alerts for redacted changed lines).
+All systems use the same model (`GEMINI_MODEL`, default `gemini-4-hydrogen`; default temperature on Gemini 3/4, `temperature=0` on legacy `1.x`/`2.x`), native JSON schema structured output (`method="json_schema"`), `Finding` schema, and secret redaction (with prompts instructing the reviewer that `[REDACTED]` in changed lines represents a redacted hardcoded secret, and `multi_agent` synthesizing `[ERROR] hardcoded-secret` Semgrep alerts for redacted changed lines).
 
 ## Workflow
 
@@ -32,14 +32,14 @@ python -m eval.run_eval run --systems baseline,multi_agent,multi_agent_no_ground
 python -m eval.run_eval report --run-dir eval/results/<timestamp>
 ```
 
-The included dataset (`eval/dataset/`) currently holds **20 validated PR snapshots (88 ground-truth labels)** across Python (8), JavaScript (6), TypeScript (3), and PHP (3) — comprising 5 `real_*`, 2 `sample_*`, and 13 synthetic `case_*` PRs (`"synthetic": true`), with category counts: 40 `security`, 37 `bug`, 11 `quality`.
+The included dataset (`eval/dataset/`) currently holds **20 validated PR snapshots (88 ground-truth labels)** across Python (8), JavaScript (6), TypeScript (3), and PHP (3) — comprising 5 `real_*` (`"synthetic": false`) and 15 synthetic PRs (`"synthetic": true`: 2 `sample_*` and 13 `case_*`), with category counts: 40 `security`, 37 `bug`, 11 `quality`.
 
 `python -m eval.make_sample` creates the two smoke-test PRs (`sample_*`). Remove them with `python -m eval.make_sample --remove` before a real-only run.
 PR snapshots in `eval/dataset/prs/*.json` can also include `related_context` (imported/surrounding files and repository dependency manifests) so the `bug_logic`, `security`, and `dependency_audit` agents receive the same cross-file context offline as in production.
 
 ## Latest Benchmark Results ([`eval/results/20261022-185035/report.md`](results/20261022-185035/report.md))
 
-> Note: These baseline numbers are from the earlier **7-PR (35-label)** run prior to expanding the dataset to 20 PRs (88 labels) and upgrading `bug_logic` recall. Re-run `python -m eval.run_eval run` to measure the expanded set.
+> Note: These baseline numbers are from the earlier **7-PR (35-label)** run prior to expanding the dataset to 20 PRs (88 labels), upgrading `bug_logic` recall, and migrating from OpenAI (`gpt-4o-mini`) to Google Gemini (`gemini-4-hydrogen`). Re-run `python -m eval.run_eval run` to measure the expanded set with the current model.
 
 35 ground-truth issues across 7 PRs (3 repetitions per PR = 21 runs per system):
 
@@ -73,7 +73,7 @@ PR snapshots in `eval/dataset/prs/*.json` can also include `related_context` (im
 | Duplication rate | Findings that near-duplicate an earlier finding of the same review / findings |
 | Line accuracy | Finding on a real changed line (exact), and within +-3 lines (what inline posting can still anchor) |
 | Latency | Seconds per review, mean/median/max, and median for PRs < 500 changed lines |
-| Cost | Input/output tokens and estimated USD per review (built-in rates for Gemini models including `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`, plus legacy OpenAI models for historical runs, in [`metrics.py`](metrics.py); override with `EVAL_PRICE_IN` / `EVAL_PRICE_OUT` per 1M tokens) |
+| Cost | Input/output tokens and estimated USD per review (built-in rates for Gemini models — `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-*`, `gemini-2.5-*`, where output tokens/rates include thinking tokens — plus legacy OpenAI models for historical runs, in [`metrics.py`](metrics.py); override with `EVAL_PRICE_IN` / `EVAL_PRICE_OUT` per 1M tokens) |
 | Inter-annotator agreement | Location (F1 within +-3 lines) and category agreement between `ground_truth.csv` and `peer_ground_truth.csv` on re-labelled PRs |
 | Error analysis | Per-system breakdown of missed ground-truth issues (false negatives) and judged `not_relevant` findings (false positives) |
 

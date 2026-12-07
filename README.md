@@ -49,7 +49,7 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
 - **Job & snapshot cleanup** — webhook payloads are cleared from finished jobs (`done` / `failed` / `superseded`), and the worker purges finished jobs older than `JOB_RETENTION_DAYS` (default 30) plus cached `pr_files` and `static_analysis_results` older than `SNAPSHOT_RETENTION_DAYS` (default 30) once an hour.
 - **No false "clean" reviews** — if the PR files can't be fetched (e.g. GitHub App misconfigured) or every agent fails, the review raises `ReviewIncompleteError` and the job is retried instead of posting an empty "no issues found" review.
 - **Graceful shutdown** — on `SIGTERM`/`SIGINT` the worker finishes its current job, then exits.
-- **Secret redaction & pre-scan grounding** — likely secrets in code are redacted before storage or LLM use (`app/security.py:redact_secrets`), while exact changed lines redacted (`redacted_lines`) are persisted as JSON on `pr_files` and synthesized into Semgrep `[ERROR] hardcoded-secret` findings (so retries never misflag literal `[REDACTED]` text).
+- **Secret redaction & pre-scan grounding** — likely secrets in code (API keys including Google `AIza`/`AQ.`, passwords, private keys, database URLs) are redacted before storage or LLM use (`app/security.py:redact_secrets`), while exact changed lines redacted (`redacted_lines`) are persisted as JSON on `pr_files` and synthesized into Semgrep `[ERROR] hardcoded-secret` findings (so retries never misflag literal `[REDACTED]` text).
 - **Prompt injection defense** — specialist and reconciler LLM calls split instructions and data across `system`/`human` messages and wrap PR diffs, surrounding files, tool output, and finding text in per-call nonce-tagged `<untrusted_*_{nonce}>` delimiters (escaping matching closing tags).
 - **Large-PR handling & per-chunk context filtering** — code is split into chunks (40K chars/chunk, max 8 per agent); on multi-chunk PRs, `static_results`, `dep_audit` doc notes, and imported `related_context` blocks are filtered to only the files in each chunk (repo manifests kept for `dependency_audit`). Lock files, binaries, minified assets, and `.pem`/`.key` files are skipped; PRs are capped at 100 files and 200 KB fetch size per file (files over 40K chars are truncated per chunk).
 - **Concurrent GitHub & registry fetches** — `fetch_pr_files` and `fetch_related_files` read file blobs concurrently (up to 6 workers, order-preserving) while `github_review_session()` reuses `repo`/`pr` objects across a review (`get_head_sha` still fetches the live head SHA). `dep_audit` registry lookups are deduplicated, prioritized, fetched concurrently (6 workers), and TTL-cached in memory (1 hour, max 512 entries).
@@ -91,18 +91,18 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   - A commit that already has a posted review is skipped (webhook redelivery, `reopened` without new commits).
   - Queued jobs for the same PR (`opened`, `synchronize`, `reopened`, `ready_for_review`) are **superseded** by a newer push (post-merge `merged` jobs are never coalesced), and a review that finishes after the PR head moved on is not posted.
 - **Post-merge reviews** — a merged PR (`closed` + `merged: true`, normalized to `action="merged"`) is tracked separately from pre-merge reviews (`has_posted_review(..., merged=True)`), receives a full review with a `**Post-merge review**` prefix, and posts its own summary comment (`<!-- pr-agent:summary:merged -->`) without overwriting the pre-merge review summary.
-- **Review telemetry & persistence** — thread- and context-safe `UsageTracker` (`contextvars` + `threading.local()`) records per-review `elapsed_seconds`, `llm_calls`, `input_tokens`, and `output_tokens` on `pr_reviews` (along with per-agent feedback for all four agents including `dependency_audit_feedback`), while `review_findings` stores per-finding `confidence`, `needs_human_review`, and multi-agent attribution. `pull_requests` enforces a `(repo_name, pr_number)` uniqueness constraint with savepoint-based race recovery. `pr_files` persists both changed PR files and surrounding context files (`status='context'`, imported files + repo manifests), and `fetch_code_node` / `static_analysis_node` reuse cached `pr_files` and `static_analysis_results` from PostgreSQL on job retries for the same commit.
+- **Review telemetry & persistence** — thread- and context-safe `UsageTracker` (`contextvars` + `threading.local()`) records per-review `elapsed_seconds`, `llm_calls`, `input_tokens`, and `output_tokens` (including Gemini `response_metadata.usage_metadata` fallback and thinking tokens) on `pr_reviews` (along with per-agent feedback for all four agents including `dependency_audit_feedback`), while `review_findings` stores per-finding `confidence`, `needs_human_review`, and multi-agent attribution. `pull_requests` enforces a `(repo_name, pr_number)` uniqueness constraint with savepoint-based race recovery. `pr_files` persists both changed PR files and surrounding context files (`status='context'`, imported files + repo manifests), and `fetch_code_node` / `static_analysis_node` reuse cached `pr_files` and `static_analysis_results` from PostgreSQL on job retries for the same commit.
 - **Dashboard auth** — `/dashboard*` and `/reviews` require `DASHBOARD_TOKEN` (as a `Bearer` token or the Basic-auth password); if it is unset they return 503.
 - **Built-in dashboard** — `/dashboard` displays review history (aggregated via SQL `COUNT ... GROUP BY`, with latency/token telemetry and `repo`/`status`/`limit` filters, default 50, range 1–500) along with a live **Job Queue Status** table (10 most recent jobs, filtered by `repo`) showing background jobs, attempt counts, and errors; `/dashboard/review/{id}` validates external PR URLs strictly as `https://` (`rel="noopener noreferrer" target="_blank"`), escapes/allowlists severity pills, and shows review telemetry, findings ordered by severity and confidence (with confidence scores, `⚠️ needs human review` badges, and inline source code snippets from `pr_files`), stored PR & context files, and the posted summary.
 - **Structured logging** — stdout event stream (`LOG_LEVEL`, `LOG_FORMAT=text|json`).
 - **Database migrations** — schema changes run as a one-off admin process with Alembic (`alembic upgrade head`, migrations `0001`–`0007`), never at app startup.
-- **Evaluation harness** — benchmarks the multi-agent system against a single-prompt baseline and a no-grounding ablation on **20 labelled PRs (88 labels)** across Python, JavaScript, TypeScript, and PHP with cross-file `related_context` (recall, human-judged precision, duplication, line accuracy, latency, cost, peer inter-annotator agreement, and error analysis): see [`eval/README.md`](eval/README.md).
+- **Evaluation harness** — benchmarks the multi-agent system against a single-prompt baseline and optional ablations (`multi_agent_no_grounding`, `multi_agent_no_validation`) on **20 labelled PRs (88 labels)** across Python, JavaScript, TypeScript, and PHP with cross-file `related_context` (recall, human-judged precision, duplication, line accuracy, latency, cost, peer inter-annotator agreement, and error analysis): see [`eval/README.md`](eval/README.md).
 
 ## Project Structure
 
 ```
 app/
-  main.py                FastAPI app: /webhook, /health, /reviews, lifespan (inline worker)
+  main.py                FastAPI app: /, /webhook, /health, /reviews, lifespan (inline worker)
   auth.py                DASHBOARD_TOKEN check for /dashboard* and /reviews (Bearer or Basic password)
   dashboard.py           HTML dashboard: /dashboard (telemetry, filters + job queue), /dashboard/review/{id}
   review_service.py      Runs one review: agents → post to GitHub → store review, findings & telemetry
@@ -133,7 +133,7 @@ eval/                    Evaluation harness (see eval/README.md)
   fetch_pr.py            Fetches real PRs into the dataset
   make_sample.py         Creates synthetic smoke-test PRs
   run_eval.py            Main eval runner (run / validate / report)
-  judging.py             LLM-assisted judging helpers
+  judging.py             Blind relevance judging sheet export & human-judged precision
   metrics.py             Precision, recall, duplication, line accuracy, latency, cost, peer agreement
   dataset/               Ground-truth labels, peer labels, and PR snapshots (with related_context)
 tests/                   Offline unit tests (`pytest tests/`, isolated via tests/conftest.py)
@@ -160,7 +160,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `GITHUB_PRIVATE_KEY` | Yes* | — | Private key contents (alternative to the path; use for deployment) |
 | `DATABASE_URL` | Yes | — | PostgreSQL connection string |
 | `GEMINI_API_KEY` | Yes | — | Google Gemini API key (`GOOGLE_API_KEY` also accepted) |
-| `GEMINI_MODEL` | No | `gemini-4-hydrogen` | Gemini model name for all LLM calls |
+| `GEMINI_MODEL` | No | `gemini-4-hydrogen` | Gemini model name for all LLM calls (Gemini 3/4 use default temperature; `1.x`/`2.x` use `0`) |
 | `GOOGLE_GENAI_USE_VERTEXAI` | No | `false` | Set `true` to route via Vertex AI Express Mode (AI Studio `AQ.` auth keys use the Gemini Developer API by default) |
 | `DASHBOARD_TOKEN` | Yes† | — | Token for `/dashboard*` and `/reviews` (Bearer token or Basic-auth password, any username) |
 | `ENABLED_AGENTS` | No | all four | Comma-separated subset, e.g. `code_quality,security,dependency_audit` |
@@ -225,6 +225,7 @@ ngrok http 8000
 ```bash
 alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT
 ```
+Point Render health checks or external uptime monitors at `GET`/`HEAD /` for a lightweight liveness probe with no database query (use `GET /health` to also verify PostgreSQL connectivity).
 
 **Heroku-style** (uses the `Procfile`):
 - `release`: runs `alembic upgrade head` (migrations)
@@ -255,6 +256,7 @@ pytest tests/test_findings.py -v
 | Method | Path | Description |
 |--------|------|-------------|
 | `POST` | `/webhook` | GitHub webhook receiver (HMAC-verified; 503 if secret unset, 403 on bad signature, 400 on invalid JSON) |
+| `GET`, `HEAD` | `/` | Lightweight liveness check for Render and uptime monitors (no DB query; returns `{"status": "ok"}` on `GET`, empty 200 on `HEAD`) |
 | `GET` | `/health` | Health check + database connectivity status |
 | `GET` | `/reviews` | Recent reviews with telemetry (JSON; supports `?limit=` 1–200, default 20, `?repo=`, `?status=`). Requires `DASHBOARD_TOKEN` |
 | `GET` | `/dashboard` | Review history (with telemetry) & job queue status (HTML; supports `?repo=`, `?status=`, `?limit=` 1–500, default 50). Requires `DASHBOARD_TOKEN` |

@@ -17,7 +17,7 @@ Technology stack used by the PR Review Multi-Agent System.
 |-----------|---------|
 | **LangGraph** | Parallel fan-out/fan-in agent workflow and shared state graph |
 | **LangChain Core** | Base abstractions (callbacks, structured output) |
-| **langchain-google-genai** (`ChatGoogleGenerativeAI`) | LLM provider interface; model set by `GEMINI_MODEL` (default `gemini-4-hydrogen`), key via `GEMINI_API_KEY` (`GOOGLE_API_KEY` fallback), auto Vertex AI Express Mode for `AQ.` keys (`GOOGLE_GENAI_USE_VERTEXAI`), `max_retries=2`, `timeout=90`, structured output via native JSON schema (`method="json_schema"`), with `UsageTracker` callback telemetry |
+| **langchain-google-genai** (`ChatGoogleGenerativeAI`) | LLM provider interface; model set by `GEMINI_MODEL` (default `gemini-4-hydrogen`; default temperature on Gemini 3/4, `temperature=0` on legacy `1.x`/`2.x`), key via `GEMINI_API_KEY` (`GOOGLE_API_KEY` fallback), opt-in Vertex AI Express Mode via `GOOGLE_GENAI_USE_VERTEXAI=true` (AI Studio `AQ.` keys use the Gemini Developer API by default), `max_retries=2`, `timeout=90`, structured output via native JSON schema (`method="json_schema"`), with `UsageTracker` callback telemetry (including `response_metadata.usage_metadata` fallback & thinking tokens) |
 
 ## Integrations & APIs
 
@@ -62,7 +62,7 @@ Technology stack used by the PR Review Multi-Agent System.
 | **HMAC SHA-256** | Webhook verification (`X-Hub-Signature-256`) |
 | **`DASHBOARD_TOKEN`** | Bearer / Basic-auth token for the dashboard and `/reviews`, compared in constant time (`hmac.compare_digest`) |
 | **cryptography** | GitHub App JWT signing (App ID + private key) |
-| **Regex-based secret redaction** | Redacts API keys, passwords, private keys, and DB URLs before storage/LLM use (`redact_secrets`) and persists `pr_files.redacted_lines` for Semgrep `hardcoded-secret` synthesis |
+| **Regex-based secret redaction** | Redacts API keys (including Google `AIza`/`AQ.`), passwords, private keys, and DB URLs before storage/LLM use (`redact_secrets`) and persists `pr_files.redacted_lines` for Semgrep `hardcoded-secret` synthesis |
 | **Prompt injection & XSS guards** | `system`/`human` role split with nonce-tagged `<untrusted_*_{nonce}>` blocks in LLM calls; strict `(file, line, rule_id)` `tool_ref` verification; `https://`-only PR links & severity allowlisting in dashboard |
 
 ## Configuration & Parsing
@@ -84,7 +84,7 @@ Technology stack used by the PR Review Multi-Agent System.
 | Technology | Purpose |
 |-----------|---------|
 | **Procfile** | Process types for Heroku-style platforms: `release` (migrations), `web` (server), `worker` (optional) |
-| **Render** | Supported as a deployment target (PostgreSQL SSL auto-detection) |
+| **Render** | Supported as a deployment target (PostgreSQL SSL auto-detection; lightweight `GET`/`HEAD /` liveness endpoint for Render and uptime monitors) |
 
 ## Key Python Dependencies
 
