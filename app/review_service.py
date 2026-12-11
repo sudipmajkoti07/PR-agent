@@ -1,19 +1,202 @@
 import logging
+from typing import Dict, List, Optional
 
-from app.agents.orchestrator import run_pr_review
+from app.agents.orchestrator import _get_llm, load_repo_config, run_pr_review
+from app.conflict_resolver import (
+    ConflictFile,
+    analyze_and_resolve_conflicts,
+    extract_committed_conflicts,
+    format_resolution_comment,
+    three_way_merge,
+)
 from app.database import SessionLocal
 from app.db_service import save_pr_review, save_findings, has_posted_review
-from app.github_integration import post_check_run, post_pr_review, get_head_sha, github_review_session
+from app.github_integration import (
+    check_commenter_write_access,
+    commit_conflict_resolution,
+    fetch_conflict_context,
+    fetch_pr_files,
+    fetch_pull_request_payload,
+    post_check_run,
+    post_pr_comment,
+    post_pr_review,
+    get_head_sha,
+    github_review_session,
+)
 
 logger = logging.getLogger(__name__)
 
 
+def process_conflict_resolution(payload: dict) -> dict:
+    """Handles `/pragent resolve` and `/pragent conflicts` commands on a pull request."""
+    cmd = payload.get("command") or {}
+    requested_mode = (cmd.get("mode") or "default").lower()
+    commenter = cmd.get("user")
+    author_assoc = cmd.get("author_association")
+    pr_number = (payload.get("pull_request") or {}).get("number")
+    repo_name = (payload.get("repository") or {}).get("full_name")
+
+    logger.info("Conflict resolution requested on %s#%s by %s (mode=%s).",
+                repo_name, pr_number, commenter, requested_mode)
+
+    with github_review_session():
+        pr_dict = fetch_pull_request_payload(payload)
+        cfg = load_repo_config(payload)
+        base_ref = (pr_dict.get("base") or {}).get("ref") or "main"
+        head_ref = (pr_dict.get("head") or {}).get("ref") or "HEAD"
+        pr_author = (pr_dict.get("user") or {}).get("login")
+
+        if pr_dict.get("merged") is True or pr_dict.get("state") == "closed":
+            outcome = {"status": "error", "message": "Cannot resolve conflicts on a closed or already-merged pull request."}
+            post_pr_comment(payload, format_resolution_comment([], base_ref, outcome))
+            return outcome
+
+        effective_mode = cfg.resolve_target if requested_mode == "default" else requested_mode
+        is_dry_run = effective_mode == "dry_run"
+
+        has_write = check_commenter_write_access(payload, commenter, author_assoc)
+        if not has_write and not (is_dry_run and commenter and pr_author and commenter.lower() == pr_author.lower()):
+            outcome = {
+                "status": "unauthorized",
+                "message": (
+                    f"@{commenter or 'user'} does not have write access to `{repo_name}` to run "
+                    f"`{cmd.get('raw') or '/pragent resolve'}`."
+                    + (" PR authors can run `/pragent resolve --dry-run` for read-only suggestions." if not is_dry_run else "")
+                ),
+            }
+            post_pr_comment(payload, format_resolution_comment([], base_ref, outcome))
+            return outcome
+
+        # 1. Fetch PR files (for committed conflict markers + content cache) and 3-way conflict context
+        try:
+            pr_files = fetch_pr_files(payload)
+        except Exception as e:
+            logger.warning("Could not fetch PR files for conflict resolution: %s", e)
+            pr_files = []
+
+        conflict_ctx = fetch_conflict_context(payload, pr_files=pr_files)
+        conflict_files: List[ConflictFile] = []
+        clean_merged_files: Dict[str, Optional[str]] = {}
+        seen_names = set()
+        has_branch_conflict = False
+
+        if conflict_ctx:
+            for cand in conflict_ctx.get("candidates") or ():
+                cf = three_way_merge(
+                    cand["filename"],
+                    cand.get("ancestor"),
+                    cand.get("ours"),
+                    cand.get("theirs"),
+                    ours_label=head_ref,
+                    theirs_label=base_ref,
+                )
+                seen_names.add(cf.filename)
+                if cf.is_conflicted:
+                    conflict_files.append(cf)
+                    has_branch_conflict = True
+                else:
+                    clean_merged_files[cf.filename] = cf.clean_merged_content
+
+        # Also check for accidentally committed conflict markers (`<<<<<<<` / `>>>>>>>`)
+        for pf in pr_files:
+            fn = pf.get("filename")
+            if not fn or fn in seen_names or pf.get("status") == "removed":
+                continue
+            committed_cf = extract_committed_conflicts(fn, pf.get("content"))
+            if committed_cf:
+                conflict_files.append(committed_cf)
+                seen_names.add(fn)
+
+        if not conflict_files:
+            skipped_overlap = (conflict_ctx or {}).get("skipped_overlap") or []
+            if skipped_overlap:
+                outcome = {
+                    "status": "blocked",
+                    "message": (
+                        "Only binary/lockfile(s) conflict with `" + base_ref + "`: "
+                        + ", ".join(f"`{p}`" for p in skipped_overlap[:5])
+                        + ". Resolve these files manually."
+                    ),
+                }
+            else:
+                head_sha = (pr_dict.get("head") or {}).get("sha") or ""
+                sha_note = f" on `{head_sha[:7]}`" if head_sha else ""
+                outcome = {"status": "no_conflicts", "message": f"No merge conflicts detected against `{base_ref}`{sha_note}."}
+            post_pr_comment(payload, format_resolution_comment([], base_ref, outcome))
+            return outcome
+
+        # 2. Generate AI resolutions for every conflicted file
+        analyze_and_resolve_conflicts(
+            conflict_files,
+            llm_factory=_get_llm,
+            base_ref=base_ref,
+            head_ref=head_ref,
+            suggest=True,
+        )
+
+        # 3. Either post dry-run suggestions or commit safely (direct vs helper PR)
+        if is_dry_run:
+            outcome = {"status": "dry_run"}
+            post_pr_comment(payload, format_resolution_comment(conflict_files, base_ref, outcome))
+            return outcome
+
+        unsafe = [cf for cf in conflict_files if not cf.safe_to_commit]
+        if unsafe:
+            reasons = []
+            for cf in unsafe:
+                if cf.has_redacted_secret:
+                    reasons.append(f"`{cf.filename}` (contains redacted secret)")
+                elif cf.syntax_error:
+                    reasons.append(f"`{cf.filename}` ({cf.syntax_error})")
+                elif cf.conflict_type == "modify_delete":
+                    reasons.append(f"`{cf.filename}` (modify/delete conflict)")
+                elif cf.resolution_error:
+                    reasons.append(f"`{cf.filename}` ({cf.resolution_error})")
+                else:
+                    reasons.append(f"`{cf.filename}` (incomplete resolution)")
+            outcome = {
+                "status": "blocked",
+                "message": "Cannot auto-commit: " + "; ".join(reasons) + ". Review the proposed resolutions below.",
+            }
+            post_pr_comment(payload, format_resolution_comment(conflict_files, base_ref, outcome))
+            return outcome
+
+        # If any hunk is low-confidence / flagged needs_human_review, prefer a helper PR over direct push
+        fallback_reason = None
+        commit_target = effective_mode
+        if commit_target == "pr" and any(cf.needs_human_review for cf in conflict_files):
+            commit_target = "helper"
+            fallback_reason = (
+                "One or more conflict hunks had low confidence or were flagged for human review; "
+                "opened a helper resolution PR instead of pushing directly to the PR branch."
+            )
+
+        resolved_map = {cf.filename: cf.resolved_content for cf in conflict_files if cf.resolved_content is not None}
+        outcome = commit_conflict_resolution(
+            payload,
+            conflict_context=conflict_ctx,
+            resolved_files=resolved_map,
+            clean_merged_files=clean_merged_files,
+            target=commit_target,
+            pr_number=pr_number,
+            is_merge_commit=has_branch_conflict,
+        )
+        if fallback_reason and outcome.get("status") == "pr_created" and not outcome.get("fallback_reason"):
+            outcome["fallback_reason"] = fallback_reason
+
+        post_pr_comment(payload, format_resolution_comment(conflict_files, base_ref, outcome))
+        return outcome
+
+
 def process_pr_review(payload: dict) -> None:
-    """Runs a full PR review: agents -> post to GitHub -> store in the database.
+    """Runs a full PR review (or `/pragent resolve` command): agents -> post to GitHub -> store in DB.
 
     Raises if the agent run itself fails (so the job queue can retry). Posting/DB errors are
     logged but not raised, because retrying after a posted review would duplicate comments.
     """
+    if payload.get("action") == "resolve_conflicts":
+        process_conflict_resolution(payload)
+        return
     pr_data = payload.get("pull_request", {})
     action = payload.get("action")
     if action == "closed" and pr_data.get("merged"):

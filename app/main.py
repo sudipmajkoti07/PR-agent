@@ -19,6 +19,7 @@ from app.logging_config import setup_logging  # noqa: E402
 setup_logging()
 
 from app.auth import require_dashboard_auth  # noqa: E402
+from app.conflict_resolver import parse_pragent_command  # noqa: E402
 from app.database import get_db, SessionLocal  # noqa: E402
 from app.db_service import get_recent_reviews  # noqa: E402
 from app.job_queue import enqueue_review, get_job_by_delivery_id  # noqa: E402
@@ -205,5 +206,66 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks, db
                 "pr_number": pr_number,
                 "action": action
             }
+
+    if event_type == "issue_comment" and payload.get("action") == "created":
+        issue = payload.get("issue") or {}
+        comment = payload.get("comment") or {}
+        user = comment.get("user") or {}
+        if issue.get("pull_request") and user.get("type") != "Bot":
+            cmd = parse_pragent_command(comment.get("body"))
+            if cmd and cmd.get("name") == "resolve":
+                pr_number = issue.get("number")
+                repo_name = (payload.get("repository") or {}).get("full_name")
+                action = "resolve_conflicts"
+                job_payload = {
+                    "action": action,
+                    "repository": payload.get("repository") or {},
+                    "installation": payload.get("installation") or {},
+                    "pull_request": {
+                        "number": pr_number,
+                        "title": issue.get("title"),
+                        "html_url": issue.get("html_url"),
+                        "user": issue.get("user") or {},
+                    },
+                    "command": {
+                        "name": cmd["name"],
+                        "mode": cmd["mode"],
+                        "raw": cmd["raw"],
+                        "comment_id": comment.get("id"),
+                        "user": user.get("login"),
+                        "author_association": comment.get("author_association"),
+                    },
+                }
+                if db:
+                    if delivery_id and get_job_by_delivery_id(db, delivery_id) is not None:
+                        logger.info("Duplicate webhook delivery %s for %s#%s; ignoring.", delivery_id, repo_name, pr_number)
+                        return {
+                            "status": "duplicate",
+                            "delivery_id": delivery_id,
+                            "pr_number": pr_number,
+                            "action": action,
+                        }
+                    job = enqueue_review(db, job_payload, action, delivery_id=delivery_id)
+                    logger.info("Received %s on %s#%s from %s. Enqueued job %s.",
+                                cmd["raw"], repo_name, pr_number, user.get("login"), job.id)
+                else:
+                    if _record_delivery_in_memory(delivery_id):
+                        logger.info("Duplicate webhook delivery %s for %s#%s; ignoring.", delivery_id, repo_name, pr_number)
+                        return {
+                            "status": "duplicate",
+                            "delivery_id": delivery_id,
+                            "pr_number": pr_number,
+                            "action": action,
+                        }
+                    logger.info("Received %s on %s#%s from %s. No database; running in-process.",
+                                cmd["raw"], repo_name, pr_number, user.get("login"))
+                    background_tasks.add_task(process_pr_review_background, job_payload)
+                return {
+                    "status": "accepted",
+                    "message": "Conflict resolution queued for background processing",
+                    "pr_number": pr_number,
+                    "action": action,
+                    "mode": cmd["mode"],
+                }
 
     return {"status": "ignored"}

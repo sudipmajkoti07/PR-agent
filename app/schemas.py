@@ -60,3 +60,42 @@ class ReconciledReview(BaseModel):
         description="De-duplicated findings with conflicts resolved and final severity assigned"
     )
     overall_summary: str = Field(description="2-3 sentence overall assessment of the PR")
+
+
+ResolutionStrategy = Literal["keep_ours", "keep_theirs", "combine_both", "custom"]
+
+
+class HunkResolution(BaseModel):
+    hunk_index: int = Field(description="0-based index of the conflict hunk being resolved")
+    resolved_code: str = Field(
+        description=(
+            "Exact replacement code for the conflicted hunk preserving indentation, "
+            "with NO Git conflict markers (<<<<<<<, =======, >>>>>>>) and NO markdown code fences"
+        )
+    )
+    strategy: ResolutionStrategy = Field(
+        default="combine_both",
+        description="keep_ours (PR head), keep_theirs (base branch), combine_both, or custom",
+    )
+    explanation: str = Field(description="Concise explanation of how both sides were reconciled")
+    confidence: Optional[float] = Field(
+        default=0.7,
+        description="0.0-1.0: confidence that this resolution preserves both sides' intent safely",
+    )
+    needs_human_review: bool = Field(
+        default=False,
+        description="True when business logic intent is ambiguous or requires manual verification",
+    )
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _tolerant_confidence(cls, v: Any) -> Optional[float]:
+        try:
+            return max(0.0, min(1.0, float(v)))
+        except (TypeError, ValueError):
+            return 0.5
+
+
+class FileConflictResolution(BaseModel):
+    resolutions: List[HunkResolution] = Field(default_factory=list)
+    file_summary: str = Field(default="", description="1-2 sentence summary of the conflict resolution for this file")

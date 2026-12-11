@@ -5,6 +5,8 @@ Example:
     agents: [code_quality, security]   # subset of agents to run (default: all enabled on the server)
     min_severity: low                  # drop findings below this severity (default: info = keep all)
     skip_on_conflict: true             # skip full LLM review when PR has merge conflicts (default: false)
+    conflict_resolution: suggest       # suggest | detect | off (default: suggest)
+    resolve_target: helper             # helper (branch + PR) | pr (commit directly) for /pragent resolve
     incremental: true                  # on new pushes, re-review only files changed since the last review (default: true)
     learn_from_feedback: true          # suppress findings the team rejected with 👎 / "false positive" (default: true)
     exclude:                           # glob patterns of files not to review
@@ -30,6 +32,10 @@ CONFIG_FILENAMES = (".pragent.yml", ".pragent.yaml")
 DEFAULT_MIN_SEVERITY = "info"
 DEFAULT_FAIL_ON = "high"
 VALID_FAIL_ON = set(SEVERITY_ORDER) | {"none"}
+DEFAULT_CONFLICT_RESOLUTION = "suggest"
+VALID_CONFLICT_RESOLUTIONS = {"suggest", "detect", "off"}
+DEFAULT_RESOLVE_TARGET = "helper"
+VALID_RESOLVE_TARGETS = {"helper", "pr"}
 
 
 @dataclass(frozen=True)
@@ -39,6 +45,8 @@ class RepoConfig:
     fail_on: str = DEFAULT_FAIL_ON                # Check Run failure threshold (severity or 'none')
     exclude: Tuple[str, ...] = ()
     skip_on_conflict: bool = False
+    conflict_resolution: str = DEFAULT_CONFLICT_RESOLUTION
+    resolve_target: str = DEFAULT_RESOLVE_TARGET
     incremental: bool = True
     learn_from_feedback: bool = True
     warnings: Tuple[str, ...] = field(default=(), compare=False)
@@ -50,6 +58,8 @@ class RepoConfig:
             "fail_on": self.fail_on,
             "exclude": list(self.exclude),
             "skip_on_conflict": self.skip_on_conflict,
+            "conflict_resolution": self.conflict_resolution,
+            "resolve_target": self.resolve_target,
             "incremental": self.incremental,
             "learn_from_feedback": self.learn_from_feedback,
             "warnings": list(self.warnings),
@@ -61,12 +71,16 @@ class RepoConfig:
             return cls()
         agents = d.get("agents")
         raw_fail = str(d.get("fail_on") or DEFAULT_FAIL_ON).strip().lower()
+        raw_cr = str(d.get("conflict_resolution") or DEFAULT_CONFLICT_RESOLUTION).strip().lower()
+        raw_rt = str(d.get("resolve_target") or DEFAULT_RESOLVE_TARGET).strip().lower()
         return cls(
             agents=tuple(agents) if agents is not None else None,
             min_severity=d.get("min_severity") or DEFAULT_MIN_SEVERITY,
             fail_on=raw_fail if raw_fail in VALID_FAIL_ON else DEFAULT_FAIL_ON,
             exclude=tuple(d.get("exclude") or ()),
             skip_on_conflict=bool(d.get("skip_on_conflict", False)),
+            conflict_resolution=raw_cr if raw_cr in VALID_CONFLICT_RESOLUTIONS else DEFAULT_CONFLICT_RESOLUTION,
+            resolve_target=raw_rt if raw_rt in VALID_RESOLVE_TARGETS else DEFAULT_RESOLVE_TARGET,
             incremental=bool(d.get("incremental", True)),
             learn_from_feedback=bool(d.get("learn_from_feedback", True)),
             warnings=tuple(d.get("warnings") or ()),
@@ -149,6 +163,22 @@ def parse_config(text: Optional[str]) -> RepoConfig:
         else:
             warnings.append("`skip_on_conflict` in .pragent.yml must be a boolean; ignored")
 
+    conflict_resolution = DEFAULT_CONFLICT_RESOLUTION
+    if "conflict_resolution" in data:
+        cr = str(data["conflict_resolution"]).strip().lower()
+        if cr in VALID_CONFLICT_RESOLUTIONS:
+            conflict_resolution = cr
+        else:
+            warnings.append(f"invalid conflict_resolution '{cr}' in .pragent.yml ignored")
+
+    resolve_target = DEFAULT_RESOLVE_TARGET
+    if "resolve_target" in data:
+        rt = str(data["resolve_target"]).strip().lower()
+        if rt in VALID_RESOLVE_TARGETS:
+            resolve_target = rt
+        else:
+            warnings.append(f"invalid resolve_target '{rt}' in .pragent.yml ignored")
+
     bool_opts = {"incremental": True, "learn_from_feedback": True}
     for key in list(bool_opts):
         if key in data:
@@ -165,6 +195,8 @@ def parse_config(text: Optional[str]) -> RepoConfig:
         fail_on=fail_on,
         exclude=exclude,
         skip_on_conflict=skip_on_conflict,
+        conflict_resolution=conflict_resolution,
+        resolve_target=resolve_target,
         incremental=bool_opts["incremental"],
         learn_from_feedback=bool_opts["learn_from_feedback"],
         warnings=tuple(warnings),

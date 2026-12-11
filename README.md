@@ -75,15 +75,19 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   min_severity: low                  # hide findings below this level (default: info)
   fail_on: high                      # Check Run failure threshold: critical|high|medium|low|info|none (default: high)
   skip_on_conflict: true             # skip full AI review when PR has merge conflicts (default: false)
+  conflict_resolution: suggest       # suggest | detect | off — 3-way conflict analysis & AI suggestions (default: suggest)
+  resolve_target: helper             # helper (branch + PR) | pr (direct push) for `/pragent resolve` (default: helper)
   incremental: true                  # on synchronize pushes, re-review only changed files (default: true)
   learn_from_feedback: true          # suppress patterns rejected via 👎 / false-positive replies (default: true)
   exclude: ["docs/**", "*.md"]       # glob patterns of files not to review
   ```
   `agents` and `exclude` accept either a YAML list or a single string. Unknown agent names are ignored with a warning; if `agents` lists no known agent at all, the default agents run (so a typo can't silently turn off the review).
-- **Merge conflict detection & handling** —
-  - **Unresolved conflict marker scanner** (`app/findings.py:scan_conflict_markers`): deterministically detects committed Git conflict markers (`<<<<<<<` / `>>>>>>>`), emits a guaranteed `critical` finding (`confidence: 1.0`, `tool_ref: "git-conflict-marker"`), grounds Semgrep static analysis output, and adds a `🚨 Unresolved conflict markers` banner to the summary.
-  - **PR mergeability warning banner** (`app/findings.py:has_merge_conflict`, `app/github_integration.py:_sync_pr_mergeability`, `app/github_integration.py:check_pr_mergeable`): refreshes `mergeable` and `mergeable_state` from GitHub (including when webhook payloads initially report `"mergeable": null, "mergeable_state": "unknown"`) and adds a prominent `⚠️ Merge conflict detected` banner at the top of the review summary when an unmerged PR conflicts with its base branch.
-  - **Optional skip on conflict** (`skip_on_conflict: true` in `.pragent.yml`): short-circuits static analysis and LLM agent calls when an open PR has merge conflicts (`0` LLM calls) and posts a `⏭️ Review skipped` notice until conflicts are resolved. Already-merged PRs (`merged: true`) are never flagged or skipped as conflicted.
+- **Merge conflict detection, analysis & AI resolution** (`app/conflict_resolver.py`, `app/github_integration.py`) —
+  - **Reliable mergeability polling** (`check_pr_mergeable`): retries with cache eviction when GitHub initially returns `mergeable: null` / `mergeable_state: "unknown"` (`MERGEABLE_POLL_ATTEMPTS`, `MERGEABLE_POLL_DELAY_SECONDS`) and adds a `⚠️ Merge conflict detected` banner on conflicting open PRs.
+  - **3-way diff3 conflict detection & committed marker scanner** (`three_way_merge`, `extract_committed_conflicts`, `fetch_conflict_context`, `scan_conflict_markers`): compares merge-base, PR head, and base tip to report exact conflicting files and line hunks (cleanly merging non-overlapping/identical edits) and emits `critical` findings for committed `<<<<<<<` / `>>>>>>>` markers.
+  - **AI conflict resolution suggestions** (`resolve_file_conflicts`): generates structured hunk resolutions with secret-redaction guards, leftover-marker checks, and Python/JSON syntax validation inside the PR review summary (`conflict_resolution: suggest | detect | off`).
+  - **On-demand `/pragent resolve` command** (`issue_comment` webhook): maintainers can comment `/pragent resolve` (helper branch + PR or direct commit via `--direct`, `--branch`, `--dry-run`, or `/pragent conflicts`) to create a lossless 2-parent merge commit via GitHub's Git Data API (requires `Contents: write` and `Pull requests: write` GitHub App permissions).
+  - **Optional skip on conflict** (`skip_on_conflict: true` in `.pragent.yml`): skips LLM review (`0` LLM calls) while still reporting conflicting files/hunks. Already-merged PRs (`merged: true`) are never flagged or skipped.
 - **Partial-review warning** — if a PR is too large (more than 100 files, oversized files, or more than 8 LLM chunks), the summary comment lists exactly which files were not (fully) reviewed.
 - **Strict webhook auth & validation** — every request must carry a valid `X-Hub-Signature-256`; if `GITHUB_WEBHOOK_SECRET` is unset, all requests are rejected (503); invalid signatures return 403 and malformed JSON payloads return 400.
 - **Idempotent on every push** (`synchronize`):
@@ -118,7 +122,8 @@ app/
     tools.py             Ruff / ESLint (JS & TS) / Semgrep / dep_audit runners (normalized cross-platform paths)
     dep_audit.py           Library documentation, OSV/CVE vulnerability, and PHP/Python/JS/Go/Rust auditor
     context.py           Resolves imported files (Python/JS/PHP) and repo dependency manifests for context
-  github_integration.py  PyGithub: cached tokens, review session cache, parallel fetches, check runs, idempotent posting
+  github_integration.py  PyGithub: cached tokens, mergeable polling, 3-way conflict context, Git Data merge commits, check runs
+  conflict_resolver.py   Pure-Python 3-way diff3 merge, committed marker parser, AI conflict resolution, `/pragent resolve` parser
   diff_utils.py          Diff hunk parsing, line mapping, snap-to-diff for inline comments
   findings.py            Path normalization, conflict marker scanner, validation, strict tool-ref verification, severity rules
   feedback.py            Reviewer feedback harvesting (👍/👎, replies), rule aggregation, and non-security suppression

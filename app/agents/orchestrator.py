@@ -21,6 +21,13 @@ from app.agents.context import resolve_related
 from app.agents.dep_audit import MANIFEST_FILENAMES
 from app.agents.registry import AgentSpec, enabled_agents
 from app.agents.tools import TOOLS
+from app.conflict_resolver import (
+    ConflictFile,
+    analyze_and_resolve_conflicts,
+    extract_committed_conflicts,
+    format_conflict_section,
+    three_way_merge,
+)
 from app.database import SessionLocal
 from app.db_service import (
     finding_dicts_for_review, get_last_posted_review, get_pr_code, get_static_results, load_feedback,
@@ -34,8 +41,9 @@ from app.findings import (
     validation_enabled, verify_tool_refs,
 )
 from app.github_integration import (
-    MAX_FILES, check_pr_mergeable, fetch_changed_files_between, fetch_pr_files, fetch_related_files,
-    fetch_repo_config_text, fetch_review_feedback, github_review_session,
+    MAX_FILES, check_pr_mergeable, fetch_changed_files_between, fetch_conflict_context,
+    fetch_pr_files, fetch_related_files, fetch_repo_config_text, fetch_review_feedback,
+    github_review_session,
 )
 from app.repo_config import RepoConfig, parse_config
 from app.schemas import (
@@ -85,6 +93,8 @@ class AgentState(TypedDict, total=False):
     repo_config: dict
     fail_on: str                   # Check Run failure threshold from .pragent.yml (default: 'high')
     skipped_on_conflict: bool      # True when skip_on_conflict short-circuited the LLM review
+    conflict_inputs: List[dict]    # 3-way conflict candidates (ancestor, ours, theirs)
+    conflict_analysis: List[dict]  # serialized ConflictFile results for conflicted files
     coverage_warnings: List[str]   # code that was NOT reviewed (shown prominently)
     config_notes: List[str]        # informational notes about applied config
     # Incremental review (re-review only files changed since the last posted review)
@@ -442,6 +452,16 @@ def _sync_feedback_rules(payload: dict, cfg: RepoConfig) -> List[dict]:
     return build_rules(harvested) if harvested else []
 
 
+def _fetch_conflict_candidates(payload: dict, pr_files: Optional[List[dict]] = None) -> List[dict]:
+    """Safely fetches 3-way conflict candidates from GitHub (returns [] on any failure)."""
+    try:
+        ctx = fetch_conflict_context(payload, pr_files=pr_files)
+        return list((ctx or {}).get("candidates") or [])
+    except Exception as e:
+        logger.warning("Could not fetch 3-way conflict context: %s", e)
+        return []
+
+
 # --------------------------------------------------------------------------- graph nodes
 def fetch_code_node(state: AgentState):
     cfg = RepoConfig.from_dict(state.get("repo_config"))
@@ -456,6 +476,7 @@ def fetch_code_node(state: AgentState):
                 "files": [],
                 "chunks": [],
                 "skipped_on_conflict": True,
+                "conflict_inputs": list(state.get("conflict_inputs") or []),
                 "coverage_warnings": [],
                 "config_notes": config_notes,
             }
@@ -468,6 +489,7 @@ def fetch_code_node(state: AgentState):
             "chunks": chunks,
             "covered_files": covered,
             "feedback_rules": fb_rules,
+            "conflict_inputs": list(state.get("conflict_inputs") or []),
             "related_context": redact_secrets(state.get("related_context") or "")[:MAX_RELATED_CHARS],
             "coverage_warnings": coverage,
             "config_notes": config_notes,
@@ -485,11 +507,13 @@ def fetch_code_node(state: AgentState):
         if has_merge_conflict(pr_data):
             _, config_notes = _apply_repo_config([], cfg)
             config_notes.append("Skipped full review because PR has merge conflicts (`skip_on_conflict: true`).")
+            conflict_inputs = _fetch_conflict_candidates(payload) if cfg.conflict_resolution != "off" else []
             return {
                 "pr_data": pr_data,
                 "files": [],
                 "chunks": [],
                 "skipped_on_conflict": True,
+                "conflict_inputs": conflict_inputs,
                 "coverage_warnings": [],
                 "config_notes": config_notes,
             }
@@ -516,6 +540,11 @@ def fetch_code_node(state: AgentState):
         if cached_files:
             _restore_redacted_lines(cached_files)
             files, config_notes = _apply_repo_config(cached_files, cfg)
+            conflict_inputs = (
+                _fetch_conflict_candidates(payload, pr_files=files)
+                if has_merge_conflict(pr_data) and cfg.conflict_resolution != "off"
+                else []
+            )
             files, carried, inc_state, inc_notes = _incremental_split(files, plan)
             need_related = bool(files and any(a.use_related_context for a in enabled_agents(cfg.agents)))
             related_files = cached_related if need_related else []
@@ -531,6 +560,7 @@ def fetch_code_node(state: AgentState):
                 "incremental": inc_state,
                 "carried_findings": carried,
                 "feedback_rules": feedback_rules,
+                "conflict_inputs": conflict_inputs,
                 "related_context": related_context,
                 "related_files": related_files,
                 "coverage_warnings": coverage + chunk_warnings,
@@ -546,11 +576,13 @@ def fetch_code_node(state: AgentState):
     files, config_notes = _apply_repo_config(files, cfg)
     if cfg.skip_on_conflict and has_merge_conflict(pr_data):
         config_notes.append("Skipped full review because PR has merge conflicts (`skip_on_conflict: true`).")
+        conflict_inputs = _fetch_conflict_candidates(payload, pr_files=files) if cfg.conflict_resolution != "off" else []
         return {
             "pr_data": pr_data,
             "files": [],
             "chunks": [],
             "skipped_on_conflict": True,
+            "conflict_inputs": conflict_inputs,
             "coverage_warnings": [],
             "config_notes": config_notes,
         }
@@ -558,6 +590,13 @@ def fetch_code_node(state: AgentState):
     changed_total = pr_data.get("changed_files") or 0
     if changed_total > MAX_FILES and not coverage:
         coverage.append(f"This PR changes {changed_total} files; only the first {MAX_FILES} were fetched for review.")
+
+    # Capture 3-way conflict candidates before redaction (conflict_resolver redacts before LLM + blocks auto-commit)
+    conflict_inputs = (
+        _fetch_conflict_candidates(payload, pr_files=files)
+        if has_merge_conflict(pr_data) and cfg.conflict_resolution != "off"
+        else []
+    )
 
     # Never persist, log or send secrets from scanned code.
     _redact_files(files)
@@ -607,6 +646,7 @@ def fetch_code_node(state: AgentState):
         "incremental": inc_state,
         "carried_findings": carried,
         "feedback_rules": feedback_rules,
+        "conflict_inputs": conflict_inputs,
         "related_context": related_context,
         "related_files": related_files,
         "coverage_warnings": coverage + chunk_warnings,
@@ -1248,10 +1288,51 @@ def orchestrator_node(state: AgentState):
         for (path, line), items in grouped.items()
     ]
 
-    # 3. summary comment ordered by severity
+    # 3. 3-way conflict analysis & optional AI conflict resolution suggestions
+    pr_data = state.get("pr_data") or (state.get("payload") or {}).get("pull_request") or {}
+    base_ref_name = (pr_data.get("base") or {}).get("ref") or "main"
+    head_ref_name = (pr_data.get("head") or {}).get("ref") or "HEAD"
+    conflict_files: List[ConflictFile] = []
+    if cfg.conflict_resolution != "off" and pr_data.get("merged") is not True:
+        seen_cf = set()
+        for cand in state.get("conflict_inputs") or ():
+            cf = three_way_merge(
+                cand["filename"],
+                cand.get("ancestor"),
+                cand.get("ours"),
+                cand.get("theirs"),
+                ours_label=head_ref_name,
+                theirs_label=base_ref_name,
+            )
+            if cf.is_conflicted:
+                conflict_files.append(cf)
+                seen_cf.add(cf.filename)
+        for pf in files:
+            fn = pf.get("filename")
+            if not fn or fn in seen_cf or pf.get("status") == "removed":
+                continue
+            committed_cf = extract_committed_conflicts(fn, pf.get("content"))
+            if committed_cf:
+                red_lines = set(pf.get("redacted_lines") or ())
+                if red_lines and any(
+                    any(h.ours_start_line <= ln <= h.ours_end_line for ln in red_lines)
+                    for h in committed_cf.hunks
+                ):
+                    committed_cf.has_redacted_secret = True
+                conflict_files.append(committed_cf)
+                seen_cf.add(fn)
+        if conflict_files and cfg.conflict_resolution == "suggest" and not state.get("skipped_on_conflict"):
+            analyze_and_resolve_conflicts(
+                conflict_files,
+                llm_factory=_get_llm,
+                base_ref=base_ref_name,
+                head_ref=head_ref_name,
+                suggest=True,
+            )
+
+    # 4. summary comment ordered by severity
     counts = {s: sum(1 for f in final if f["severity"] == s) for s in SEVERITY_ORDER}
     lines = ["## 🤖 PR Review Summary", ""]
-    pr_data = state.get("pr_data") or (state.get("payload") or {}).get("pull_request") or {}
     if has_merge_conflict(pr_data):
         base_ref = (pr_data.get("base") or {}).get("ref")
         target = f" `{base_ref}`" if base_ref else " the base branch"
@@ -1307,6 +1388,10 @@ def orchestrator_node(state: AgentState):
         lines.append("⚠️ No findings could be produced because the review agents failed (see notes below).")
     else:
         lines.append("✅ No issues found.")
+
+    conflict_section = format_conflict_section(conflict_files, base_ref=base_ref_name, include_command_tip=True)
+    if conflict_section:
+        lines += ["", conflict_section]
 
     notes = [f"- ⚠️ {e}" for e in errors]
     notes += [f"- ℹ️ {n}" for n in config_notes]
@@ -1364,6 +1449,7 @@ def orchestrator_node(state: AgentState):
         "fail_on": cfg.fail_on,
         "reviewed_files": reviewed_files,
         "suppressed_count": len(suppressed),
+        "conflict_analysis": [cf.to_dict() for cf in conflict_files if cf.is_conflicted],
     }
 
 
@@ -1457,6 +1543,7 @@ def run_review_offline(
     repo_config: Optional[RepoConfig] = None,
     pr_data: Optional[dict] = None,
     feedback_rules: Optional[List[dict]] = None,
+    conflict_inputs: Optional[List[dict]] = None,
 ) -> dict:
     """Runs the full multi-agent graph on already-loaded files (evaluation harness).
 
@@ -1479,6 +1566,7 @@ def run_review_offline(
         "findings": [],
         "agent_errors": [],
         "feedback_rules": list(feedback_rules or []),
+        "conflict_inputs": list(conflict_inputs or []),
     }
     if validate is not None:
         state_in["validate"] = validate

@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
-from github import GithubIntegration, Github, GithubException
+from github import GithubIntegration, Github, GithubException, InputGitTreeElement
 
 from app.agents.context import resolve_related, resolve_repo_manifests
 
@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 MAX_FILES = 100
 MAX_FILE_BYTES = 200_000
 MAX_RELATED_FILES = 10
+MAX_CONFLICT_FILES = 20
 FETCH_WORKERS = 6
 
 SKIP_FILENAMES = {
@@ -152,17 +153,67 @@ def _sync_pr_mergeability(payload: dict, pr) -> dict:
     return pr_dict
 
 
-def check_pr_mergeable(payload: dict) -> dict:
-    """Returns `payload['pull_request']` with `mergeable` / `mergeable_state` refreshed from GitHub if missing."""
+def _evict_cached_pr(payload: dict) -> None:
+    cache = _REVIEW_CACHE.get()
+    if cache is not None:
+        cache.pop(
+            (
+                "pr",
+                (payload.get("installation") or {}).get("id"),
+                (payload.get("repository") or {}).get("full_name"),
+                (payload.get("pull_request") or {}).get("number"),
+            ),
+            None,
+        )
+
+
+def _mergeable_poll_attempts() -> int:
+    try:
+        return max(1, int(os.getenv("MERGEABLE_POLL_ATTEMPTS", "4")))
+    except ValueError:
+        return 4
+
+
+def _mergeable_poll_delay() -> float:
+    try:
+        return max(0.0, float(os.getenv("MERGEABLE_POLL_DELAY_SECONDS", "1.5")))
+    except ValueError:
+        return 1.5
+
+
+def check_pr_mergeable(
+    payload: dict,
+    max_attempts: Optional[int] = None,
+    delay_seconds: Optional[float] = None,
+) -> dict:
+    """Returns `payload['pull_request']` with `mergeable` / `mergeable_state` polled until GitHub computes it.
+
+    GitHub computes `mergeable` asynchronously right after a push (`mergeable: None`,
+    `mergeable_state: 'unknown'`). Evicts the cached PR object between retries so PyGithub
+    fetches fresh state. Stops immediately on known state, merged PRs, or API errors.
+    """
     pr_dict = payload.setdefault("pull_request", {})
+    if pr_dict.get("merged") is True:
+        return pr_dict
     if pr_dict.get("mergeable") is not None or _is_known_mergeable_state(pr_dict.get("mergeable_state")):
         return pr_dict
-    try:
-        _, pr = _get_repo_and_pr(payload)
-        return _sync_pr_mergeability(payload, pr)
-    except Exception as e:
-        logger.warning("Could not check PR mergeability: %s", e)
-        return pr_dict
+
+    attempts = _mergeable_poll_attempts() if max_attempts is None else max(1, int(max_attempts))
+    delay = _mergeable_poll_delay() if delay_seconds is None else max(0.0, float(delay_seconds))
+    for attempt in range(attempts):
+        if attempt > 0:
+            if delay > 0:
+                time.sleep(delay)
+            _evict_cached_pr(payload)
+        try:
+            _, pr = _get_repo_and_pr(payload)
+            _sync_pr_mergeability(payload, pr)
+        except Exception as e:
+            logger.warning("Could not check PR mergeability: %s", e)
+            return pr_dict
+        if pr_dict.get("mergeable") is not None or _is_known_mergeable_state(pr_dict.get("mergeable_state")):
+            return pr_dict
+    return pr_dict
 
 
 def fetch_pr_files(payload: dict) -> List[dict]:
@@ -171,6 +222,13 @@ def fetch_pr_files(payload: dict) -> List[dict]:
     if not pr:
         return []
     _sync_pr_mergeability(payload, pr)
+    pr_dict = payload.get("pull_request") or {}
+    if (
+        pr_dict.get("merged") is not True
+        and pr_dict.get("mergeable") is None
+        and not _is_known_mergeable_state(pr_dict.get("mergeable_state"))
+    ):
+        check_pr_mergeable(payload)
     head_sha = payload["pull_request"].get("head", {}).get("sha")
 
     kept = [f for f in pr.get_files()[:MAX_FILES] if not _should_skip(f.filename)]
@@ -302,22 +360,427 @@ def post_pr_comment(payload: dict, comment_body: str):
 def get_head_sha(payload: dict) -> Optional[str]:
     """Current head commit of the PR on GitHub (None if it cannot be determined)."""
     try:
-        cache = _REVIEW_CACHE.get()
-        if cache is not None:
-            cache.pop(
-                (
-                    "pr",
-                    (payload.get("installation") or {}).get("id"),
-                    (payload.get("repository") or {}).get("full_name"),
-                    (payload.get("pull_request") or {}).get("number"),
-                ),
-                None,
-            )
+        _evict_cached_pr(payload)
         _, pr = _get_repo_and_pr(payload)
         return pr.head.sha if pr else None
     except Exception as e:
         logger.warning("Could not read current PR head: %s", e)
         return None
+
+
+# --------------------------------------------------------------------------- conflict resolution GitHub helpers
+def fetch_pull_request_payload(payload: dict) -> dict:
+    """Enriches a minimal payload (e.g. from `issue_comment`) with live PR metadata from GitHub."""
+    _evict_cached_pr(payload)
+    _, pr = _get_repo_and_pr(payload)
+    if not pr:
+        return payload.setdefault("pull_request", {})
+    head = getattr(pr, "head", None)
+    base = getattr(pr, "base", None)
+    head_repo = getattr(head, "repo", None)
+    base_repo = getattr(base, "repo", None)
+    user = getattr(pr, "user", None)
+    pr_dict = payload.setdefault("pull_request", {})
+    pr_dict.update({
+        "number": getattr(pr, "number", pr_dict.get("number")),
+        "title": getattr(pr, "title", pr_dict.get("title")),
+        "state": getattr(pr, "state", pr_dict.get("state")),
+        "merged": bool(getattr(pr, "merged", False)),
+        "html_url": getattr(pr, "html_url", pr_dict.get("html_url")),
+        "mergeable": getattr(pr, "mergeable", None),
+        "mergeable_state": getattr(pr, "mergeable_state", None),
+        "user": {"login": getattr(user, "login", None)} if user else pr_dict.get("user") or {},
+        "head": {
+            "sha": getattr(head, "sha", None),
+            "ref": getattr(head, "ref", None),
+            "repo": {"full_name": getattr(head_repo, "full_name", None)} if head_repo else None,
+        },
+        "base": {
+            "sha": getattr(base, "sha", None),
+            "ref": getattr(base, "ref", None),
+            "repo": {"full_name": getattr(base_repo, "full_name", None)} if base_repo else None,
+        },
+    })
+    check_pr_mergeable(payload)
+    return pr_dict
+
+
+def check_commenter_write_access(
+    payload: dict,
+    username: Optional[str],
+    author_association: Optional[str] = None,
+) -> bool:
+    """True if `username` has write/maintain/admin access on the repository."""
+    if (author_association or "").upper() in ("OWNER", "MEMBER", "COLLABORATOR"):
+        return True
+    if not username:
+        return False
+    try:
+        repo, _ = _get_repo_and_pr(payload)
+        if not repo:
+            return False
+        perm = (repo.get_collaborator_permission(username) or "").lower()
+        return perm in ("admin", "maintain", "write")
+    except Exception as e:
+        logger.warning("Could not verify collaborator permission for %s: %s", username, e)
+        return False
+
+
+def fetch_conflict_context(payload: dict, pr_files: Optional[List[dict]] = None) -> Optional[dict]:
+    """Fetches 3-way conflict inputs (merge-base, PR head, base tip) for files touched on both sides.
+
+    Also records `base_only_changes` so a 2-parent merge commit built via GitHub's Git Data API
+    preserves every change made on the base branch since the merge-base.
+    """
+    repo, pr = _get_repo_and_pr(payload)
+    if not repo or not pr:
+        return None
+
+    pr_dict = payload.get("pull_request") or {}
+    head_info = pr_dict.get("head") or {}
+    base_info = pr_dict.get("base") or {}
+    head_sha = head_info.get("sha") or getattr(getattr(pr, "head", None), "sha", None)
+    head_ref = head_info.get("ref") or getattr(getattr(pr, "head", None), "ref", None)
+    base_ref = base_info.get("ref") or getattr(getattr(pr, "base", None), "ref", None) or getattr(repo, "default_branch", "main")
+    base_sha = base_info.get("sha") or getattr(getattr(pr, "base", None), "sha", None)
+
+    # Prefer the live tip of the base branch (webhook base.sha can lag behind new commits on base)
+    try:
+        branch_obj = repo.get_branch(base_ref)
+        if getattr(getattr(branch_obj, "commit", None), "sha", None):
+            base_sha = branch_obj.commit.sha
+    except Exception as e:
+        logger.warning("Could not fetch live tip of base branch %s; using PR base SHA: %s", base_ref, e)
+
+    if not head_sha or not base_sha:
+        return None
+
+    repo_full = (payload.get("repository") or {}).get("full_name") or getattr(repo, "full_name", "")
+    head_repo_full = (
+        (head_info.get("repo") or {}).get("full_name")
+        or getattr(getattr(getattr(pr, "head", None), "repo", None), "full_name", None)
+        or repo_full
+    )
+    is_fork = bool(head_repo_full and repo_full and head_repo_full.lower() != repo_full.lower())
+
+    try:
+        cmp_base_head = repo.compare(base_sha, head_sha)
+    except Exception as e:
+        logger.warning("Could not compare %s...%s for conflict context: %s", base_sha[:7], head_sha[:7], e)
+        return None
+
+    mb_commit = getattr(cmp_base_head, "merge_base_commit", None)
+    merge_base_sha = getattr(mb_commit, "sha", None)
+    if not merge_base_sha or merge_base_sha == base_sha:
+        # Base branch has not moved ahead of the PR's merge-base: no branch divergence conflict
+        return {
+            "base_ref": base_ref,
+            "head_ref": head_ref,
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "merge_base_sha": merge_base_sha or base_sha,
+            "is_fork": is_fork,
+            "base_compare_truncated": False,
+            "base_only_changes": [],
+            "candidates": [],
+        }
+
+    # Files changed on base branch since merge-base
+    base_files: Dict[str, dict] = {}
+    base_truncated = False
+    try:
+        cmp_mb_base = repo.compare(merge_base_sha, base_sha)
+        raw_base_files = list(getattr(cmp_mb_base, "files", None) or ())
+        if len(raw_base_files) >= MAX_COMPARE_FILES:
+            base_truncated = True
+        for f in raw_base_files:
+            base_files[f.filename] = {
+                "filename": f.filename,
+                "status": getattr(f, "status", "modified"),
+                "previous_filename": getattr(f, "previous_filename", None),
+            }
+    except Exception as e:
+        logger.warning("Could not compare merge-base %s...%s: %s", merge_base_sha[:7], base_sha[:7], e)
+        return None
+
+    # Files changed on PR head since merge-base (use `pr_files` as content cache, compare API for complete file list)
+    head_files: Dict[str, dict] = {}
+    cached_head_content: Dict[str, Optional[str]] = {
+        pf["filename"]: pf["content"]
+        for pf in (pr_files or ())
+        if pf.get("filename") and pf.get("content") is not None
+    }
+    try:
+        cmp_mb_head = repo.compare(merge_base_sha, head_sha)
+        for f in (getattr(cmp_mb_head, "files", None) or ()):
+            head_files[f.filename] = {
+                "filename": f.filename,
+                "status": getattr(f, "status", "modified"),
+                "previous_filename": getattr(f, "previous_filename", None),
+            }
+    except Exception as e:
+        if pr_files:
+            for pf in pr_files:
+                fn = pf.get("filename")
+                if fn:
+                    head_files[fn] = {"filename": fn, "status": pf.get("status", "modified")}
+        else:
+            logger.warning("Could not compare merge-base %s...%s: %s", merge_base_sha[:7], head_sha[:7], e)
+            return None
+
+    # Candidate conflicting files: touched on BOTH base and head
+    head_touched = set(head_files.keys()) | {
+        v["previous_filename"] for v in head_files.values() if v.get("previous_filename")
+    }
+    base_touched = set(base_files.keys()) | {
+        v["previous_filename"] for v in base_files.values() if v.get("previous_filename")
+    }
+    all_overlap = head_touched & base_touched
+    skipped_overlap = sorted(p for p in all_overlap if _should_skip(p))
+    reviewable_overlap = sorted(p for p in all_overlap if not _should_skip(p))
+    truncated_overlap = len(reviewable_overlap) > MAX_CONFLICT_FILES
+    overlap = reviewable_overlap[:MAX_CONFLICT_FILES]
+
+    base_only_changes = [
+        info for fn, info in base_files.items()
+        if fn not in all_overlap and info.get("previous_filename") not in all_overlap
+    ]
+
+    if not overlap:
+        return {
+            "base_ref": base_ref,
+            "head_ref": head_ref,
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "merge_base_sha": merge_base_sha,
+            "is_fork": is_fork,
+            "base_compare_truncated": base_truncated,
+            "skipped_overlap": skipped_overlap,
+            "truncated_overlap": truncated_overlap,
+            "base_only_changes": base_only_changes,
+            "candidates": [],
+        }
+
+    # Fetch ancestor, missing head, and base blobs concurrently
+    ancestor_paths = [p for p in overlap if (base_files.get(p, {}).get("status") != "added" or head_files.get(p, {}).get("status") != "added")]
+    ours_paths = [p for p in overlap if p not in cached_head_content and head_files.get(p, {}).get("status") != "removed"]
+    theirs_paths = [p for p in overlap if base_files.get(p, {}).get("status") != "removed"]
+
+    ancestor_map = _read_many(repo, ancestor_paths, merge_base_sha)
+    ours_map = dict(cached_head_content)
+    ours_map.update(_read_many(repo, ours_paths, head_sha))
+    theirs_map = _read_many(repo, theirs_paths, base_sha)
+
+    candidates = [
+        {
+            "filename": p,
+            "ancestor": ancestor_map.get(p),
+            "ours": None if head_files.get(p, {}).get("status") == "removed" else ours_map.get(p),
+            "theirs": None if base_files.get(p, {}).get("status") == "removed" else theirs_map.get(p),
+        }
+        for p in overlap
+    ]
+    return {
+        "base_ref": base_ref,
+        "head_ref": head_ref,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "merge_base_sha": merge_base_sha,
+        "is_fork": is_fork,
+        "base_compare_truncated": base_truncated,
+        "skipped_overlap": skipped_overlap,
+        "truncated_overlap": truncated_overlap,
+        "base_only_changes": base_only_changes,
+        "candidates": candidates,
+    }
+
+
+def _create_or_update_helper_pr(
+    repo,
+    helper_branch: str,
+    head_ref: str,
+    new_commit_sha: str,
+    pr_number: int,
+    base_ref: str,
+    resolved_paths: List[str],
+    fallback_reason: Optional[str] = None,
+) -> dict:
+    ref_name = f"heads/{helper_branch}"
+    try:
+        ref = repo.get_git_ref(ref_name)
+        ref.edit(new_commit_sha, force=True)
+    except GithubException as e:
+        if e.status != 404:
+            raise
+        repo.create_git_ref(ref=f"refs/{ref_name}", sha=new_commit_sha)
+
+    # Reuse an existing open resolution PR if one exists, else open a new one targeting `head_ref`
+    repo_owner = repo.full_name.split("/", 1)[0] if "/" in getattr(repo, "full_name", "") else ""
+    existing_url = None
+    try:
+        pulls = list(repo.get_pulls(state="open", head=f"{repo_owner}:{helper_branch}", base=head_ref))
+        if pulls:
+            existing_url = getattr(pulls[0], "html_url", None)
+    except Exception:
+        existing_url = None
+
+    if not existing_url:
+        file_list = "\n".join(f"- `{p}`" for p in resolved_paths)
+        body = (
+            f"Automated merge conflict resolution for PR #{pr_number} against `{base_ref}`.\n\n"
+            f"### Resolved files\n{file_list}\n\n"
+            f"Merge this PR into `{head_ref}` to update PR #{pr_number}."
+        )
+        new_pr = repo.create_pull(
+            title=f"Resolve merge conflicts for PR #{pr_number} ({base_ref} -> {head_ref})",
+            body=body,
+            head=helper_branch,
+            base=head_ref,
+        )
+        existing_url = getattr(new_pr, "html_url", None)
+
+    result = {
+        "status": "pr_created",
+        "commit_sha": new_commit_sha,
+        "branch": helper_branch,
+        "resolution_pr_url": existing_url,
+    }
+    if fallback_reason:
+        result["fallback_reason"] = fallback_reason
+    return result
+
+
+def commit_conflict_resolution(
+    payload: dict,
+    conflict_context: Optional[dict],
+    resolved_files: Dict[str, str],
+    clean_merged_files: Optional[Dict[str, Optional[str]]] = None,
+    target: str = "helper",
+    pr_number: Optional[int] = None,
+    is_merge_commit: bool = True,
+) -> dict:
+    """Commits conflict resolutions via GitHub's Git Data API (2-parent merge commit or 1-parent fix).
+
+    - `target='pr'`: updates `heads/{head_ref}` directly (with optimistic head SHA check).
+      Automatically falls back to a helper branch PR on branch-protection errors.
+    - `target='helper'`: creates/updates branch `pr-agent/resolve-pr-{pr_number}` and opens a PR
+      targeting `head_ref`.
+    """
+    repo, pr = _get_repo_and_pr(payload)
+    if not repo or not pr:
+        return {"status": "error", "message": "Could not access repository on GitHub."}
+
+    ctx = conflict_context or {}
+    pr_dict = payload.get("pull_request") or {}
+    pr_num = pr_number or pr_dict.get("number") or getattr(pr, "number", 0)
+    head_sha = ctx.get("head_sha") or (pr_dict.get("head") or {}).get("sha")
+    head_ref = ctx.get("head_ref") or (pr_dict.get("head") or {}).get("ref")
+    base_sha = ctx.get("base_sha") or (pr_dict.get("base") or {}).get("sha")
+    base_ref = ctx.get("base_ref") or (pr_dict.get("base") or {}).get("ref") or "main"
+    is_fork = bool(ctx.get("is_fork"))
+
+    if not head_sha or not head_ref:
+        return {"status": "error", "message": "Missing PR head branch or commit SHA."}
+    if is_merge_commit and ctx.get("base_compare_truncated"):
+        return {
+            "status": "blocked",
+            "message": "Base branch has >= 300 changed files since merge-base; refusing to synthesize a partial merge commit.",
+        }
+    if is_merge_commit and ctx.get("skipped_overlap"):
+        skipped_list = ", ".join(f"`{p}`" for p in ctx["skipped_overlap"][:5])
+        return {
+            "status": "blocked",
+            "message": f"Conflicting binary/lockfile(s) also changed on both branches ({skipped_list}); manual merge is required.",
+        }
+    if is_merge_commit and ctx.get("truncated_overlap"):
+        return {
+            "status": "blocked",
+            "message": f"More than {MAX_CONFLICT_FILES} overlapping files changed on both branches; manual merge is required.",
+        }
+    if is_fork:
+        return {
+            "status": "blocked",
+            "message": "This PR originates from a fork repository; push access to fork branches is unavailable. Use the suggested resolutions below manually.",
+        }
+
+    head_commit = repo.get_git_commit(head_sha)
+    tree_elements: List[InputGitTreeElement] = []
+    written_paths = set()
+
+    if is_merge_commit and base_sha:
+        base_only = ctx.get("base_only_changes") or []
+        base_tree_map: Dict[str, Tuple[str, str]] = {}
+        if base_only:
+            base_tree = repo.get_git_tree(base_sha, recursive=True)
+            for entry in getattr(base_tree, "tree", None) or ():
+                if getattr(entry, "type", None) == "blob":
+                    base_tree_map[entry.path] = (entry.sha, getattr(entry, "mode", "100644") or "100644")
+        for change in base_only:
+            fn = change["filename"]
+            status = change.get("status")
+            prev = change.get("previous_filename")
+            if status == "removed":
+                tree_elements.append(InputGitTreeElement(path=fn, mode="100644", type="blob", sha=None))
+                written_paths.add(fn)
+            else:
+                if status == "renamed" and prev and prev not in written_paths:
+                    tree_elements.append(InputGitTreeElement(path=prev, mode="100644", type="blob", sha=None))
+                    written_paths.add(prev)
+                if fn in base_tree_map:
+                    blob_sha, mode = base_tree_map[fn]
+                    tree_elements.append(InputGitTreeElement(path=fn, mode=mode, type="blob", sha=blob_sha))
+                    written_paths.add(fn)
+
+        for fn, content in (clean_merged_files or {}).items():
+            if content is None:
+                tree_elements.append(InputGitTreeElement(path=fn, mode="100644", type="blob", sha=None))
+            else:
+                tree_elements.append(InputGitTreeElement(path=fn, mode="100644", type="blob", content=content))
+            written_paths.add(fn)
+
+    for fn, content in resolved_files.items():
+        tree_elements.append(InputGitTreeElement(path=fn, mode="100644", type="blob", content=content))
+        written_paths.add(fn)
+
+    if not tree_elements:
+        return {"status": "error", "message": "No file changes were generated to commit."}
+
+    new_tree = repo.create_git_tree(tree_elements, base_tree=head_commit.tree)
+    parents = [head_commit]
+    if is_merge_commit and base_sha:
+        base_commit = repo.get_git_commit(base_sha)
+        parents.append(base_commit)
+        commit_msg = f"Merge branch '{base_ref}' into {head_ref} (conflicts resolved by PR Agent)"
+    else:
+        commit_msg = f"Resolve committed merge conflict markers in PR #{pr_num} (PR Agent)"
+
+    new_commit = repo.create_git_commit(message=commit_msg, tree=new_tree, parents=parents)
+    helper_branch = f"pr-agent/resolve-pr-{pr_num}"
+    resolved_paths = sorted(resolved_files.keys())
+
+    if target == "pr":
+        try:
+            ref = repo.get_git_ref(f"heads/{head_ref}")
+            current_sha = getattr(getattr(ref, "object", None), "sha", None)
+            if current_sha and current_sha != head_sha:
+                return {
+                    "status": "error",
+                    "message": f"Branch `{head_ref}` moved on ({head_sha[:7]} -> {current_sha[:7]}); please re-run `/pragent resolve`.",
+                }
+            ref.edit(new_commit.sha)
+            return {"status": "committed", "commit_sha": new_commit.sha, "branch": head_ref}
+        except GithubException as e:
+            if e.status in (403, 422):
+                logger.warning("Direct push to %s rejected (%s); falling back to helper PR.", head_ref, e.status)
+                return _create_or_update_helper_pr(
+                    repo, helper_branch, head_ref, new_commit.sha, pr_num, base_ref, resolved_paths,
+                    fallback_reason=f"Direct push to `{head_ref}` was blocked (HTTP {e.status}); opened a helper resolution PR instead.",
+                )
+            raise
+
+    return _create_or_update_helper_pr(
+        repo, helper_branch, head_ref, new_commit.sha, pr_num, base_ref, resolved_paths,
+    )
 
 
 # --------------------------------------------------------------------------- idempotent posting
