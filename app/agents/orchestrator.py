@@ -22,16 +22,20 @@ from app.agents.dep_audit import MANIFEST_FILENAMES
 from app.agents.registry import AgentSpec, enabled_agents
 from app.agents.tools import TOOLS
 from app.database import SessionLocal
-from app.db_service import get_pr_code, get_static_results, save_pr_code, save_static_results
+from app.db_service import (
+    finding_dicts_for_review, get_last_posted_review, get_pr_code, get_static_results, load_feedback,
+    reviewed_files_of, save_feedback, save_pr_code, save_static_results,
+)
 from app.diff_utils import valid_right_lines, snap_line
+from app.feedback import apply_feedback, build_rules, learning_enabled, meta_marker, prompt_examples
 from app.findings import (
     apply_severity_rules, confidence_of, has_merge_conflict, has_tool_evidence,
     norm_category, rank_key, scan_conflict_markers, validate_findings,
     validation_enabled, verify_tool_refs,
 )
 from app.github_integration import (
-    MAX_FILES, check_pr_mergeable, fetch_pr_files, fetch_related_files, fetch_repo_config_text,
-    github_review_session,
+    MAX_FILES, check_pr_mergeable, fetch_changed_files_between, fetch_pr_files, fetch_related_files,
+    fetch_repo_config_text, fetch_review_feedback, github_review_session,
 )
 from app.repo_config import RepoConfig, parse_config
 from app.schemas import (
@@ -83,6 +87,14 @@ class AgentState(TypedDict, total=False):
     skipped_on_conflict: bool      # True when skip_on_conflict short-circuited the LLM review
     coverage_warnings: List[str]   # code that was NOT reviewed (shown prominently)
     config_notes: List[str]        # informational notes about applied config
+    # Incremental review (re-review only files changed since the last posted review)
+    covered_files: List[str]       # files fully reviewed in this run (not truncated / cut by MAX_CHUNKS)
+    incremental: dict              # {"base_sha", "reviewed": [...], "skipped": [...]} when incremental
+    carried_findings: List[dict]   # earlier findings on files skipped as unchanged
+    # Learning from reviewer feedback (reactions / replies on inline comments)
+    feedback_rules: List[dict]
+    reviewed_files: Optional[List[str]]
+    suppressed_count: int
 
 
 # --------------------------------------------------------------------------- usage tracking
@@ -230,6 +242,12 @@ def _build_chunks(files: List[dict]) -> Tuple[List[str], List[str]]:
     Returns (chunks, warnings). `warnings` lists code that was cut (oversized files, chunks over
     MAX_CHUNKS) so the summary comment can say the review is partial instead of failing silently.
     """
+    chunks, warnings, _ = _chunk_plan(files)
+    return chunks, warnings
+
+
+def _chunk_plan(files: List[dict]) -> Tuple[List[str], List[str], List[str]]:
+    """Like `_build_chunks`, plus the names of files that are reviewed completely (`covered`)."""
     chunks: List[str] = []
     chunk_files: List[List[str]] = []
     current: List[str] = []
@@ -253,6 +271,8 @@ def _build_chunks(files: List[dict]) -> Tuple[List[str], List[str]]:
         chunk_files.append(current_files)
 
     warnings: List[str] = []
+    all_truncated = set(truncated)
+    covered = [n for names in chunk_files[:MAX_CHUNKS] for n in names if n not in all_truncated]
     if len(chunks) > MAX_CHUNKS:
         skipped = [n for names in chunk_files[MAX_CHUNKS:] for n in names]
         logger.warning("PR too large: reviewing first %d of %d chunks (%d files skipped).",
@@ -267,7 +287,7 @@ def _build_chunks(files: List[dict]) -> Tuple[List[str], List[str]]:
             f"Only the first ~{CHUNK_CHARS // 1000}k characters of these large files were reviewed: "
             f"{_name_list(truncated)}."
         )
-    return chunks, warnings
+    return chunks, warnings, covered
 
 
 def _apply_repo_config(files: List[dict], cfg: RepoConfig) -> Tuple[List[dict], List[str]]:
@@ -325,6 +345,103 @@ def _format_related_context(related_files: List[dict]) -> str:
     return "\n\n".join(blocks)[:MAX_RELATED_CHARS]
 
 
+# --------------------------------------------------------------------------- incremental review
+def incremental_enabled(cfg: RepoConfig) -> bool:
+    return cfg.incremental and os.getenv("INCREMENTAL_REVIEW", "true").lower() in ("1", "true", "yes")
+
+
+def _plan_incremental(payload: dict, cfg: RepoConfig) -> Optional[dict]:
+    """Decides whether a push can be reviewed incrementally (None = full review).
+
+    Only `synchronize` pushes on top of a previously posted review whose covered files are known
+    qualify; force-pushes, rebases and any error fall back to a full review.
+    """
+    if not SessionLocal or not incremental_enabled(cfg) or payload.get("action") != "synchronize":
+        return None
+    pr_data = payload.get("pull_request") or {}
+    repo_name = (payload.get("repository") or {}).get("full_name")
+    pr_number = pr_data.get("number")
+    head_sha = (pr_data.get("head") or {}).get("sha")
+    if not repo_name or pr_number is None or not head_sha:
+        return None
+    db = SessionLocal()
+    try:
+        prev = get_last_posted_review(db, repo_name, pr_number, exclude_sha=head_sha)
+        covered = reviewed_files_of(prev)
+        if prev is None or not prev.commit_sha or covered is None:
+            return None
+        base_sha = prev.commit_sha
+        prior = finding_dicts_for_review(db, prev.id)
+    except Exception as e:
+        db.rollback()
+        logger.warning("Could not load the previous review; doing a full review: %s", e)
+        return None
+    finally:
+        db.close()
+    changed = fetch_changed_files_between(payload, base_sha, head_sha)
+    if changed is None:
+        return None
+    return {"base_sha": base_sha, "changed": set(changed), "covered": set(covered), "prior_findings": prior}
+
+
+def _incremental_split(files: List[dict], plan: Optional[dict]) -> Tuple[List[dict], List[dict], Optional[dict], List[str]]:
+    """Returns `(files_to_review, carried_findings, incremental_state, notes)`.
+
+    A file is skipped only if it did not change since the last review AND that review covered it
+    completely; earlier findings on skipped files are carried over unchanged.
+    """
+    if not plan:
+        return files, [], None, []
+    to_review, skipped = [], []
+    for f in files:
+        fn = f["filename"]
+        (to_review if fn in plan["changed"] or fn not in plan["covered"] else skipped).append(f)
+    if not skipped:
+        return files, [], None, []
+    skipped_names = [f["filename"] for f in skipped]
+    skipped_set = set(skipped_names)
+    carried = [dict(p, carried_over=True) for p in plan["prior_findings"] if p.get("file") in skipped_set]
+    base = plan["base_sha"]
+    note = (
+        f"🔁 Incremental review: re-reviewed {len(to_review)} file(s) changed since `{base[:7]}`; "
+        f"{len(skipped)} unchanged file(s) were not re-reviewed ({len(carried)} earlier finding(s) carried over)."
+    )
+    logger.info("Incremental review since %s: %d to review, %d skipped, %d carried findings.",
+                base[:7], len(to_review), len(skipped), len(carried))
+    state = {"base_sha": base, "reviewed": [f["filename"] for f in to_review], "skipped": skipped_names}
+    return to_review, carried, state, [note]
+
+
+def _sync_feedback_rules(payload: dict, cfg: RepoConfig) -> List[dict]:
+    """Harvests reactions/replies on this PR's bot comments and loads aggregated repo feedback rules."""
+    if not (cfg.learn_from_feedback and learning_enabled()):
+        return []
+    repo_name = (payload.get("repository") or {}).get("full_name")
+    if not repo_name:
+        return []
+    harvested: List[dict] = []
+    if payload.get("action") != "opened":
+        try:
+            harvested = fetch_review_feedback(payload)
+        except Exception as e:
+            logger.warning("Could not harvest review feedback: %s", e)
+    if SessionLocal:
+        db = SessionLocal()
+        try:
+            if harvested:
+                saved = save_feedback(db, repo_name, harvested)
+                if saved:
+                    logger.info("Recorded %d feedback update(s) for %s.", saved, repo_name)
+            rows = load_feedback(db, repo_name)
+            return build_rules(rows)
+        except Exception as e:
+            db.rollback()
+            logger.warning("Could not load repository feedback rules: %s", e)
+        finally:
+            db.close()
+    return build_rules(harvested) if harvested else []
+
+
 # --------------------------------------------------------------------------- graph nodes
 def fetch_code_node(state: AgentState):
     cfg = RepoConfig.from_dict(state.get("repo_config"))
@@ -343,11 +460,14 @@ def fetch_code_node(state: AgentState):
                 "config_notes": config_notes,
             }
         _redact_files(files)
-        chunks, coverage = _build_chunks(files)
+        chunks, coverage, covered = _chunk_plan(files)
+        fb_rules = list(state.get("feedback_rules") or []) if (cfg.learn_from_feedback and learning_enabled()) else []
         return {
             "pr_data": pr_data,
             "files": files,
             "chunks": chunks,
+            "covered_files": covered,
+            "feedback_rules": fb_rules,
             "related_context": redact_secrets(state.get("related_context") or "")[:MAX_RELATED_CHARS],
             "coverage_warnings": coverage,
             "config_notes": config_notes,
@@ -379,6 +499,9 @@ def fetch_code_node(state: AgentState):
     if changed_total > MAX_FILES:
         coverage.append(f"This PR changes {changed_total} files; only the first {MAX_FILES} were fetched for review.")
 
+    plan = _plan_incremental(payload, cfg)
+    feedback_rules = _sync_feedback_rules(payload, cfg)
+
     # Reuse cached PR files and surrounding context from PostgreSQL on job retry for the same commit
     if SessionLocal and repo_name and pr_number is not None and commit_sha:
         db = SessionLocal()
@@ -393,20 +516,25 @@ def fetch_code_node(state: AgentState):
         if cached_files:
             _restore_redacted_lines(cached_files)
             files, config_notes = _apply_repo_config(cached_files, cfg)
+            files, carried, inc_state, inc_notes = _incremental_split(files, plan)
             need_related = bool(files and any(a.use_related_context for a in enabled_agents(cfg.agents)))
             related_files = cached_related if need_related else []
             related_context = _format_related_context(related_files) if need_related else ""
-            chunks, chunk_warnings = _build_chunks(files)
+            chunks, chunk_warnings, covered = _chunk_plan(files)
             logger.info("Loaded %d cached PR files and %d related files from PostgreSQL.",
                         len(files), len(related_files))
             return {
                 "pr_data": pr_data,
                 "files": files,
                 "chunks": chunks,
+                "covered_files": covered,
+                "incremental": inc_state,
+                "carried_findings": carried,
+                "feedback_rules": feedback_rules,
                 "related_context": related_context,
                 "related_files": related_files,
                 "coverage_warnings": coverage + chunk_warnings,
-                "config_notes": config_notes,
+                "config_notes": config_notes + inc_notes,
             }
 
     try:
@@ -433,6 +561,8 @@ def fetch_code_node(state: AgentState):
 
     # Never persist, log or send secrets from scanned code.
     _redact_files(files)
+    all_files = files
+    files, carried, inc_state, inc_notes = _incremental_split(files, plan)
 
     # Surrounding file context (imported files and repo dependency manifests not part of the PR)
     related_context = ""
@@ -449,33 +579,38 @@ def fetch_code_node(state: AgentState):
         except Exception as e:
             logger.warning("Could not load related files: %s", e)
 
-    # Store code base info (changed files + related context files) in PostgreSQL
-    if SessionLocal and files:
+    # Store code base info (changed files + related context files) in PostgreSQL. All PR files are
+    # stored (not only the incremental subset) so the dashboard and job retries see the whole PR.
+    if SessionLocal and all_files:
         db = SessionLocal()
         try:
             save_pr_code(
-                db, repo_name, pr_number, commit_sha, files,
+                db, repo_name, pr_number, commit_sha, all_files,
                 title=pr_data.get("title"),
                 author=pr_data.get("user", {}).get("login"),
                 pr_url=pr_data.get("html_url"),
                 related_files=related_files,
             )
-            logger.info("Stored %d PR files and %d context files in database.", len(files), len(related_files))
+            logger.info("Stored %d PR files and %d context files in database.", len(all_files), len(related_files))
         except Exception as e:
             db.rollback()
             logger.error("Database error storing code: %s", e)
         finally:
             db.close()
 
-    chunks, chunk_warnings = _build_chunks(files)
+    chunks, chunk_warnings, covered = _chunk_plan(files)
     return {
         "pr_data": pr_data,
         "files": files,
         "chunks": chunks,
+        "covered_files": covered,
+        "incremental": inc_state,
+        "carried_findings": carried,
+        "feedback_rules": feedback_rules,
         "related_context": related_context,
         "related_files": related_files,
         "coverage_warnings": coverage + chunk_warnings,
-        "config_notes": config_notes,
+        "config_notes": config_notes + inc_notes,
     }
 
 
@@ -771,6 +906,15 @@ def _agent_messages(spec: AgentSpec, state: AgentState, chunk: str) -> List[Tupl
                 "## Surrounding files (context only, not part of the PR)\n"
                 + _wrap_untrusted("related_context", rel_text, nonce)
             )
+    fb_examples = prompt_examples(state.get("feedback_rules") or [])
+    if fb_examples:
+        sections.append(
+            "## Previously rejected findings in this repository\n"
+            "Reviewers in this repository previously rejected these patterns as false positives or noise. "
+            "Avoid reporting the same low-value patterns unless there is clear evidence of a real defect "
+            "(never skip genuine security vulnerabilities or critical bugs):\n"
+            + _wrap_untrusted("repo_feedback", fb_examples, nonce)
+        )
     return [("system", system_msg), ("human", "\n\n".join(sections))]
 
 
@@ -934,7 +1078,10 @@ def _inline_body(items: List[dict]) -> str:
         if meta:
             lines += ["", "_" + " · ".join(meta) + "_"]
         parts.append("\n".join(lines))
-    return "\n\n---\n\n".join(parts)
+    body = "\n\n---\n\n".join(parts)
+    if items:
+        body += "\n\n" + meta_marker(items)
+    return body
 
 
 def _fingerprint(path: str, line: int, file_info: Optional[dict], message: str = "") -> str:
@@ -1056,7 +1203,9 @@ def orchestrator_node(state: AgentState):
             prev = f.get("resolution_note")
             f["resolution_note"] = f"{prev}; needs human review" if prev else "needs human review"
 
-    final = sorted(apply_severity_rules(merged, state.get("static_results")), key=_sev_key)
+    new_final = apply_severity_rules(merged, state.get("static_results"))
+    carried = [dict(f) for f in (state.get("carried_findings") or [])]
+    final = sorted(new_final + carried, key=_sev_key)
 
     # per-repo minimum severity (.pragent.yml `min_severity`)
     cfg = RepoConfig.from_dict(state.get("repo_config"))
@@ -1066,13 +1215,23 @@ def orchestrator_node(state: AgentState):
         final = [f for f in final if cfg.keeps_severity(f["severity"])]
         config_notes.append(f"Hid {len(hidden)} finding(s) below `min_severity: {cfg.min_severity}`.")
 
+    # per-repo learned feedback suppressions (never suppresses critical / security)
+    suppressed: List[dict] = []
+    feedback_rules = state.get("feedback_rules") or []
+    if cfg.learn_from_feedback and learning_enabled() and feedback_rules:
+        final, suppressed = apply_feedback(final, feedback_rules)
+        if suppressed:
+            config_notes.append(
+                f"Suppressed {len(suppressed)} finding(s) matching patterns previously rejected by reviewers in this repository."
+            )
+
     # 2. anchor findings to diff lines for inline comments (capped at MAX_INLINE_COMMENTS)
     valid_cache = {name: valid_right_lines(f.get("patch")) for name, f in changed.items()}
     grouped: Dict[tuple, List[dict]] = {}
     inline_overflow = 0
     for f in final:
         f["inline_line"] = None
-        if f["file"] in changed:
+        if not f.get("carried_over") and f["file"] in changed:
             snapped = snap_line(f.get("line"), valid_cache[f["file"]])
             if snapped is not None:
                 loc_key = (f["file"], snapped)
@@ -1112,6 +1271,13 @@ def orchestrator_node(state: AgentState):
         lines += ["> ⚠️ **Partial review** - some code was not reviewed:"]
         lines += [f"> - {w}" for w in coverage]
         lines.append("")
+    inc = state.get("incremental")
+    if inc:
+        lines += [
+            f"> 🔁 **Incremental review** - Reviewed {len(inc.get('reviewed') or ())} file(s) changed since "
+            f"`{(inc.get('base_sha') or '')[:7]}` ({len(inc.get('skipped') or ())} unchanged file(s) carried over).",
+            "",
+        ]
     if overall:
         lines += [overall, ""]
     if final:
@@ -1133,6 +1299,8 @@ def orchestrator_node(state: AgentState):
             "⏭️ **Review skipped (`skip_on_conflict: true`):** Full AI review was skipped because this "
             "pull request has merge conflicts. Resolve the conflicts and push again to trigger a full review."
         )
+    elif not files and inc:
+        lines.append(f"✅ No issues found (no reviewable files changed since `{(inc.get('base_sha') or '')[:7]}`).")
     elif not files:
         lines.append("ℹ️ No reviewable files were found in this pull request.")
     elif errors and not raw:
@@ -1175,6 +1343,13 @@ def orchestrator_node(state: AgentState):
             for f in items
         )
 
+    if state.get("skipped_on_conflict"):
+        reviewed_files: Optional[List[str]] = None
+    else:
+        covered_now = [] if state.get("agent_errors") else list(state.get("covered_files") or [])
+        skipped_unchanged = list((inc or {}).get("skipped") or [])
+        reviewed_files = sorted(set(covered_now) | set(skipped_unchanged))
+
     return {
         "final_findings": final,
         "config_notes": config_notes,
@@ -1187,6 +1362,8 @@ def orchestrator_node(state: AgentState):
         "security_feedback": agent_feedback("security"),
         "dependency_audit_feedback": agent_feedback("dependency_audit"),
         "fail_on": cfg.fail_on,
+        "reviewed_files": reviewed_files,
+        "suppressed_count": len(suppressed),
     }
 
 
@@ -1279,6 +1456,7 @@ def run_review_offline(
     validate: Optional[bool] = None,
     repo_config: Optional[RepoConfig] = None,
     pr_data: Optional[dict] = None,
+    feedback_rules: Optional[List[dict]] = None,
 ) -> dict:
     """Runs the full multi-agent graph on already-loaded files (evaluation harness).
 
@@ -1300,6 +1478,7 @@ def run_review_offline(
         "grounding": grounding,
         "findings": [],
         "agent_errors": [],
+        "feedback_rules": list(feedback_rules or []),
     }
     if validate is not None:
         state_in["validate"] = validate

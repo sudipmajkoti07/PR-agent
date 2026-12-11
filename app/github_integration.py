@@ -245,6 +245,52 @@ def fetch_repo_config_text(payload: dict) -> Optional[str]:
     return None
 
 
+MAX_COMPARE_FILES = 300  # GitHub's compare API lists at most 300 files
+
+
+def fetch_changed_files_between(payload: dict, base_sha: str, head_sha: str) -> Optional[set]:
+    """Files changed between two commits of the PR branch (for incremental reviews).
+
+    Returns None whenever an incremental review would be unsafe, so the caller falls back to a
+    full review: force-push / rebase (`base_sha` is no longer an ancestor of `head_sha`), an
+    identical range, a truncated file list, or any API error.
+    """
+    if not base_sha or not head_sha or base_sha == head_sha:
+        return None
+    try:
+        repo, _ = _get_repo_and_pr(payload)
+        cmp = repo.compare(base_sha, head_sha)
+        if (getattr(cmp, "status", "") or "").lower() != "ahead":
+            logger.info("Compare %s...%s is %r; doing a full review.", base_sha[:7], head_sha[:7],
+                        getattr(cmp, "status", None))
+            return None
+        names: set = set()
+        count = 0
+        for f in cmp.files:
+            count += 1
+            if count >= MAX_COMPARE_FILES:
+                logger.info("Compare %s...%s lists too many files; doing a full review.", base_sha[:7], head_sha[:7])
+                return None
+            names.add(f.filename)
+            prev = getattr(f, "previous_filename", None)
+            if prev:
+                names.add(prev)
+        return names
+    except Exception as e:
+        logger.warning("Could not compare %s...%s; doing a full review: %s", base_sha[:7], head_sha[:7], e)
+        return None
+
+
+def fetch_review_feedback(payload: dict) -> List[dict]:
+    """Feedback rows (reactions / replies) on this app's inline comments of the PR."""
+    from app.feedback import extract_feedback
+
+    _, pr = _get_repo_and_pr(payload)
+    if not pr:
+        return []
+    return extract_feedback(pr.get_review_comments(), pr_number=payload["pull_request"]["number"])
+
+
 def post_pr_comment(payload: dict, comment_body: str):
     repo, pr = _get_repo_and_pr(payload)
     if not pr:

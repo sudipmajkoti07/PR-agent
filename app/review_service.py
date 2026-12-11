@@ -120,6 +120,7 @@ def process_pr_review(payload: dict) -> None:
                 llm_calls=usage.get("llm_calls"),
                 input_tokens=usage.get("input_tokens"),
                 output_tokens=usage.get("output_tokens"),
+                reviewed_files=review_result.get("reviewed_files"),
             )
             save_findings(db, review.id, final_findings, posted_inline)
             logger.info("Saved review and %d findings to database for PR #%s.", len(final_findings), pr_number)

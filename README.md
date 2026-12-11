@@ -75,6 +75,8 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   min_severity: low                  # hide findings below this level (default: info)
   fail_on: high                      # Check Run failure threshold: critical|high|medium|low|info|none (default: high)
   skip_on_conflict: true             # skip full AI review when PR has merge conflicts (default: false)
+  incremental: true                  # on synchronize pushes, re-review only changed files (default: true)
+  learn_from_feedback: true          # suppress patterns rejected via 👎 / false-positive replies (default: true)
   exclude: ["docs/**", "*.md"]       # glob patterns of files not to review
   ```
   `agents` and `exclude` accept either a YAML list or a single string. Unknown agent names are ignored with a warning; if `agents` lists no known agent at all, the default agents run (so a typo can't silently turn off the review).
@@ -95,7 +97,9 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
 - **Dashboard auth** — `/dashboard*` and `/reviews` require `DASHBOARD_TOKEN` (as a `Bearer` token or the Basic-auth password); if it is unset they return 503.
 - **Built-in dashboard** — `/dashboard` displays review history (aggregated via SQL `COUNT ... GROUP BY`, with latency/token telemetry and `repo`/`status`/`limit` filters, default 50, range 1–500) along with a live **Job Queue Status** table (10 most recent jobs, filtered by `repo`) showing background jobs, attempt counts, and errors; `/dashboard/review/{id}` validates external PR URLs strictly as `https://` (`rel="noopener noreferrer" target="_blank"`), escapes/allowlists severity pills, and shows review telemetry, findings ordered by severity and confidence (with confidence scores, `⚠️ needs human review` badges, and inline source code snippets from `pr_files`), stored PR & context files, and the posted summary.
 - **Structured logging** — stdout event stream (`LOG_LEVEL`, `LOG_FORMAT=text|json`).
-- **Database migrations** — schema changes run as a one-off admin process with Alembic (`alembic upgrade head`, migrations `0001`–`0007`), never at app startup.
+- **Incremental review on each push** — on `synchronize` pushes, compares the previous posted review's commit against the new head via GitHub's compare API, re-runs static analysis and LLM agents only on files changed (or not fully covered) since the last review, and carries earlier findings on unchanged files into the summary and Check Run (automatically falls back to a full review on force-pushes/rebases; toggle with `INCREMENTAL_REVIEW` or `.pragent.yml` `incremental`).
+- **Reviewer feedback learning** (`app/feedback.py`) — embeds a hidden metadata marker in inline comments, harvests 👍/👎 reactions and human thread replies (`false positive`, `not an issue`, `/pragent ignore`, etc.) into `finding_feedback`, suppresses patterns reaching net negative score `FEEDBACK_SUPPRESS_THRESHOLD` (default `2`), and hints agents to avoid rejected patterns while never suppressing `critical` or `security` findings (flagged as disputed instead; toggle with `FEEDBACK_LEARNING` or `.pragent.yml` `learn_from_feedback`).
+- **Database migrations** — schema changes run as a one-off admin process with Alembic (`alembic upgrade head`, migrations `0001`–`0008`), never at app startup.
 - **Evaluation harness** — benchmarks the multi-agent system against a single-prompt baseline and optional ablations (`multi_agent_no_grounding`, `multi_agent_no_validation`) on **20 labelled PRs (88 labels)** across Python, JavaScript, TypeScript, and PHP with cross-file `related_context` (recall, human-judged precision, duplication, line accuracy, latency, cost, peer inter-annotator agreement, and error analysis): see [`eval/README.md`](eval/README.md).
 
 ## Project Structure
@@ -117,6 +121,7 @@ app/
   github_integration.py  PyGithub: cached tokens, review session cache, parallel fetches, check runs, idempotent posting
   diff_utils.py          Diff hunk parsing, line mapping, snap-to-diff for inline comments
   findings.py            Path normalization, conflict marker scanner, validation, strict tool-ref verification, severity rules
+  feedback.py            Reviewer feedback harvesting (👍/👎, replies), rule aggregation, and non-security suppression
   security.py            Regex-based secret redaction + changed-line secret detection (redacted_secret_lines)
   schemas.py             Pydantic models (Finding incl. suggested_code, AgentFindings, ReconciledReview)
   models.py              SQLAlchemy tables (PullRequest, PRReview, ReviewFinding, PRFile, StaticAnalysisResult, ReviewJob)
@@ -124,7 +129,7 @@ app/
   db_service.py          Database read/write helpers (SQL GROUP BY counts, snapshot pruning, reviews, findings, jobs, files)
   database.py            Engine / session setup
   logging_config.py      Stdout logging setup (text / JSON format)
-alembic/                 Database migrations (0001_baseline .. 0007_review_job_delivery_id)
+alembic/                 Database migrations (0001_baseline .. 0008_incremental_and_feedback)
 Procfile                 release (migrate) / web / worker process types
 docs/                    Flow, requirements, tech stack, proposal
 eval/                    Evaluation harness (see eval/README.md)
@@ -181,6 +186,9 @@ Copy `.env.example` to `.env` and fill in the values:
 | `DEP_AUDIT_ONLINE` | No | `true` | Query live OSV.dev & Packagist/PyPI/npm registry docs during `dep_audit` (`false` = offline catalog only) |
 | `SKIP_DRAFT_PRS` | No | `true` | Skip draft PRs until marked `ready_for_review` |
 | `ENABLE_CHECK_RUNS` | No | `true` | Post GitHub Check Runs gating on `fail_on` (needs `Checks: write`; gracefully skipped on 403) |
+| `INCREMENTAL_REVIEW` | No | `true` | Re-review only files changed since the last posted review on `synchronize` pushes |
+| `FEEDBACK_LEARNING` | No | `true` | Learn per-repo suppressions from reviewer reactions/replies on bot inline comments |
+| `FEEDBACK_SUPPRESS_THRESHOLD` | No | `2` | Net negative feedback score required to suppress a non-security/non-critical finding pattern |
 
 *One of `GITHUB_PRIVATE_KEY_PATH` or `GITHUB_PRIVATE_KEY` is required.
 

@@ -6,7 +6,7 @@ from typing import Optional, List, Tuple, Dict
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from app.models import PullRequest, PRReview, PRFile, StaticAnalysisResult, ReviewFinding, ReviewJob
+from app.models import PullRequest, PRReview, PRFile, StaticAnalysisResult, ReviewFinding, ReviewJob, FindingFeedback
 
 logger = logging.getLogger(__name__)
 DEFAULT_SNAPSHOT_RETENTION_DAYS = int(os.getenv("SNAPSHOT_RETENTION_DAYS", os.getenv("JOB_RETENTION_DAYS", "30")))
@@ -275,6 +275,7 @@ def save_pr_review(
     llm_calls: Optional[int] = None,
     input_tokens: Optional[int] = None,
     output_tokens: Optional[int] = None,
+    reviewed_files: Optional[List[str]] = None,
 ) -> PRReview:
     """Creates or updates the PullRequest and records a new PRReview entry."""
     pr = _get_or_create_pr(db, repo_name, pr_number, title=title, author=author, pr_url=pr_url)
@@ -295,6 +296,7 @@ def save_pr_review(
         llm_calls=llm_calls,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        reviewed_files=json.dumps(sorted(set(reviewed_files))) if reviewed_files is not None else None,
     )
     db.add(review)
     db.commit()
@@ -348,3 +350,105 @@ def has_posted_review(db: Session, repo_name: str, pr_number: int, commit_sha: s
     )
     q = q.filter(PRReview.action == "merged") if merged else q.filter(PRReview.action != "merged")
     return q.first() is not None
+
+
+# --------------------------------------------------------------------------- incremental review
+def get_last_posted_review(
+    db: Session, repo_name: str, pr_number: int, exclude_sha: Optional[str] = None,
+) -> Optional[PRReview]:
+    """Most recent successfully posted (pre-merge) review of a PR, excluding `exclude_sha`."""
+    q = db.query(PRReview).filter(
+        PRReview.repo_name == repo_name,
+        PRReview.pr_number == pr_number,
+        PRReview.status == "posted",
+        PRReview.action != "merged",
+    )
+    if exclude_sha:
+        q = q.filter(PRReview.commit_sha != exclude_sha)
+    return q.order_by(PRReview.id.desc()).first()
+
+
+def reviewed_files_of(review: Optional[PRReview]) -> Optional[List[str]]:
+    """Files fully covered by `review`, or None when unknown (older reviews)."""
+    raw = getattr(review, "reviewed_files", None) if review is not None else None
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return [str(x) for x in data] if isinstance(data, list) else None
+
+
+def finding_dicts_for_review(db: Session, review_id: int) -> List[dict]:
+    """Stored findings of a review in the orchestrator's finding-dict shape."""
+    out = []
+    for r in get_findings_for_review(db, review_id):
+        agents = [a.strip() for a in (r.agent or "").split(",") if a.strip()]
+        out.append({
+            "file": r.file,
+            "line": r.line,
+            "severity": r.severity,
+            "category": r.category,
+            "agent": agents[0] if agents else None,
+            "agents": agents or None,
+            "confidence": r.confidence,
+            "message": r.message,
+            "suggestion": r.suggestion,
+            "tool_ref": r.tool_ref,
+            "resolution_note": r.resolution_note,
+            "needs_human_review": bool(r.needs_human_review),
+        })
+    return out
+
+
+# --------------------------------------------------------------------------- feedback learning
+def save_feedback(db: Session, repo_name: str, rows: List[dict]) -> int:
+    """Upserts feedback rows by (comment_id, finding_index); counts are replaced, not added."""
+    changed = 0
+    for row in rows:
+        existing = db.query(FindingFeedback).filter(
+            FindingFeedback.comment_id == int(row["comment_id"]),
+            FindingFeedback.finding_index == int(row.get("finding_index") or 0),
+        ).first()
+        values = dict(
+            repo_name=repo_name,
+            pr_number=row.get("pr_number"),
+            category=_clip(row.get("category"), 100),
+            tool_ref=_clip(row.get("tool_ref"), 500),
+            severity=_clip(row.get("severity"), 20),
+            message=row.get("message") or "",
+            upvotes=int(row.get("upvotes") or 0),
+            downvotes=int(row.get("downvotes") or 0),
+            dismissed=bool(row.get("dismissed")),
+        )
+        if existing is None:
+            db.add(FindingFeedback(
+                comment_id=int(row["comment_id"]), finding_index=int(row.get("finding_index") or 0), **values,
+            ))
+            changed += 1
+        elif any(getattr(existing, k) != v for k, v in values.items()):
+            for k, v in values.items():
+                setattr(existing, k, v)
+            changed += 1
+    db.commit()
+    return changed
+
+
+def load_feedback(db: Session, repo_name: str, limit: int = 500) -> List[dict]:
+    """Most recent feedback rows of a repository."""
+    rows = (
+        db.query(FindingFeedback)
+        .filter(FindingFeedback.repo_name == repo_name)
+        .order_by(FindingFeedback.id.desc())
+        .limit(limit)
+        .all()
+    )
+    return [
+        {
+            "comment_id": r.comment_id, "finding_index": r.finding_index, "pr_number": r.pr_number,
+            "category": r.category, "tool_ref": r.tool_ref, "severity": r.severity, "message": r.message,
+            "upvotes": r.upvotes or 0, "downvotes": r.downvotes or 0, "dismissed": bool(r.dismissed),
+        }
+        for r in rows
+    ]

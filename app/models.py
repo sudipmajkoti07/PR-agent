@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, Float, String, Text, DateTime, ForeignKey, Boolean, UniqueConstraint
+from sqlalchemy import BigInteger, Column, Integer, Float, String, Text, DateTime, ForeignKey, Boolean, UniqueConstraint
 from sqlalchemy.orm import relationship
 from app.database import Base
 
@@ -43,6 +43,9 @@ class PRReview(Base):
     llm_calls = Column(Integer, nullable=True)
     input_tokens = Column(Integer, nullable=True)
     output_tokens = Column(Integer, nullable=True)
+    # JSON list of files fully covered by this review (reviewed now or carried over); used by the
+    # next push's incremental review. NULL = unknown (forces a full review next time).
+    reviewed_files = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
     pull_request = relationship("PullRequest", back_populates="reviews")
@@ -67,6 +70,29 @@ class ReviewFinding(Base):
     needs_human_review = Column(Boolean, default=False)
     posted_inline = Column(Boolean, default=False)
     created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class FindingFeedback(Base):
+    """Reviewer feedback (reactions / replies) on one finding inside an inline comment of this app."""
+    __tablename__ = "finding_feedback"
+    __table_args__ = (
+        UniqueConstraint("comment_id", "finding_index", name="uq_finding_feedback_comment_idx"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    repo_name = Column(String(255), nullable=False, index=True)
+    pr_number = Column(Integer, nullable=True)
+    comment_id = Column(BigInteger, nullable=False)
+    finding_index = Column(Integer, nullable=False, default=0)
+    category = Column(String(100), nullable=True)
+    tool_ref = Column(String(500), nullable=True)
+    severity = Column(String(20), nullable=True)
+    message = Column(Text, nullable=False)
+    upvotes = Column(Integer, nullable=False, default=0)
+    downvotes = Column(Integer, nullable=False, default=0)
+    dismissed = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class PRFile(Base):
