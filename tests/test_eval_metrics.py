@@ -56,9 +56,15 @@ def test_evaluate_and_aggregate():
     assert abs(agg["cost_mean_usd"] - (1000 * 0.15 + 100 * 0.60) / 1e6) < 1e-12
 
 
-def test_gemini_cost_usd_rates(monkeypatch):
+def test_model_cost_usd_rates(monkeypatch):
     monkeypatch.delenv("EVAL_PRICE_IN", raising=False)
     monkeypatch.delenv("EVAL_PRICE_OUT", raising=False)
+    assert abs(metrics.cost_usd("gpt-6.2-sol", 1_000_000, 1_000_000) - 12.00) < 1e-12
+    assert abs(metrics.cost_usd("gpt-6.1-terra", 1_000_000, 1_000_000) - 6.00) < 1e-12
+    assert abs(metrics.cost_usd("gpt-6-luna", 1_000_000, 1_000_000) - 0.60) < 1e-12
+    assert abs(metrics.cost_usd("gpt-4.1", 1_000_000, 1_000_000) - 10.00) < 1e-12
+    assert abs(metrics.cost_usd("gpt-4.1-mini", 1_000_000, 0) - 0.40) < 1e-12
+    assert abs(metrics.cost_usd("gpt-4.1-nano", 1_000_000, 0) - 0.10) < 1e-12
     assert abs(metrics.cost_usd("gemini-4-neon", 1_000_000, 1_000_000) - 18.00) < 1e-12
     assert abs(metrics.cost_usd("gemini-3.5-flash-lite", 1000, 200) - (1000 * 0.30 + 200 * 2.50) / 1e6) < 1e-12
     # Longer prefix wins over shorter prefix (`gemini-2.5-flash-lite` vs `gemini-2.5-flash`)

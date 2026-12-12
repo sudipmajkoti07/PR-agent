@@ -1,8 +1,8 @@
 fastapi==0.115.6
 uvicorn==0.34.0
 langgraph==1.2.11
-langchain-core==1.9.2
-langchain-google-genai==4.5.4
+langchain-core==1.9.4
+langchain-openai==1.8.9
 pydantic==2.13.5
 python-dotenv==1.0.1
 httpx==0.28.1

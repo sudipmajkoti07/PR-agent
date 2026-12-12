@@ -7,7 +7,7 @@ Provides:
   2. Committed conflict marker parser (`extract_committed_conflicts`) supporting both standard
      2-way (`<<<<<<<` / `=======` / `>>>>>>>`) and diff3 (`|||||||`) blocks.
   3. AI-assisted resolution (`resolve_file_conflicts`, `resolve_conflicts`) using structured
-     Gemini output with secret redaction, prompt-injection fencing, marker checks, and
+     LLM output with secret redaction, prompt-injection fencing, marker checks, and
      Python/JSON syntax validation.
   4. Deterministic reconstruction (`apply_resolutions_to_file`) and GitHub Markdown formatters.
   5. Slash-command parser (`parse_pragent_command`) for `/pragent resolve` and `/pragent conflicts`.

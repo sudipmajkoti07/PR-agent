@@ -27,7 +27,16 @@ CATEGORIES = ("quality", "bug", "security")
 
 # USD per 1M tokens (input, output). Override with EVAL_PRICE_IN / EVAL_PRICE_OUT.
 PRICES = {
-    # Google Gemini (output rate includes thinking tokens)
+    # OpenAI
+    "gpt-6.2-sol": (2.00, 10.00),
+    "gpt-6.1-terra": (1.00, 5.00),
+    "gpt-6-luna": (0.10, 0.50),
+    "gpt-4.1-nano": (0.10, 0.40),
+    "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4.1": (2.00, 8.00),
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4o": (2.50, 10.00),
+    # Historical Google Gemini (kept for re-reporting prior eval runs; output rate includes thinking tokens)
     "gemini-4-carbon": (4.00, 20.00),
     "gemini-4-neon": (3.00, 15.00),
     "gemini-4-hydrogen": (1.50, 7.50),
@@ -39,11 +48,6 @@ PRICES = {
     "gemini-2.5-pro": (1.25, 10.00),
     "gemini-2.5-flash-lite": (0.10, 0.40),
     "gemini-2.5-flash": (0.30, 2.50),
-    # Legacy OpenAI (kept for re-reporting historical eval runs)
-    "gpt-4o-mini": (0.15, 0.60),
-    "gpt-4o": (2.50, 10.00),
-    "gpt-4.1-mini": (0.40, 1.60),
-    "gpt-4.1": (2.00, 8.00),
 }
 
 

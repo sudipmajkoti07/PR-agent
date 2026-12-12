@@ -34,7 +34,7 @@ Manual code review is time-consuming. Single-prompt AI reviewers tend to produce
    - **Skip on Conflict (`skip_on_conflict: true`)**: optionally skips LLM review on conflicted open PRs (`0` LLM calls) while still reporting conflicting files/hunks. Already-merged PRs (`merged: true`) are never flagged or skipped as conflicted.
 
 ### Multi-Agent Review
-10. **Parallel Specialist Agents & Prompt Framing** — `code_quality`, `bug_logic` (with a 5-point defect checklist), `security`, and `dependency_audit` (Packagist, PyPI, npm, Go, crates.io) run in parallel via LangGraph fan-out on Google Gemini (`GEMINI_MODEL`, default `gemini-4-hydrogen`; opt-in Vertex AI Express Mode via `GOOGLE_GENAI_USE_VERTEXAI=true`), using `system`/`human` message separation and per-call nonce-tagged `<untrusted_*_{nonce}>` delimiters against prompt injection. Each returns native JSON schema structured output (`method="json_schema"`) with `file`, `line`, `severity`, `category`, `message`, `suggestion`, optional `suggested_code`, `tool_ref`, and `confidence`.
+10. **Parallel Specialist Agents & Prompt Framing** — `code_quality`, `bug_logic` (with a 5-point defect checklist), `security`, and `dependency_audit` (Packagist, PyPI, npm, Go, crates.io) run in parallel via LangGraph fan-out on OpenAI (`OPENAI_MODEL`, default `gpt-6.2-sol`), using `system`/`human` message separation and per-call nonce-tagged `<untrusted_*_{nonce}>` delimiters against prompt injection. Each returns native JSON schema structured output (`method="json_schema"`) with `file`, `line`, `severity`, `category`, `message`, `suggestion`, optional `suggested_code`, `tool_ref`, and `confidence`.
 11. **Pluggable Agent Registry** — Agents declared in `app/agents/registry.py` via `AgentSpec` (including optional `checklist`). Add a new agent by adding an `AgentSpec`, set `ENABLED_AGENTS` on the server, or restrict agents per repository via `.pragent.yml`.
 12. **Large-PR Chunking, Per-Chunk Filtering & Partial-Review Warnings** — Code is split into chunks (max 40K chars each, max 8 per agent); multi-chunk PRs filter static alerts, `dep_audit` doc notes, and imported `related_context` per chunk. When files or chunks exceed capacity (>100 files, >40K chars/file, or >8 chunks), the summary comment prominently lists all skipped or truncated files.
 13. **Fault Tolerance** — A failing agent chunk or static tool never fails the whole review; errors are reported under "Review notes" in the summary. But a review that could not actually run (PR files could not be fetched, or every agent failed) raises `ReviewIncompleteError` and is retried, so an empty "no issues found" review is never posted.
@@ -68,6 +68,6 @@ Manual code review is time-consuming. Single-prompt AI reviewers tend to produce
 ## Future Enhancements
 * Resolving/minimizing outdated inline comments automatically (needs the GraphQL API); today GitHub marks them outdated when the code changes.
 * Embedding-based semantic de-duplication (cosine similarity ≥ 0.85 for near-duplicate findings).
-* Support for additional LLM providers (OpenAI, Anthropic).
+* Support for additional LLM providers (Google Gemini, Anthropic).
 * Configurable rulesets for static analysis tools.
 * PR-level caching to avoid re-running unchanged files.
