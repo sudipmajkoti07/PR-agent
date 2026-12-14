@@ -10,7 +10,8 @@ from app.conflict_resolver import (
     three_way_merge,
 )
 from app.database import SessionLocal
-from app.db_service import save_pr_review, save_findings, has_posted_review
+from app.db_service import save_conflict_resolution, save_pr_review, save_findings, has_posted_review
+from app.findings import has_merge_conflict
 from app.github_integration import (
     check_commenter_write_access,
     commit_conflict_resolution,
@@ -26,18 +27,66 @@ from app.github_integration import (
 
 logger = logging.getLogger(__name__)
 
+# Modes the dashboard may request. Direct pushes onto the PR branch stay comment-only (`/pragent resolve --direct`).
+DASHBOARD_RESOLVE_MODES = ("dry_run", "helper")
+# Outcomes of a dashboard run that are also worth a PR comment (others are shown in the dashboard only).
+_DASHBOARD_COMMENT_STATUSES = ("pr_created", "committed")
+
+
+def _record_resolution(payload: dict, outcome: dict, mode: Optional[str], conflict_files: List[ConflictFile]) -> None:
+    """Stores a resolution outcome for the dashboard (never raises)."""
+    if not SessionLocal:
+        return
+    cmd = payload.get("command") or {}
+    repo_name = (payload.get("repository") or {}).get("full_name")
+    pr_number = (payload.get("pull_request") or {}).get("number")
+    if not repo_name or pr_number is None:
+        return
+    db = SessionLocal()
+    try:
+        save_conflict_resolution(
+            db, repo_name, pr_number, outcome,
+            source=cmd.get("source") or "comment",
+            requested_by=cmd.get("user"),
+            mode=mode,
+            conflict_analysis=[cf.to_dict() for cf in conflict_files if cf.is_conflicted],
+        )
+    except Exception:
+        db.rollback()
+        logger.exception("Could not store conflict resolution outcome for %s#%s", repo_name, pr_number)
+    finally:
+        db.close()
+
 
 def process_conflict_resolution(payload: dict) -> dict:
-    """Handles `/pragent resolve` and `/pragent conflicts` commands on a pull request."""
+    """Handles `/pragent resolve`, `/pragent conflicts` and dashboard "Resolve" requests on a pull request."""
     cmd = payload.get("command") or {}
     requested_mode = (cmd.get("mode") or "default").lower()
     commenter = cmd.get("user")
     author_assoc = cmd.get("author_association")
+    from_dashboard = cmd.get("source") == "dashboard"
     pr_number = (payload.get("pull_request") or {}).get("number")
     repo_name = (payload.get("repository") or {}).get("full_name")
 
-    logger.info("Conflict resolution requested on %s#%s by %s (mode=%s).",
-                repo_name, pr_number, commenter, requested_mode)
+    logger.info("Conflict resolution requested on %s#%s by %s (mode=%s, source=%s).",
+                repo_name, pr_number, commenter, requested_mode, cmd.get("source") or "comment")
+
+    effective_mode: Optional[str] = requested_mode
+
+    def finish(outcome: dict, conflict_files: List[ConflictFile], base_ref: str) -> dict:
+        _record_resolution(payload, outcome, effective_mode, conflict_files)
+        if not from_dashboard or outcome.get("status") in _DASHBOARD_COMMENT_STATUSES:
+            try:
+                post_pr_comment(payload, format_resolution_comment(conflict_files, base_ref, outcome))
+            except Exception:
+                logger.exception("Error posting conflict resolution comment for %s#%s", repo_name, pr_number)
+                if outcome.get("status") not in _DASHBOARD_COMMENT_STATUSES:
+                    raise
+        return outcome
+
+    if from_dashboard and requested_mode not in DASHBOARD_RESOLVE_MODES:
+        return finish({"status": "error", "message": f"Mode `{requested_mode}` is not allowed from the dashboard."},
+                      [], "main")
 
     with github_review_session():
         pr_dict = fetch_pull_request_payload(payload)
@@ -48,13 +97,13 @@ def process_conflict_resolution(payload: dict) -> dict:
 
         if pr_dict.get("merged") is True or pr_dict.get("state") == "closed":
             outcome = {"status": "error", "message": "Cannot resolve conflicts on a closed or already-merged pull request."}
-            post_pr_comment(payload, format_resolution_comment([], base_ref, outcome))
-            return outcome
+            return finish(outcome, [], base_ref)
 
         effective_mode = cfg.resolve_target if requested_mode == "default" else requested_mode
         is_dry_run = effective_mode == "dry_run"
 
-        has_write = check_commenter_write_access(payload, commenter, author_assoc)
+        # Dashboard requests are already authenticated with DASHBOARD_TOKEN (and limited to dry-run / helper PR).
+        has_write = from_dashboard or check_commenter_write_access(payload, commenter, author_assoc)
         if not has_write and not (is_dry_run and commenter and pr_author and commenter.lower() == pr_author.lower()):
             outcome = {
                 "status": "unauthorized",
@@ -64,8 +113,7 @@ def process_conflict_resolution(payload: dict) -> dict:
                     + (" PR authors can run `/pragent resolve --dry-run` for read-only suggestions." if not is_dry_run else "")
                 ),
             }
-            post_pr_comment(payload, format_resolution_comment([], base_ref, outcome))
-            return outcome
+            return finish(outcome, [], base_ref)
 
         # 1. Fetch PR files (for committed conflict markers + content cache) and 3-way conflict context
         try:
@@ -122,8 +170,7 @@ def process_conflict_resolution(payload: dict) -> dict:
                 head_sha = (pr_dict.get("head") or {}).get("sha") or ""
                 sha_note = f" on `{head_sha[:7]}`" if head_sha else ""
                 outcome = {"status": "no_conflicts", "message": f"No merge conflicts detected against `{base_ref}`{sha_note}."}
-            post_pr_comment(payload, format_resolution_comment([], base_ref, outcome))
-            return outcome
+            return finish(outcome, [], base_ref)
 
         # 2. Generate AI resolutions for every conflicted file
         analyze_and_resolve_conflicts(
@@ -137,8 +184,7 @@ def process_conflict_resolution(payload: dict) -> dict:
         # 3. Either post dry-run suggestions or commit safely (direct vs helper PR)
         if is_dry_run:
             outcome = {"status": "dry_run"}
-            post_pr_comment(payload, format_resolution_comment(conflict_files, base_ref, outcome))
-            return outcome
+            return finish(outcome, conflict_files, base_ref)
 
         unsafe = [cf for cf in conflict_files if not cf.safe_to_commit]
         if unsafe:
@@ -158,8 +204,7 @@ def process_conflict_resolution(payload: dict) -> dict:
                 "status": "blocked",
                 "message": "Cannot auto-commit: " + "; ".join(reasons) + ". Review the proposed resolutions below.",
             }
-            post_pr_comment(payload, format_resolution_comment(conflict_files, base_ref, outcome))
-            return outcome
+            return finish(outcome, conflict_files, base_ref)
 
         # If any hunk is low-confidence / flagged needs_human_review, prefer a helper PR over direct push
         fallback_reason = None
@@ -184,8 +229,7 @@ def process_conflict_resolution(payload: dict) -> dict:
         if fallback_reason and outcome.get("status") == "pr_created" and not outcome.get("fallback_reason"):
             outcome["fallback_reason"] = fallback_reason
 
-        post_pr_comment(payload, format_resolution_comment(conflict_files, base_ref, outcome))
-        return outcome
+        return finish(outcome, conflict_files, base_ref)
 
 
 def process_pr_review(payload: dict) -> None:
@@ -253,6 +297,11 @@ def process_pr_review(payload: dict) -> None:
         inline_comments = review_result.get("inline_comments", [])
         elapsed_seconds = review_result.get("elapsed_seconds")
         usage = review_result.get("usage") or {}
+        conflict_analysis = list(review_result.get("conflict_analysis") or [])
+        merge_conflict = (
+            False if is_merged_review
+            else bool(has_merge_conflict(review_result.get("pr_data") or pr_data) or conflict_analysis)
+        )
 
         logger.info("Generated report for PR #%s:\n%s", pr_number, summary_report)
 
@@ -304,6 +353,9 @@ def process_pr_review(payload: dict) -> None:
                 input_tokens=usage.get("input_tokens"),
                 output_tokens=usage.get("output_tokens"),
                 reviewed_files=review_result.get("reviewed_files"),
+                has_merge_conflict=merge_conflict,
+                conflict_analysis=conflict_analysis,
+                installation_id=(payload.get("installation") or {}).get("id"),
             )
             save_findings(db, review.id, final_findings, posted_inline)
             logger.info("Saved review and %d findings to database for PR #%s.", len(final_findings), pr_number)

@@ -18,6 +18,8 @@ class PullRequest(Base):
     title = Column(String(500), nullable=True)
     author = Column(String(255), nullable=True)
     pr_url = Column(String(500), nullable=True)
+    # GitHub App installation that delivered this PR's webhooks (lets the dashboard act on the PR).
+    installation_id = Column(BigInteger, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
@@ -46,9 +48,32 @@ class PRReview(Base):
     # JSON list of files fully covered by this review (reviewed now or carried over); used by the
     # next push's incremental review. NULL = unknown (forces a full review next time).
     reviewed_files = Column(Text, nullable=True)
+    # Merge conflict state at review time: NULL = unknown (older reviews).
+    has_merge_conflict = Column(Boolean, nullable=True)
+    # JSON list of ConflictFile.to_dict() (conflicting files, hunks and AI suggestions).
+    conflict_analysis = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
     pull_request = relationship("PullRequest", back_populates="reviews")
+
+
+class ConflictResolution(Base):
+    """Outcome of one conflict-resolution run (`/pragent resolve` comment or dashboard button)."""
+    __tablename__ = "conflict_resolutions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    repo_name = Column(String(255), nullable=False, index=True)
+    pr_number = Column(Integer, nullable=False, index=True)
+    source = Column(String(20), nullable=False, default="comment")  # comment | dashboard
+    requested_by = Column(String(255), nullable=True)
+    mode = Column(String(20), nullable=True)  # dry_run | helper | pr
+    status = Column(String(30), nullable=False)  # dry_run | pr_created | committed | blocked | no_conflicts | ...
+    message = Column(Text, nullable=True)
+    branch = Column(String(255), nullable=True)
+    commit_sha = Column(String(100), nullable=True)
+    resolution_pr_url = Column(String(500), nullable=True)
+    conflict_analysis = Column(Text, nullable=True)  # JSON list of ConflictFile.to_dict()
+    created_at = Column(DateTime(timezone=True), default=utcnow)
 
 
 class ReviewFinding(Base):

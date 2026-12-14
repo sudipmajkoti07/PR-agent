@@ -6,7 +6,47 @@ from typing import Optional, List, Tuple, Dict
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from app.models import PullRequest, PRReview, PRFile, StaticAnalysisResult, ReviewFinding, ReviewJob, FindingFeedback
+from app.models import (
+    ConflictResolution, PullRequest, PRReview, PRFile, StaticAnalysisResult, ReviewFinding, ReviewJob, FindingFeedback,
+)
+from app.security import redact_secrets
+
+MAX_CONFLICT_JSON_CHARS = 400_000
+_CONFLICT_CODE_KEYS = ("ancestor_code", "ours_code", "theirs_code", "context_before", "context_after")
+_RES_TEXT_KEYS = ("resolved_code", "explanation")
+
+
+def _redact_conflict_analysis(conflict_analysis: List[dict]) -> List[dict]:
+    """Returns a copy of `conflict_analysis` with any literal secrets redacted before DB storage."""
+    cleaned: List[dict] = []
+    for cf in conflict_analysis:
+        if not isinstance(cf, dict):
+            continue
+        item = dict(cf)
+        if item.get("file_summary"):
+            item["file_summary"] = redact_secrets(item["file_summary"])
+        hunks = []
+        for h in item.get("hunks") or ():
+            if not isinstance(h, dict):
+                continue
+            hc = dict(h)
+            for k in _CONFLICT_CODE_KEYS:
+                if hc.get(k):
+                    hc[k] = redact_secrets(hc[k])
+            hunks.append(hc)
+        item["hunks"] = hunks
+        resolutions = []
+        for r in item.get("resolutions") or ():
+            if not isinstance(r, dict):
+                continue
+            rc = dict(r)
+            for k in _RES_TEXT_KEYS:
+                if rc.get(k):
+                    rc[k] = redact_secrets(rc[k])
+            resolutions.append(rc)
+        item["resolutions"] = resolutions
+        cleaned.append(item)
+    return cleaned
 
 logger = logging.getLogger(__name__)
 DEFAULT_SNAPSHOT_RETENTION_DAYS = int(os.getenv("SNAPSHOT_RETENTION_DAYS", os.getenv("JOB_RETENTION_DAYS", "30")))
@@ -93,7 +133,40 @@ def purge_old_snapshots(db: Session, retention_days: Optional[int] = None) -> Tu
         )
     return int(deleted_files), int(deleted_static)
 
-def _get_or_create_pr(db: Session, repo_name: str, pr_number: int, title=None, author=None, pr_url=None) -> PullRequest:
+def _conflict_json(conflict_analysis: Optional[List[dict]]) -> Optional[str]:
+    """Serializes a conflict analysis list; redacts secrets and drops hunk code if too large."""
+    if not conflict_analysis:
+        return None
+    sanitized = _redact_conflict_analysis(conflict_analysis)
+    text = json.dumps(sanitized, default=str)
+    if len(text) <= MAX_CONFLICT_JSON_CHARS:
+        return text
+    slim = []
+    for cf in sanitized:
+        item = {k: v for k, v in cf.items() if k not in ("hunks", "resolutions")}
+        item["hunks"] = [
+            {k: h.get(k) for k in ("hunk_index", "conflict_type", "ours_start_line", "ours_end_line",
+                                   "theirs_start_line", "theirs_end_line", "ours_label", "theirs_label")}
+            for h in (cf.get("hunks") or [])
+        ]
+        item["truncated"] = True
+        slim.append(item)
+    return json.dumps(slim, default=str)[:MAX_CONFLICT_JSON_CHARS]
+
+
+def parse_conflict_analysis(raw: Optional[str]) -> List[dict]:
+    """Inverse of `_conflict_json`; returns [] for NULL or malformed JSON."""
+    if not raw or not isinstance(raw, str):
+        return []
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return []
+    return [d for d in data if isinstance(d, dict)] if isinstance(data, list) else []
+
+
+def _get_or_create_pr(db: Session, repo_name: str, pr_number: int, title=None, author=None, pr_url=None,
+                      installation_id: Optional[int] = None) -> PullRequest:
     pr = db.query(PullRequest).filter(
         PullRequest.repo_name == repo_name,
         PullRequest.pr_number == pr_number
@@ -116,6 +189,8 @@ def _get_or_create_pr(db: Session, repo_name: str, pr_number: int, title=None, a
             pr.author = author
         if pr_url:
             pr.pr_url = pr_url
+    if pr is not None and installation_id:
+        pr.installation_id = int(installation_id)
     return pr
 
 def save_pr_code(
@@ -276,9 +351,13 @@ def save_pr_review(
     input_tokens: Optional[int] = None,
     output_tokens: Optional[int] = None,
     reviewed_files: Optional[List[str]] = None,
+    has_merge_conflict: Optional[bool] = None,
+    conflict_analysis: Optional[List[dict]] = None,
+    installation_id: Optional[int] = None,
 ) -> PRReview:
     """Creates or updates the PullRequest and records a new PRReview entry."""
-    pr = _get_or_create_pr(db, repo_name, pr_number, title=title, author=author, pr_url=pr_url)
+    pr = _get_or_create_pr(db, repo_name, pr_number, title=title, author=author, pr_url=pr_url,
+                           installation_id=installation_id)
 
     review = PRReview(
         pull_request_id=pr.id,
@@ -297,6 +376,8 @@ def save_pr_review(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         reviewed_files=json.dumps(sorted(set(reviewed_files))) if reviewed_files is not None else None,
+        has_merge_conflict=has_merge_conflict,
+        conflict_analysis=_conflict_json(conflict_analysis),
     )
     db.add(review)
     db.commit()
@@ -308,14 +389,82 @@ def get_recent_reviews(
     limit: int = 20,
     repo: Optional[str] = None,
     status: Optional[str] = None,
+    conflicts_only: bool = False,
 ) -> List[PRReview]:
-    """Retrieves recent reviews ordered by created date, optionally filtered by repo or status."""
+    """Retrieves recent reviews ordered by created date, optionally filtered by repo, status or conflicts."""
     q = db.query(PRReview)
     if repo:
         q = q.filter(PRReview.repo_name.ilike(f"%{repo}%"))
     if status:
         q = q.filter(PRReview.status == status)
+    if conflicts_only:
+        q = q.filter(PRReview.has_merge_conflict.is_(True))
     return q.order_by(PRReview.created_at.desc()).limit(limit).all()
+
+
+def get_pr_installation_id(db: Session, repo_name: str, pr_number: int) -> Optional[int]:
+    pr = db.query(PullRequest).filter(
+        PullRequest.repo_name == repo_name, PullRequest.pr_number == pr_number
+    ).first()
+    raw = getattr(pr, "installation_id", None) if pr is not None else None
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return None
+
+
+def save_conflict_resolution(
+    db: Session,
+    repo_name: str,
+    pr_number: int,
+    outcome: dict,
+    source: str = "comment",
+    requested_by: Optional[str] = None,
+    mode: Optional[str] = None,
+    conflict_analysis: Optional[List[dict]] = None,
+) -> ConflictResolution:
+    """Records the outcome of one conflict-resolution run (shown in the dashboard)."""
+    row = ConflictResolution(
+        repo_name=repo_name,
+        pr_number=pr_number,
+        source=_clip(source, 20) or "comment",
+        requested_by=_clip(requested_by, 255),
+        mode=_clip(mode, 20),
+        status=_clip(outcome.get("status") or "unknown", 30),
+        message=outcome.get("message") or outcome.get("fallback_reason"),
+        branch=_clip(outcome.get("branch"), 255),
+        commit_sha=_clip(outcome.get("commit_sha"), 100),
+        resolution_pr_url=_clip(outcome.get("resolution_pr_url"), 500),
+        conflict_analysis=_conflict_json(conflict_analysis),
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def get_conflict_resolutions(db: Session, repo_name: str, pr_number: int, limit: int = 10) -> List[ConflictResolution]:
+    return (
+        db.query(ConflictResolution)
+        .filter(ConflictResolution.repo_name == repo_name, ConflictResolution.pr_number == pr_number)
+        .order_by(ConflictResolution.id.desc())
+        .limit(limit)
+        .all()
+    )
+
+
+def get_active_resolve_job(db: Session, repo_name: str, pr_number: int) -> Optional[ReviewJob]:
+    """A queued or running conflict-resolution job for this PR, if any (prevents double submits)."""
+    return (
+        db.query(ReviewJob)
+        .filter(
+            ReviewJob.repo_name == repo_name,
+            ReviewJob.pr_number == pr_number,
+            ReviewJob.action == "resolve_conflicts",
+            ReviewJob.status.in_(("queued", "running")),
+        )
+        .order_by(ReviewJob.id.desc())
+        .first()
+    )
 
 
 def get_recent_jobs(

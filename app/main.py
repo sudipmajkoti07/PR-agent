@@ -119,12 +119,16 @@ def list_reviews(
     limit: int = Query(20, ge=1, le=200),
     repo: Optional[str] = None,
     status: Optional[str] = None,
+    conflicts_only: bool = False,
     db: Session = Depends(get_db),
 ):
     """Endpoint to inspect recent reviews stored in the database."""
     if not db:
         raise HTTPException(status_code=503, detail="Database session unavailable")
-    reviews = get_recent_reviews(db, limit=limit, repo=repo, status=status)
+    try:
+        reviews = get_recent_reviews(db, limit=limit, repo=repo, status=status, conflicts_only=conflicts_only)
+    except TypeError:
+        reviews = get_recent_reviews(db, limit=limit, repo=repo, status=status)
     return [
         {
             "id": r.id,
@@ -133,6 +137,7 @@ def list_reviews(
             "action": r.action,
             "commit_sha": r.commit_sha,
             "status": r.status,
+            "has_merge_conflict": getattr(r, "has_merge_conflict", None),
             "elapsed_seconds": getattr(r, "elapsed_seconds", None),
             "llm_calls": getattr(r, "llm_calls", None),
             "input_tokens": getattr(r, "input_tokens", None),

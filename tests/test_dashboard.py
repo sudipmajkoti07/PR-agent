@@ -16,15 +16,17 @@ from fastapi.testclient import TestClient
 # ---- fakes ------------------------------------------------------------------
 
 class FakePullRequest:
-    def __init__(self, title="Test PR", pr_url="https://github.com/test/repo/pull/1"):
+    def __init__(self, title="Test PR", pr_url="https://github.com/test/repo/pull/1", installation_id=None):
         self.title = title
         self.pr_url = pr_url
+        self.installation_id = installation_id
 
 
 class FakeReview:
     def __init__(self, id, repo_name, pr_number, action="opened", status="posted",
                  commit_sha="abc1234", summary_report="All good.",
-                 elapsed_seconds=12.4, llm_calls=4, input_tokens=4200, output_tokens=800):
+                 elapsed_seconds=12.4, llm_calls=4, input_tokens=4200, output_tokens=800,
+                 has_merge_conflict=None, conflict_analysis=None, installation_id=42):
         self.id = id
         self.repo_name = repo_name
         self.pr_number = pr_number
@@ -36,8 +38,10 @@ class FakeReview:
         self.llm_calls = llm_calls
         self.input_tokens = input_tokens
         self.output_tokens = output_tokens
+        self.has_merge_conflict = has_merge_conflict
+        self.conflict_analysis = conflict_analysis
         self.created_at = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
-        self.pull_request = FakePullRequest()
+        self.pull_request = FakePullRequest(installation_id=installation_id)
 
 
 class FakeFinding:
@@ -337,3 +341,296 @@ class TestSeverityPills:
         med_pos = result.index("medium")
         low_pos = result.index("low")
         assert crit_pos < med_pos < low_pos
+
+
+# ---- merge conflict dashboard & resolve actions -----------------------------
+
+SAMPLE_CONFLICT_JSON = """[
+  {
+    "filename": "src/pricing.py",
+    "conflict_type": "content",
+    "hunk_count": 1,
+    "file_summary": "Both branches updated tax calculation.",
+    "has_redacted_secret": false,
+    "syntax_error": null,
+    "resolution_error": null,
+    "needs_human_review": false,
+    "safe_to_commit": true,
+    "hunks": [
+      {
+        "hunk_index": 0,
+        "conflict_type": "content",
+        "ours_start_line": 10,
+        "ours_end_line": 12,
+        "theirs_start_line": 10,
+        "theirs_end_line": 11,
+        "ours_label": "feat/tax",
+        "theirs_label": "main",
+        "ours_code": "tax = subtotal * 0.08",
+        "theirs_code": "tax = subtotal * rate"
+      }
+    ],
+    "resolutions": [
+      {
+        "hunk_index": 0,
+        "strategy": "combine",
+        "confidence": 0.91,
+        "needs_human_review": false,
+        "explanation": "Use configurable rate with 0.08 default.",
+        "resolved_code": "tax = subtotal * (rate or 0.08)"
+      }
+    ]
+  }
+]"""
+
+
+class FakeResolution:
+    def __init__(self, id, status="pr_created", source="dashboard", mode="helper",
+                 branch="pragent/resolve-pr-10", commit_sha="deadbeef1234",
+                 resolution_pr_url="https://github.com/org/repo-a/pull/99",
+                 message=None, conflict_analysis=None):
+        self.id = id
+        self.status = status
+        self.source = source
+        self.mode = mode
+        self.branch = branch
+        self.commit_sha = commit_sha
+        self.resolution_pr_url = resolution_pr_url
+        self.message = message
+        self.conflict_analysis = conflict_analysis
+        self.created_at = datetime(2026, 10, 22, 13, 0, tzinfo=timezone.utc)
+
+
+class TestDashboardConflicts:
+    """Tests conflict badge, filter, detail rendering, and Resolve POST endpoint."""
+
+    def test_list_shows_conflict_badge_and_filters_conflicts(self, client, monkeypatch):
+        reviews = [
+            FakeReview(1, "org/repo-a", 10, "opened", "posted",
+                       has_merge_conflict=True, conflict_analysis=SAMPLE_CONFLICT_JSON),
+            FakeReview(2, "org/repo-a", 11, "synchronize", "posted", has_merge_conflict=False),
+        ]
+        monkeypatch.setattr("app.dashboard.get_recent_reviews",
+                            lambda db, limit=50, repo=None, status=None, conflicts_only=False: reviews)
+        resp = client.get("/dashboard")
+        assert resp.status_code == 200
+        assert "1 conflict file" in resp.text
+        assert "PR #10" in resp.text and "PR #11" in resp.text
+
+        filtered = client.get("/dashboard?conflicts=1")
+        assert filtered.status_code == 200
+        assert "PR #10" in filtered.text
+        assert "PR #11" not in filtered.text
+
+    def test_detail_renders_conflicts_hunks_ai_suggestions_and_safe_actions(self, client, monkeypatch):
+        rev = FakeReview(10, "org/repo-a", 10, "opened", "posted",
+                         has_merge_conflict=True, conflict_analysis=SAMPLE_CONFLICT_JSON)
+        monkeypatch.setattr("app.dashboard.get_review", lambda db, rid: rev if rid == 10 else None)
+        monkeypatch.setattr("app.dashboard.get_conflict_resolutions", lambda db, repo, pr, limit=10: [
+            FakeResolution(7, status="pr_created", resolution_pr_url="https://github.com/org/repo-a/pull/99"),
+            FakeResolution(6, status="pr_created", resolution_pr_url="javascript:alert(1)"),
+        ])
+        resp = client.get("/dashboard/review/10")
+        assert resp.status_code == 200
+        body = resp.text
+        assert "Merge Conflicts" in body
+        assert "src/pricing.py" in body
+        assert "tax = subtotal * 0.08" in body
+        assert "tax = subtotal * rate" in body
+        assert "tax = subtotal * (rate or 0.08)" in body
+        assert "Use configurable rate with 0.08 default." in body
+        assert "Analyze conflicts (dry-run)" in body
+        assert "Resolve via Helper PR" in body
+        assert "value='pr'" not in body
+        assert "https://github.com/org/repo-a/pull/99" in body
+        assert "javascript:alert(1)" not in body
+
+    def test_detail_hides_resolve_buttons_when_merged_or_job_active(self, client, monkeypatch):
+        # Merged PR -> no resolve buttons
+        resp_merged = client.get("/dashboard/review/3")
+        assert resp_merged.status_code == 200
+        assert "Resolve via Helper PR" not in resp_merged.text
+
+        # Active job -> shows job status instead of buttons
+        class FakeJob:
+            id = 55
+            status = "running"
+
+        monkeypatch.setattr("app.dashboard.get_active_resolve_job", lambda db, repo, pr: FakeJob())
+        resp_active = client.get("/dashboard/review/1")
+        assert resp_active.status_code == 200
+        assert "Resolve job #55 (running)" in resp_active.text
+        assert "Resolve via Helper PR" not in resp_active.text
+
+    def test_resolve_post_queues_helper_and_dry_run_jobs(self, client, monkeypatch):
+        queued = []
+
+        class FakeJob:
+            id = 88
+
+        def fake_enqueue(db, payload, action=None, delivery_id=None):
+            queued.append((action, payload))
+            return FakeJob()
+
+        monkeypatch.setattr("app.dashboard.enqueue_review", fake_enqueue)
+        monkeypatch.setattr("app.dashboard.get_active_resolve_job", lambda db, repo, pr: None)
+
+        r_helper = client.post("/dashboard/review/1/resolve", data={"mode": "helper"}, follow_redirects=False)
+        assert r_helper.status_code == 303
+        assert r_helper.headers["location"] == "/dashboard/review/1?notice=queued_helper&job_id=88"
+        assert queued[0][0] == "resolve_conflicts"
+        assert queued[0][1]["command"]["mode"] == "helper"
+        assert queued[0][1]["command"]["source"] == "dashboard"
+        assert queued[0][1]["installation"]["id"] == 42
+
+        r_dry = client.post("/dashboard/review/1/resolve", data={"mode": "dry_run"}, follow_redirects=False)
+        assert r_dry.status_code == 303
+        assert r_dry.headers["location"] == "/dashboard/review/1?notice=queued_dry_run&job_id=88"
+        assert queued[1][1]["command"]["mode"] == "dry_run"
+
+    @pytest.mark.parametrize("bad_mode", ["pr", "direct", "default", "anything"])
+    def test_resolve_post_blocks_direct_push_and_invalid_modes(self, client, bad_mode):
+        resp = client.post("/dashboard/review/1/resolve", data={"mode": bad_mode}, follow_redirects=False)
+        assert resp.status_code == 400
+
+    def test_resolve_post_blocks_cross_origin_and_requires_auth(self, client):
+        r_cors = client.post(
+            "/dashboard/review/1/resolve",
+            data={"mode": "helper"},
+            headers={"Origin": "https://evil.example"},
+            follow_redirects=False,
+        )
+        assert r_cors.status_code == 403
+
+        client.headers.pop("Authorization")
+        r_unauth = client.post("/dashboard/review/1/resolve", data={"mode": "helper"}, follow_redirects=False)
+        assert r_unauth.status_code == 401
+
+    def test_resolve_post_handles_merged_active_and_missing_installation(self, client, monkeypatch):
+        r_merged = client.post("/dashboard/review/3/resolve", data={"mode": "helper"}, follow_redirects=False)
+        assert r_merged.status_code == 303
+        assert "error=merged" in r_merged.headers["location"]
+
+        class FakeJob:
+            id = 77
+            status = "queued"
+
+        monkeypatch.setattr("app.dashboard.get_active_resolve_job", lambda db, repo, pr: FakeJob())
+        r_dup = client.post("/dashboard/review/1/resolve", data={"mode": "helper"}, follow_redirects=False)
+        assert r_dup.status_code == 303
+        assert "notice=already_running&job_id=77" in r_dup.headers["location"]
+
+        rev_no_inst = FakeReview(20, "org/repo-a", 20, "opened", "posted", installation_id=None)
+        monkeypatch.setattr("app.dashboard.get_review", lambda db, rid: rev_no_inst if rid == 20 else None)
+        monkeypatch.setattr("app.dashboard.get_active_resolve_job", lambda db, repo, pr: None)
+        monkeypatch.setattr("app.dashboard.get_pr_installation_id", lambda db, repo, pr: None)
+        monkeypatch.setattr("app.dashboard.get_installation_id_for_repo", lambda repo: None)
+        r_no_inst = client.post("/dashboard/review/20/resolve", data={"mode": "helper"}, follow_redirects=False)
+        assert r_no_inst.status_code == 303
+        assert "error=no_installation" in r_no_inst.headers["location"]
+
+
+class TestDashboardConflictPersistence:
+    """SQLite DB persistence, secret redaction, and dashboard source in process_conflict_resolution."""
+
+    def _make_db(self):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from app.database import Base
+        import app.models  # noqa: F401
+        engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(engine)
+        return sessionmaker(bind=engine)
+
+    def test_db_stores_conflicts_redacts_secrets_and_filters(self):
+        from app.db_service import (
+            save_pr_review, get_recent_reviews, get_pr_installation_id,
+            save_conflict_resolution, get_conflict_resolutions, parse_conflict_analysis,
+        )
+        Session = self._make_db()
+        db = Session()
+        try:
+            analysis = [{
+                "filename": "cfg.py",
+                "conflict_type": "content",
+                "hunks": [{"hunk_index": 0, "ours_code": 'API_KEY = "sk-proj-1234567890abcdefghij12345"'}],
+                "resolutions": [{"hunk_index": 0, "resolved_code": 'API_KEY = "sk-proj-1234567890abcdefghij12345"'}],
+            }]
+            r1 = save_pr_review(
+                db, "org/repo", 1, "opened", summary_report="s1",
+                has_merge_conflict=True, conflict_analysis=analysis, installation_id=9001,
+            )
+            save_pr_review(db, "org/repo", 2, "opened", summary_report="s2", has_merge_conflict=False)
+
+            assert get_pr_installation_id(db, "org/repo", 1) == 9001
+            only_c = get_recent_reviews(db, conflicts_only=True)
+            assert [r.id for r in only_c] == [r1.id]
+
+            stored = parse_conflict_analysis(r1.conflict_analysis)
+            assert "sk-proj-" not in r1.conflict_analysis
+            assert "[REDACTED]" in stored[0]["hunks"][0]["ours_code"]
+
+            save_conflict_resolution(
+                db, "org/repo", 1,
+                {"status": "pr_created", "branch": "pragent/resolve-pr-1", "resolution_pr_url": "https://github.com/org/repo/pull/9"},
+                source="dashboard", requested_by="dashboard", mode="helper", conflict_analysis=analysis,
+            )
+            res = get_conflict_resolutions(db, "org/repo", 1)
+            assert len(res) == 1
+            assert res[0].source == "dashboard"
+            assert res[0].resolution_pr_url == "https://github.com/org/repo/pull/9"
+            assert "sk-proj-" not in (res[0].conflict_analysis or "")
+        finally:
+            db.close()
+
+    def test_process_conflict_resolution_dashboard_source_rules(self, monkeypatch):
+        from contextlib import nullcontext
+        from app import review_service as rs
+        from app.db_service import get_conflict_resolutions
+        from app.repo_config import RepoConfig
+
+        Session = self._make_db()
+        monkeypatch.setattr(rs, "SessionLocal", Session)
+        monkeypatch.setattr(rs, "github_review_session", nullcontext)
+        monkeypatch.setattr(rs, "load_repo_config", lambda p: RepoConfig())
+        monkeypatch.setattr(rs, "fetch_pull_request_payload", lambda p: {
+            "number": 7, "state": "open", "merged": False,
+            "base": {"ref": "main"}, "head": {"ref": "feat", "sha": "abc1234"},
+            "user": {"login": "alice"},
+        })
+        monkeypatch.setattr(rs, "fetch_pr_files", lambda p: [])
+        monkeypatch.setattr(rs, "fetch_conflict_context", lambda p, pr_files=None: {
+            "candidates": [{
+                "filename": "a.py", "ancestor": "x = 1\n", "ours": "x = 2\n", "theirs": "x = 3\n",
+            }]
+        })
+        monkeypatch.setattr(rs, "analyze_and_resolve_conflicts", lambda cfs, **kw: cfs)
+        posted = []
+        monkeypatch.setattr(rs, "post_pr_comment", lambda p, body: posted.append(body))
+
+        # 1. Dashboard blocks direct push (`mode="pr"`) without touching GitHub
+        blocked = rs.process_conflict_resolution({
+            "repository": {"full_name": "org/repo"},
+            "pull_request": {"number": 7},
+            "command": {"name": "resolve", "mode": "pr", "source": "dashboard", "user": "dashboard"},
+        })
+        assert blocked["status"] == "error"
+        assert posted == []
+
+        # 2. Dashboard dry_run succeeds without commenter write check and without spamming PR comments
+        dry = rs.process_conflict_resolution({
+            "repository": {"full_name": "org/repo"},
+            "pull_request": {"number": 7},
+            "command": {"name": "resolve", "mode": "dry_run", "source": "dashboard", "user": "dashboard"},
+        })
+        assert dry["status"] == "dry_run"
+        assert posted == []
+
+        db = Session()
+        try:
+            rows = get_conflict_resolutions(db, "org/repo", 7)
+            assert len(rows) == 2
+            assert rows[0].status == "dry_run"
+            assert "a.py" in (rows[0].conflict_analysis or "")
+        finally:
+            db.close()

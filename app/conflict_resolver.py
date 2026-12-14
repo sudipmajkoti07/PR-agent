@@ -124,6 +124,8 @@ class ConflictHunk:
             "theirs_code": self.theirs_code,
             "context_before": self.context_before,
             "context_after": self.context_after,
+            "ours_label": self.ours_label,
+            "theirs_label": self.theirs_label,
         }
 
 

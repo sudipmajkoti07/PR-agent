@@ -54,8 +54,8 @@ def _should_skip(filename: str) -> bool:
     return base in SKIP_FILENAMES or filename.lower().endswith(SKIP_SUFFIXES)
 
 
-def _get_github_client(payload: dict) -> Github:
-    """Raises instead of returning None: a missing client must not look like an empty, reviewed PR."""
+def _app_credentials() -> Tuple[str, str]:
+    """Returns (app_id, private_key) of the GitHub App or raises if not configured."""
     app_id = os.getenv("GITHUB_APP_ID")
     key_path = os.getenv("GITHUB_PRIVATE_KEY_PATH", "github_app_key.pem")
     private_key = os.getenv("GITHUB_PRIVATE_KEY")
@@ -69,6 +69,29 @@ def _get_github_client(payload: dict) -> Github:
 
     if not app_id or not private_key:
         raise RuntimeError("GitHub App not configured: missing GITHUB_APP_ID or private key")
+    return app_id, private_key
+
+
+def get_installation_id_for_repo(repo_name: str) -> Optional[int]:
+    """Looks up this GitHub App's installation id for `owner/repo` (None if not installed / not configured).
+
+    Used by dashboard actions on PRs whose webhook payload (and installation id) was not stored.
+    """
+    owner, _, repo = (repo_name or "").partition("/")
+    if not owner or not repo:
+        return None
+    try:
+        app_id, private_key = _app_credentials()
+        installation = GithubIntegration(app_id, private_key, timeout=GITHUB_TIMEOUT).get_repo_installation(owner, repo)
+        return int(installation.id)
+    except Exception as e:
+        logger.warning("Could not look up GitHub App installation for %s: %s", repo_name, e)
+        return None
+
+
+def _get_github_client(payload: dict) -> Github:
+    """Raises instead of returning None: a missing client must not look like an empty, reviewed PR."""
+    app_id, private_key = _app_credentials()
 
     # Get Installation ID from webhook payload
     installation_id = payload.get("installation", {}).get("id")
