@@ -255,7 +255,9 @@ class TestDashboardDetail:
     def test_detail_shows_inline_indicator(self, client):
         resp = client.get("/dashboard/review/1")
         html = resp.text
-        assert "💬" in html
+        assert "class='inline-tag'" in html
+        assert "<span>Inline</span>" in html
+        assert "Posted as an inline GitHub PR comment" in html
 
     def test_detail_shows_summary_report(self, client):
         resp = client.get("/dashboard/review/1")
@@ -795,4 +797,62 @@ class TestDashboardEnterpriseUI:
         assert "Agent &amp; Static Analysis Diagnostics" in body
         assert "Static: ruff" in body
         assert "All checks passed!" in body
+
+    def test_inline_scripts_have_valid_js_syntax(self, client):
+        import re
+        import shutil
+        import subprocess
+        import tempfile
+
+        for path in ("/dashboard", "/dashboard/review/1"):
+            resp = client.get(path)
+            assert resp.status_code == 200
+            scripts = re.findall(r"<script>([\s\S]*?)</script>", resp.text)
+            assert len(scripts) >= 2
+            for idx, script in enumerate(scripts):
+                # Regression guard against unescaped Python '\n' inside JS string literals
+                assert ".join('\n')" not in script
+                node = shutil.which("node")
+                if node:
+                    with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+                        tf.write(script)
+                        tmp_path = tf.name
+                    try:
+                        proc = subprocess.run([node, "--check", tmp_path], capture_output=True, text=True)
+                        assert proc.returncode == 0, f"JS syntax error in {path} script #{idx}: {proc.stderr}"
+                    finally:
+                        import os
+                        os.unlink(tmp_path)
+
+    def test_markdown_renders_underscore_italics_and_upgrades_severity_tables(self, client, monkeypatch):
+        md_summary = (
+            "## 🤖 PR Review Summary\n\n"
+            "Summary mentions `bug_logic` and failed_to_post safely alongside _needs human review_.\n\n"
+            "| Severity | Location | Finding |\n"
+            "|---|---|---|\n"
+            "| 🔴 critical | `src/app.js:12` 💬 | Bad loop condition |\n\n"
+            "_Tip: comment `/pragent resolve` to open a helper PR._"
+        )
+        rev = FakeReview(51, "org/repo-a", 16, "opened", "posted", summary_report=md_summary)
+        monkeypatch.setattr("app.dashboard.get_review", lambda db, rid: rev if rid == 51 else None)
+        resp = client.get("/dashboard/review/51")
+        assert resp.status_code == 200
+        body = resp.text
+        assert "<h2 class='md-h2'>PR Review Summary</h2>" in body
+        assert "<em>needs human review</em>" in body
+        assert "failed_to_post" in body and "<em>to</em>" not in body
+        assert "<span class='pill critical'><span class='dot'></span>critical</span>" in body
+        assert "<em>Tip: comment <code class='inline-code'>/pragent resolve</code> to open a helper PR.</em>" in body
+        # Raw markdown remains intact in hidden raw view for Copy / Raw toggle
+        assert "## 🤖 PR Review Summary" in body
+
+    def test_code_disables_ligatures_and_conflict_zero_findings_bar_is_neutral(self, client, monkeypatch):
+        rev = FakeReview(70, "org/repo-a", 17, "opened", "posted", has_merge_conflict=True)
+        monkeypatch.setattr("app.dashboard.get_review", lambda db, rid: rev if rid == 70 else None)
+        monkeypatch.setattr("app.dashboard.get_findings_for_review", lambda db, rid: [])
+        resp = client.get("/dashboard/review/70")
+        assert resp.status_code == 200
+        body = resp.text
+        assert "font-variant-ligatures: none" in body
+        assert "seg-neutral" in body
 
