@@ -5,7 +5,7 @@ import os
 from typing import Optional, List, Tuple, Dict
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from app.models import (
     ConflictResolution, PullRequest, PRReview, PRFile, StaticAnalysisResult, ReviewFinding, ReviewJob, FindingFeedback,
 )
@@ -89,7 +89,12 @@ def save_findings(db: Session, review_id: int, findings: List[dict], posted_inli
     db.commit()
 
 def get_review(db: Session, review_id: int) -> Optional[PRReview]:
-    return db.query(PRReview).filter(PRReview.id == review_id).first()
+    return (
+        db.query(PRReview)
+        .options(joinedload(PRReview.pull_request))
+        .filter(PRReview.id == review_id)
+        .first()
+    )
 
 def get_findings_for_review(db: Session, review_id: int) -> List[ReviewFinding]:
     return db.query(ReviewFinding).filter(ReviewFinding.review_id == review_id).all()
@@ -392,7 +397,7 @@ def get_recent_reviews(
     conflicts_only: bool = False,
 ) -> List[PRReview]:
     """Retrieves recent reviews ordered by created date, optionally filtered by repo, status or conflicts."""
-    q = db.query(PRReview)
+    q = db.query(PRReview).options(joinedload(PRReview.pull_request))
     if repo:
         q = q.filter(PRReview.repo_name.ilike(f"%{repo}%"))
     if status:

@@ -7,10 +7,53 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
 from app.auth import require_dashboard_auth
+from app.dashboard_ui import (
+    BODY_SCRIPT,
+    CSS,
+    HEAD_SCRIPT,
+    ICO_ALERT,
+    ICO_BACK,
+    ICO_BRAND,
+    ICO_CHECK,
+    ICO_CHEVRON,
+    ICO_CLOCK,
+    ICO_CONFLICT,
+    ICO_COPY,
+    ICO_EXT,
+    ICO_FILE,
+    ICO_GIT_COMMIT,
+    ICO_INFO,
+    ICO_KEYBOARD,
+    ICO_LOCK,
+    ICO_MOON,
+    ICO_QUEUE,
+    ICO_REFRESH,
+    ICO_REVIEWS,
+    ICO_SEARCH,
+    ICO_SHIELD,
+    ICO_SPARK,
+    ICO_SUN,
+    ICO_TERMINAL,
+    ICO_USER,
+    diff_line_stats,
+    format_inline_markdown,
+    render_diff_html,
+    render_markdown,
+    render_numbered_code,
+    safe_https_url,
+)
 from app.database import get_db
 from app.db_service import (
-    get_recent_reviews, get_recent_jobs, get_review, get_findings_for_review, count_findings_by_review,
-    get_pr_files_for_review, get_conflict_resolutions, get_active_resolve_job, get_pr_installation_id,
+    get_recent_reviews,
+    get_recent_jobs,
+    get_review,
+    get_findings_for_review,
+    count_findings_by_review,
+    get_pr_files_for_review,
+    get_conflict_resolutions,
+    get_active_resolve_job,
+    get_pr_installation_id,
+    get_static_results,
     parse_conflict_analysis,
 )
 from app.github_integration import get_installation_id_for_repo
@@ -20,1277 +63,86 @@ from app.schemas import SEVERITY_ORDER, SEVERITY_ICON  # noqa: F401
 
 router = APIRouter(dependencies=[Depends(require_dashboard_auth)])
 
-# Minimal crisp inline SVG icons (14px-18px, stroke 1.75) for mature SaaS polish
-_ICO_BRAND = (
-    "<svg viewBox='0 0 24 24' width='16' height='16' fill='none' stroke='currentColor' "
-    "stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<circle cx='6' cy='6' r='2.5'/><circle cx='18' cy='18' r='2.5'/>"
-    "<path d='M6 8.5v9.5M18 15.5V10a4 4 0 0 0-4-4h-2.5'/><path d='m13.5 3.5-2.5 2.5 2.5 2.5'/></svg>"
-)
-_ICO_SEARCH = (
-    "<svg viewBox='0 0 24 24' width='15' height='15' fill='none' stroke='currentColor' "
-    "stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<circle cx='11' cy='11' r='7'/><path d='m20 20-3.5-3.5'/></svg>"
-)
-_ICO_REVIEWS = (
-    "<svg viewBox='0 0 24 24' width='15' height='15' fill='none' stroke='currentColor' "
-    "stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<path d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/>"
-    "<path d='M14 2v6h6M9 13h6M9 17h4'/></svg>"
-)
-_ICO_SHIELD = (
-    "<svg viewBox='0 0 24 24' width='15' height='15' fill='none' stroke='currentColor' "
-    "stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<path d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/>"
-    "<path d='M12 8v4M12 16h.01'/></svg>"
-)
-_ICO_CONFLICT = (
-    "<svg viewBox='0 0 24 24' width='15' height='15' fill='none' stroke='currentColor' "
-    "stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<circle cx='18' cy='18' r='3'/><circle cx='6' cy='6' r='3'/>"
-    "<path d='M6 21V9a9 9 0 0 0 9 9'/><path d='M13 6h5v5'/></svg>"
-)
-_ICO_CLOCK = (
-    "<svg viewBox='0 0 24 24' width='15' height='15' fill='none' stroke='currentColor' "
-    "stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<circle cx='12' cy='12' r='9'/><path d='M12 7v5l3 2'/></svg>"
-)
-_ICO_EXT = (
-    "<svg viewBox='0 0 24 24' width='13' height='13' fill='none' stroke='currentColor' "
-    "stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<path d='M7 17 17 7M8 7h9v9'/></svg>"
-)
-_ICO_BACK = (
-    "<svg viewBox='0 0 24 24' width='14' height='14' fill='none' stroke='currentColor' "
-    "stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<path d='M19 12H5M12 19l-7-7 7-7'/></svg>"
-)
-_ICO_CHEVRON = (
-    "<svg class='chev' viewBox='0 0 24 24' width='14' height='14' fill='none' stroke='currentColor' "
-    "stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<path d='m9 18 6-6-6-6'/></svg>"
-)
-_ICO_ALERT = (
-    "<svg viewBox='0 0 24 24' width='15' height='15' fill='none' stroke='currentColor' "
-    "stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<path d='M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z'/>"
-    "<path d='M12 9v4M12 17h.01'/></svg>"
-)
-_ICO_CHECK = (
-    "<svg viewBox='0 0 24 24' width='15' height='15' fill='none' stroke='currentColor' "
-    "stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<circle cx='12' cy='12' r='9'/><path d='m9 12 2 2 4-4'/></svg>"
-)
-_ICO_INFO = (
-    "<svg viewBox='0 0 24 24' width='15' height='15' fill='none' stroke='currentColor' "
-    "stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<circle cx='12' cy='12' r='9'/><path d='M12 16v-4M12 8h.01'/></svg>"
-)
-_ICO_SPARK = (
-    "<svg viewBox='0 0 24 24' width='14' height='14' fill='none' stroke='currentColor' "
-    "stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<path d='M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z'/></svg>"
-)
-_ICO_LOCK = (
-    "<svg viewBox='0 0 24 24' width='13' height='13' fill='none' stroke='currentColor' "
-    "stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<rect x='4' y='11' width='16' height='10' rx='2'/><path d='M8 11V7a4 4 0 0 1 8 0v4'/></svg>"
-)
-_ICO_FILE = (
-    "<svg viewBox='0 0 24 24' width='14' height='14' fill='none' stroke='currentColor' "
-    "stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<path d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/><path d='M14 2v6h6'/></svg>"
-)
-_ICO_SUN = (
-    "<svg class='ico-sun' viewBox='0 0 24 24' width='15' height='15' fill='none' stroke='currentColor' "
-    "stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<circle cx='12' cy='12' r='4'/>"
-    "<path d='M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41'/></svg>"
-)
-_ICO_MOON = (
-    "<svg class='ico-moon' viewBox='0 0 24 24' width='15' height='15' fill='none' stroke='currentColor' "
-    "stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<path d='M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z'/></svg>"
-)
-_ICO_COPY = (
-    "<svg viewBox='0 0 24 24' width='13' height='13' fill='none' stroke='currentColor' "
-    "stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<rect x='9' y='9' width='13' height='13' rx='2'/><path d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/></svg>"
-)
-_ICO_REFRESH = (
-    "<svg viewBox='0 0 24 24' width='13' height='13' fill='none' stroke='currentColor' "
-    "stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
-    "<path d='M21 12a9 9 0 1 1-2.64-6.36L21 8'/><path d='M21 3v5h-5'/></svg>"
-)
-
-CSS = """
-:root {
-  color-scheme: light;
-  --site: #f8f9fc;
-  --bg: #ffffff;
-  --card: #ffffff;
-  --surface-subtle: #f6f8fc;
-  --surface-hover: #f5f8ff;
-  --fg: #0c0d12;
-  --muted: #646b7a;
-  --muted-soft: #858d9e;
-  --primary: #1062d4;
-  --primary-hover: #0a4eb0;
-  --primary-bright: #1677f2;
-  --primary-fg: #ffffff;
-  --blue-wash: #eef4ff;
-  --blue-wash-2: #dce8fe;
-  --border: #e3eaf6;
-  --border-strong: #cfd9ec;
-  --ring: rgba(16, 98, 212, 0.22);
-  --ink-btn: #0c0d12;
-  --ink-btn-hover: #1d212c;
-  --ink-btn-fg: #ffffff;
-  --code-bg: #f4f7fc;
-  --code-border: #e3eaf6;
-  --code-fg: #1e293b;
-  --success: #16794b;
-  --success-bg: #ecfdf5;
-  --success-border: #bbf7d0;
-  --destructive: #c42b1c;
-  --destructive-bg: #fef2f2;
-  --destructive-border: #fecaca;
-  --high: #b53a08;
-  --high-bg: #fff7ed;
-  --high-border: #fed7aa;
-  --warning: #a14908;
-  --warning-bg: #fffbeb;
-  --warning-border: #fde68a;
-  --conflict: #be123c;
-  --conflict-bg: #fff1f2;
-  --conflict-border: #fecdd3;
-  --info: #475569;
-  --info-bg: #f1f5f9;
-  --info-border: #e2e8f0;
-  --nav-bg: rgba(255, 255, 255, 0.84);
-  --nav-border: rgba(12, 13, 18, 0.08);
-  --surface-shadow: 0 0 0 1px rgba(15, 23, 42, 0.04), 0 1px 2px rgba(15, 23, 42, 0.04);
-  --surface-shadow-hover: 0 0 0 1px rgba(22, 119, 242, 0.22), 0 8px 24px -6px rgba(22, 119, 242, 0.14);
-  --nav-shadow: 0 8px 28px -10px rgba(15, 23, 42, 0.10);
-  --btn-primary-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), inset 0 -1px 0 rgba(11, 94, 214, 0.25), 0 1px 2px rgba(16, 24, 40, 0.10), 0 6px 18px -6px rgba(22, 119, 242, 0.44);
-  --brand-grad: linear-gradient(135deg, #0b5ed6, #1677f2 58%, #2a93ff);
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-}
-
-[data-theme="dark"] {
-  color-scheme: dark;
-  --site: #0b0e14;
-  --bg: #10151f;
-  --card: #141a26;
-  --surface-subtle: #111724;
-  --surface-hover: #192132;
-  --fg: #f1f5f9;
-  --muted: #94a3b8;
-  --muted-soft: #64748b;
-  --primary: #3b82f6;
-  --primary-hover: #2563eb;
-  --primary-bright: #60a5fa;
-  --primary-fg: #ffffff;
-  --blue-wash: rgba(59, 130, 246, 0.14);
-  --blue-wash-2: rgba(59, 130, 246, 0.24);
-  --border: #232d40;
-  --border-strong: #2e3b54;
-  --ring: rgba(59, 130, 246, 0.32);
-  --ink-btn: #f1f5f9;
-  --ink-btn-hover: #ffffff;
-  --ink-btn-fg: #0b0e14;
-  --code-bg: #0d121c;
-  --code-border: #232d40;
-  --code-fg: #e2e8f0;
-  --success: #34d399;
-  --success-bg: rgba(16, 185, 129, 0.14);
-  --success-border: rgba(52, 211, 153, 0.28);
-  --destructive: #f87171;
-  --destructive-bg: rgba(239, 68, 68, 0.14);
-  --destructive-border: rgba(248, 113, 113, 0.28);
-  --high: #fb923c;
-  --high-bg: rgba(249, 115, 22, 0.14);
-  --high-border: rgba(251, 146, 60, 0.28);
-  --warning: #fbbf24;
-  --warning-bg: rgba(245, 158, 11, 0.14);
-  --warning-border: rgba(251, 191, 36, 0.28);
-  --conflict: #fb7185;
-  --conflict-bg: rgba(244, 63, 94, 0.14);
-  --conflict-border: rgba(251, 113, 133, 0.30);
-  --info: #94a3b8;
-  --info-bg: #1b2333;
-  --info-border: #2a364c;
-  --nav-bg: rgba(16, 21, 31, 0.84);
-  --nav-border: rgba(255, 255, 255, 0.08);
-  --surface-shadow: 0 1px 2px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(255, 255, 255, 0.03);
-  --surface-shadow-hover: 0 0 0 1px rgba(59, 130, 246, 0.34), 0 10px 26px -10px rgba(0, 0, 0, 0.55);
-  --nav-shadow: 0 10px 30px -10px rgba(0, 0, 0, 0.50);
-  --btn-primary-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), 0 6px 18px -6px rgba(59, 130, 246, 0.45);
-}
-
-*, *::before, *::after { box-sizing: border-box; }
-html { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; scroll-behavior: smooth; }
-body {
-  margin: 0;
-  font-family: var(--font-sans);
-  letter-spacing: -0.008em;
-  background:
-    radial-gradient(960px 380px at 50% -110px, rgba(22, 119, 242, 0.07), transparent 72%),
-    var(--site);
-  color: var(--fg);
-  line-height: 1.5;
-  min-height: 100vh;
-}
-[data-theme="dark"] body {
-  background:
-    radial-gradient(960px 380px at 50% -110px, rgba(59, 130, 246, 0.11), transparent 72%),
-    var(--site);
-}
-
-a { color: var(--primary); text-decoration: none; transition: color 0.15s ease; }
-a:hover { color: var(--primary-hover); }
-
-/* Floating Clipout-style glassmorphic pill navbar */
-.topbar-shell {
-  position: sticky;
-  top: 0;
-  z-index: 40;
-  padding: 14px 20px 8px;
-  pointer-events: none;
-}
-.topbar {
-  pointer-events: auto;
-  max-width: 1180px;
-  margin: 0 auto;
-  height: 54px;
-  padding: 0 10px 0 16px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  background: var(--nav-bg);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  border: 1px solid var(--nav-border);
-  border-radius: 9999px;
-  box-shadow: var(--nav-shadow);
-}
-.brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  color: var(--fg);
-  font-weight: 700;
-  font-size: 15px;
-  letter-spacing: -0.025em;
-}
-.brand:hover { color: var(--fg); }
-.brand-mark {
-  width: 28px;
-  height: 28px;
-  border-radius: 9px;
-  background: var(--brand-grad);
-  color: #ffffff;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 3px 10px -2px rgba(16, 98, 212, 0.45);
-}
-.nav-links {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-.nav-link {
-  color: var(--muted);
-  font-size: 13.5px;
-  font-weight: 500;
-  padding: 6px 12px;
-  border-radius: 9999px;
-  transition: color 0.15s ease, background 0.15s ease;
-}
-.nav-link:hover { color: var(--fg); background: var(--blue-wash); }
-.nav-link.active { color: var(--primary); background: var(--blue-wash); font-weight: 600; }
-.nav-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.icon-btn {
-  width: 34px;
-  height: 34px;
-  border-radius: 9999px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
-}
-.icon-btn:hover { color: var(--fg); border-color: var(--border-strong); background: var(--blue-wash); }
-.ico-sun { display: none; }
-[data-theme="dark"] .ico-sun { display: block; }
-[data-theme="dark"] .ico-moon { display: none; }
-
-/* Main container */
-.wrap {
-  max-width: 1180px;
-  margin: 0 auto;
-  padding: 24px 20px 64px;
-}
-
-/* Page header */
-.page-head {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-  margin-bottom: 22px;
-}
-.eyebrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 4px 11px;
-  border-radius: 9999px;
-  background: var(--bg);
-  border: 1px solid rgba(16, 98, 212, 0.20);
-  color: var(--primary);
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  margin-bottom: 10px;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-}
-.eyebrow-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 9999px;
-  background: var(--primary-bright);
-  box-shadow: 0 0 0 3px var(--blue-wash-2);
-}
-h1 {
-  font-size: clamp(24px, 3vw, 32px);
-  font-weight: 650;
-  letter-spacing: -0.032em;
-  line-height: 1.12;
-  margin: 0;
-  color: var(--fg);
-}
-.sub {
-  color: var(--muted);
-  font-size: 14.5px;
-  margin-top: 6px;
-  line-height: 1.5;
-}
-.head-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-/* KPI summary strip */
-.kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
-  margin-bottom: 22px;
-}
-@media (max-width: 960px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 540px) { .kpi-grid { grid-template-columns: 1fr; } }
-
-.kpi {
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  padding: 16px 18px;
-  box-shadow: var(--surface-shadow);
-  transition: box-shadow 0.2s ease, border-color 0.2s ease, transform 0.2s ease;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  color: inherit;
-}
-a.kpi:hover {
-  border-color: rgba(16, 98, 212, 0.34);
-  box-shadow: var(--surface-shadow-hover);
-  transform: translateY(-1px);
-  color: inherit;
-}
-.kpi-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-.kpi-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--muted);
-  letter-spacing: 0.01em;
-}
-.kpi-ico {
-  width: 30px;
-  height: 30px;
-  border-radius: 9px;
-  background: var(--blue-wash);
-  color: var(--primary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-.kpi-ico.warn { background: var(--conflict-bg); color: var(--conflict); }
-.kpi-ico.ok { background: var(--success-bg); color: var(--success); }
-.kpi-val {
-  font-size: 26px;
-  font-weight: 650;
-  letter-spacing: -0.03em;
-  line-height: 1.1;
-  font-variant-numeric: tabular-nums;
-  color: var(--fg);
-}
-.kpi-sub {
-  font-size: 12.5px;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
-
-/* Filter toolbar */
-.filter-card {
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  padding: 12px 14px;
-  margin-bottom: 18px;
-  box-shadow: var(--surface-shadow);
-}
-.filters {
-  display: flex;
-  gap: 10px;
-  flex-wrap: wrap;
-  align-items: center;
-  margin: 0;
-}
-.search-wrap {
-  position: relative;
-  flex: 1 1 240px;
-  min-width: 200px;
-}
-.search-wrap svg {
-  position: absolute;
-  left: 12px;
-  top: 50%;
-  transform: translateY(-50%);
-  color: var(--muted-soft);
-  pointer-events: none;
-}
-.search-kbd {
-  position: absolute;
-  right: 10px;
-  top: 50%;
-  transform: translateY(-50%);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--muted-soft);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  padding: 1px 6px;
-  line-height: 1.4;
-  pointer-events: none;
-}
-.filters input[type="text"],
-.filters select {
-  height: 38px;
-  background: var(--surface-subtle);
-  color: var(--fg);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 0 12px;
-  font-size: 13.5px;
-  font-family: inherit;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
-}
-.filters input[type="text"] {
-  width: 100%;
-  padding-left: 36px;
-  padding-right: 34px;
-}
-.filters select {
-  padding-right: 28px;
-  cursor: pointer;
-}
-.filters input[type="text"]:hover,
-.filters select:hover {
-  border-color: var(--border-strong);
-  background: var(--bg);
-}
-.filters input[type="text"]:focus,
-.filters select:focus {
-  outline: none;
-  background: var(--bg);
-  border-color: var(--primary);
-  box-shadow: 0 0 0 3px var(--ring);
-}
-.filters input::placeholder { color: var(--muted-soft); }
-
-/* Buttons (Clipout pill language) */
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  height: 36px;
-  padding: 0 14px;
-  border-radius: 9999px;
-  font-size: 13px;
-  font-weight: 600;
-  font-family: inherit;
-  cursor: pointer;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--fg);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-  transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, color 0.15s ease, transform 0.12s ease;
-  text-decoration: none;
-  white-space: nowrap;
-}
-.btn:hover {
-  background: var(--blue-wash);
-  border-color: rgba(16, 98, 212, 0.36);
-  color: var(--fg);
-  text-decoration: none;
-}
-.btn-ink {
-  background: var(--ink-btn);
-  border-color: transparent;
-  color: var(--ink-btn-fg);
-  height: 38px;
-  padding: 0 16px;
-}
-.btn-ink:hover {
-  background: var(--ink-btn-hover);
-  border-color: transparent;
-  color: var(--ink-btn-fg);
-}
-.btn-primary {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.03) 55%, transparent), var(--primary);
-  border-color: transparent;
-  color: var(--primary-fg);
-  box-shadow: var(--btn-primary-shadow);
-}
-.btn-primary:hover {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.02) 55%, transparent), var(--primary-hover);
-  border-color: transparent;
-  color: var(--primary-fg);
-  transform: translateY(-0.5px);
-}
-.btn-ghost {
-  background: transparent;
-  border-color: transparent;
-  box-shadow: none;
-  color: var(--muted);
-}
-.btn-ghost:hover {
-  background: var(--blue-wash);
-  border-color: transparent;
-  color: var(--fg);
-}
-.btn-sm { height: 30px; padding: 0 11px; font-size: 12px; }
-
-/* Cards & section headers */
-.card {
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  overflow: hidden;
-  box-shadow: var(--surface-shadow);
-}
-.card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 14px 18px;
-  border-bottom: 1px solid var(--border);
-  background: var(--card);
-}
-.card-title-row {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  flex-wrap: wrap;
-}
-.card-title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 650;
-  letter-spacing: -0.018em;
-  color: var(--fg);
-}
-.count-chip {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 9px;
-  border-radius: 9999px;
-  font-size: 11.5px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  background: var(--blue-wash);
-  color: var(--primary);
-  border: 1px solid var(--blue-wash-2);
-}
-.sec-wrap {
-  margin-top: 26px;
-}
-.sec {
-  margin: 28px 0 12px;
-  font-size: 17px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
-  color: var(--fg);
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-/* Tables */
-.table-scroll { width: 100%; overflow-x: auto; }
-table { width: 100%; border-collapse: collapse; }
-th, td {
-  padding: 13px 16px;
-  text-align: left;
-  border-bottom: 1px solid var(--border);
-  vertical-align: top;
-  font-size: 13.5px;
-}
-thead th {
-  background: var(--surface-subtle);
-  color: var(--muted);
-  font-weight: 600;
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  white-space: nowrap;
-  padding-top: 11px;
-  padding-bottom: 11px;
-}
-tbody tr:last-child td { border-bottom: none; }
-tbody tr { transition: background 0.12s ease; }
-tbody tr:hover { background: var(--surface-hover); }
-.num, .ts { font-variant-numeric: tabular-nums; white-space: nowrap; }
-.ts { color: var(--muted); font-size: 12.5px; }
-.rev-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-weight: 600;
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-  color: var(--primary);
-  padding: 3px 9px;
-  border-radius: 8px;
-  background: var(--blue-wash);
-  border: 1px solid transparent;
-  transition: border-color 0.15s ease, background 0.15s ease;
-}
-.rev-link:hover {
-  background: var(--blue-wash-2);
-  border-color: rgba(16, 98, 212, 0.25);
-  color: var(--primary-hover);
-}
-.repo-name {
-  font-weight: 600;
-  color: var(--fg);
-  word-break: break-word;
-}
-.pr-cell {
-  white-space: nowrap;
-  font-weight: 500;
-  color: var(--fg);
-}
-.pr-link {
-  color: var(--fg);
-  font-weight: 600;
-}
-.pr-link:hover {
-  color: var(--primary);
-}
-.card-meta {
-  font-size: 12.5px;
-  color: var(--muted);
-}
-.filter-chips {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.filter-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 9px;
-  border-radius: 9999px;
-  font-size: 11.5px;
-  font-weight: 500;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  color: var(--muted);
-}
-.event-chip {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: 6px;
-  font-size: 12px;
-  font-weight: 500;
-  background: var(--surface-subtle);
-  color: var(--muted);
-  border: 1px solid var(--border);
-  white-space: nowrap;
-}
-.telem {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--muted);
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-
-/* Semantic pills with refined dot indicators */
-.pill-group { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
-.pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2.5px 9px;
-  border-radius: 9999px;
-  font-size: 11.5px;
-  font-weight: 600;
-  line-height: 1.45;
-  white-space: nowrap;
-  border: 1px solid var(--border);
-  background: var(--info-bg);
-  color: var(--info);
-}
-.pill .dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 9999px;
-  background: currentColor;
-  flex-shrink: 0;
-}
-.pill.critical { background: var(--destructive-bg); color: var(--destructive); border-color: var(--destructive-border); }
-.pill.high { background: var(--high-bg); color: var(--high); border-color: var(--high-border); }
-.pill.medium { background: var(--warning-bg); color: var(--warning); border-color: var(--warning-border); }
-.pill.low { background: var(--blue-wash); color: var(--primary); border-color: var(--blue-wash-2); }
-.pill.info { background: var(--info-bg); color: var(--info); border-color: var(--info-border); }
-.pill.ok { background: var(--success-bg); color: var(--success); border-color: var(--success-border); }
-.pill.bad { background: var(--destructive-bg); color: var(--destructive); border-color: var(--destructive-border); }
-.pill.conflict { background: var(--conflict-bg); color: var(--conflict); border-color: var(--conflict-border); margin-left: 4px; }
-
-.mut { color: var(--muted); }
-code {
-  font-family: var(--font-mono);
-  background: var(--code-bg);
-  border: 1px solid var(--code-border);
-  color: var(--code-fg);
-  padding: 1.5px 6px;
-  border-radius: 6px;
-  font-size: 12px;
-}
-
-/* Empty states */
-.empty-state {
-  text-align: center;
-  padding: 40px 20px;
-  color: var(--muted);
-}
-.empty-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--fg);
-  margin-bottom: 4px;
-}
-.empty-desc {
-  font-size: 13px;
-  color: var(--muted);
-}
-
-/* Review detail hero card */
-.breadcrumb {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--muted);
-  padding: 5px 12px 5px 9px;
-  border-radius: 9999px;
-  background: var(--card);
-  border: 1px solid var(--border);
-  box-shadow: var(--surface-shadow);
-  margin-bottom: 16px;
-  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
-}
-.breadcrumb:hover {
-  color: var(--fg);
-  border-color: rgba(16, 98, 212, 0.34);
-  background: var(--blue-wash);
-}
-.hero-card {
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 18px;
-  overflow: hidden;
-  box-shadow: var(--surface-shadow);
-  margin-bottom: 22px;
-}
-.hero-accent {
-  height: 3px;
-  background: var(--brand-grad);
-}
-.hero-body {
-  padding: 20px 22px 18px;
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-}
-.hero-title-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.hero-pr-title {
-  margin-top: 8px;
-  font-size: 15.5px;
-  font-weight: 500;
-  color: var(--fg);
-  line-height: 1.45;
-}
-.meta-strip {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px 18px;
-  padding: 12px 22px;
-  background: var(--surface-subtle);
-  border-top: 1px solid var(--border);
-  font-size: 12.5px;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
-.meta-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-/* Notification banners */
-.banner {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 13px 16px;
-  border-radius: 14px;
-  margin-bottom: 16px;
-  font-size: 13.5px;
-  line-height: 1.5;
-  border: 1px solid var(--border);
-  box-shadow: var(--surface-shadow);
-}
-.banner svg { flex-shrink: 0; margin-top: 2px; }
-.banner.ok { background: var(--success-bg); color: var(--success); border-color: var(--success-border); }
-.banner.bad { background: var(--destructive-bg); color: var(--destructive); border-color: var(--destructive-border); }
-.banner.info { background: var(--blue-wash); color: var(--primary); border-color: var(--blue-wash-2); }
-
-/* Findings filter bar & structured issue cells */
-.sev-tabs {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.sev-tab {
-  border: 1px solid var(--border);
-  background: var(--surface-subtle);
-  color: var(--muted);
-  border-radius: 9999px;
-  padding: 4px 10px;
-  font-size: 12px;
-  font-weight: 600;
-  font-family: inherit;
-  cursor: pointer;
-  transition: all 0.14s ease;
-}
-.sev-tab:hover { border-color: var(--border-strong); color: var(--fg); }
-.sev-tab.active {
-  background: var(--primary);
-  border-color: var(--primary);
-  color: #ffffff;
-}
-.loc-cell { min-width: 170px; max-width: 260px; word-break: break-word; }
-.inline-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin-top: 6px;
-  padding: 2px 8px;
-  border-radius: 9999px;
-  font-size: 11px;
-  font-weight: 600;
-  background: var(--blue-wash);
-  color: var(--primary);
-  border: 1px solid var(--blue-wash-2);
-}
-.cat-cell { min-width: 140px; }
-.cat-name { font-weight: 600; color: var(--fg); font-size: 13px; text-transform: capitalize; }
-.agent-name { font-size: 12px; color: var(--muted); margin-top: 2px; }
-.conf-wrap { margin-top: 7px; }
-.conf-txt { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.conf-bar {
-  height: 4px;
-  width: 84px;
-  border-radius: 9999px;
-  background: var(--border);
-  overflow: hidden;
-  margin-top: 4px;
-}
-.conf-fill {
-  height: 100%;
-  border-radius: 9999px;
-  background: var(--primary);
-}
-.issue-msg {
-  font-size: 13.5px;
-  font-weight: 500;
-  color: var(--fg);
-  line-height: 1.5;
-}
-.callout {
-  margin-top: 8px;
-  padding: 8px 11px;
-  border-radius: 10px;
-  font-size: 12.5px;
-  line-height: 1.48;
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
-.callout svg { flex-shrink: 0; margin-top: 2px; }
-.callout-tip {
-  background: var(--blue-wash);
-  border: 1px solid var(--blue-wash-2);
-  color: var(--fg);
-}
-.callout-tip svg { color: var(--primary); }
-.callout-warn {
-  background: var(--warning-bg);
-  border: 1px solid var(--warning-border);
-  color: var(--warning);
-  font-weight: 500;
-}
-.meta-notes {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
-}
-.meta-note-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11.5px;
-  color: var(--muted);
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 2px 8px;
-}
-
-/* Code snippets & diffs */
-.snip {
-  margin: 9px 0 0;
-  padding: 10px 12px;
-  background: var(--code-bg);
-  border: 1px solid var(--code-border);
-  color: var(--code-fg);
-  border-radius: 10px;
-  overflow-x: auto;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.55;
-  tab-size: 4;
-}
-.snip-hl {
-  display: block;
-  margin: 0 -12px;
-  padding: 0 12px 0 9.5px;
-  background: var(--blue-wash);
-  border-left: 2.5px solid var(--primary);
-  color: var(--fg);
-  font-weight: 500;
-}
-.snip.resolved {
-  border-color: var(--success-border);
-  border-left: 3px solid var(--success);
-  background: #f2fcf7;
-}
-[data-theme="dark"] .snip.resolved {
-  background: rgba(16, 185, 129, 0.08);
-}
-
-/* Merge conflicts section */
-.conflict-bar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 14px 18px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface-subtle);
-}
-.conflict-bar:last-child { border-bottom: none; }
-.conflict-status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-.actions form { margin: 0; }
-
-.file-details { border-bottom: 1px solid var(--border); }
-.file-details:last-child { border-bottom: none; }
-.file-details summary {
-  list-style: none;
-  cursor: pointer;
-  padding: 13px 18px;
-  font-size: 13px;
-  font-weight: 600;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  transition: background 0.14s ease;
-}
-.file-details summary::-webkit-details-marker { display: none; }
-.file-details summary:hover { background: var(--surface-hover); }
-.file-details .chev { color: var(--muted); transition: transform 0.16s ease; }
-.file-details[open] > summary .chev { transform: rotate(90deg); color: var(--primary); }
-.file-body { padding: 0 18px 16px; }
-
-.hunk {
-  margin: 12px 0 0;
-  padding: 14px;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-}
-.hunk-hdr {
-  font-size: 12px;
-  color: var(--muted);
-  margin-bottom: 10px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-variant-numeric: tabular-nums;
-}
-.hunk-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-@media (max-width: 780px) { .hunk-grid { grid-template-columns: 1fr; } }
-.hunk-lbl {
-  font-size: 11px;
-  font-weight: 650;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--muted);
-  margin-bottom: 5px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.res-box {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px dashed var(--border-strong);
-}
-.note {
-  margin: 6px 0;
-  font-size: 13px;
-  color: var(--muted);
-  line-height: 1.5;
-}
-
-/* Summary prose card */
-.summary {
-  white-space: pre-wrap;
-  padding: 20px 24px;
-  line-height: 1.68;
-  font-size: 14px;
-  color: var(--fg);
-  max-width: 86ch;
-  overflow-wrap: anywhere;
-}
-
-/* Footer */
-.foot {
-  margin-top: 40px;
-  padding-top: 18px;
-  border-top: 1px solid var(--border);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  font-size: 12.5px;
-  color: var(--muted);
-}
-
-@media (max-width: 680px) {
-  .topbar { border-radius: 18px; padding: 0 10px 0 12px; }
-  .nav-links { display: none; }
-  .wrap { padding: 18px 14px 48px; }
-  .hero-body { padding: 16px; }
-  .meta-strip { padding: 11px 16px; }
-  th, td { padding: 11px 12px; }
-}
-"""
-
-_HEAD_SCRIPT = """
-(function(){
-  try {
-    var t = localStorage.getItem('pragent-theme');
-    if (t === 'dark' || t === 'light') {
-      document.documentElement.setAttribute('data-theme', t);
-    }
-  } catch (e) {}
-})();
-"""
-
-_BODY_SCRIPT = """
-(function(){
-  var btn = document.getElementById('theme-toggle');
-  if (btn) {
-    btn.addEventListener('click', function(){
-      var cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
-      var next = cur === 'dark' ? 'light' : 'dark';
-      document.documentElement.setAttribute('data-theme', next);
-      try { localStorage.setItem('pragent-theme', next); } catch (e) {}
-    });
-  }
-  var tabs = document.querySelectorAll('.sev-tab');
-  if (tabs.length) {
-    tabs.forEach(function(tab){
-      tab.addEventListener('click', function(){
-        var sev = tab.getAttribute('data-sev');
-        tabs.forEach(function(x){ x.classList.toggle('active', x === tab); });
-        document.querySelectorAll('tr[data-severity]').forEach(function(row){
-          row.style.display = (!sev || sev === 'all' || row.getAttribute('data-severity') === sev) ? '' : 'none';
-        });
-      });
-    });
-  }
-  var copyBtn = document.getElementById('copy-summary-btn');
-  if (copyBtn) {
-    copyBtn.addEventListener('click', function(){
-      var el = document.getElementById('summary-text');
-      if (!el || !navigator.clipboard) return;
-      navigator.clipboard.writeText(el.textContent || '').then(function(){
-        var lbl = copyBtn.querySelector('.copy-lbl');
-        if (!lbl) return;
-        lbl.textContent = 'Copied';
-        setTimeout(function(){ lbl.textContent = 'Copy'; }, 1600);
-      }).catch(function(){});
-    });
-  }
-  var searchInput = document.getElementById('repo-filter');
-  if (searchInput) {
-    document.addEventListener('keydown', function(e){
-      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        var tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
-        if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
-          e.preventDefault();
-          searchInput.focus();
-          searchInput.select();
-        }
-      }
-    });
-  }
-})();
-"""
-
-
-def _safe_https_url(url: Optional[str]) -> Optional[str]:
-    """Allows only `https://` URLs with a host (blocks `javascript:`, `data:`, `http:`, protocol-relative)."""
-    if not url or not isinstance(url, str):
-        return None
-    cleaned = url.strip()
-    if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
-        return None
-    parsed = urlsplit(cleaned)
-    if parsed.scheme.lower() != "https" or not parsed.netloc:
-        return None
-    return cleaned
+_safe_https_url = safe_https_url
 
 
 def _sev_class(severity: Optional[str]) -> str:
     return severity if severity in SEVERITY_ORDER else "info"
 
 
-def _page(title: str, body: str, active_nav: str = "reviews", nav_extra: str = "") -> HTMLResponse:
+def _safe_str(value) -> str:
+    """Safely extracts a real string attribute (guards against MagicMock attributes in unit tests)."""
+    return value if isinstance(value, str) else ""
+
+
+def _page(
+    title: str,
+    body: str,
+    active_nav: str = "reviews",
+    nav_extra: str = "",
+    env_label: str = "Review Operations",
+    queue_badge: str = "",
+    health_html: str = "",
+) -> HTMLResponse:
     reviews_cls = "nav-link active" if active_nav == "reviews" else "nav-link"
     queue_href = "#queue" if active_nav == "reviews" else "/dashboard#queue"
     topbar = (
         "<header class='topbar-shell'>"
         "<nav class='topbar' aria-label='Primary'>"
+        "<div class='nav-left'>"
+        "<div class='brand-group'>"
         "<a class='brand' href='/dashboard'>"
-        f"<span class='brand-mark'>{_ICO_BRAND}</span>"
+        f"<span class='brand-mark'>{ICO_BRAND}</span>"
         "<span>PR Agent</span>"
         "</a>"
+        "<span class='brand-divider' aria-hidden='true'>/</span>"
+        f"<span class='brand-env' title='{html.escape(env_label, quote=True)}'>{html.escape(env_label)}</span>"
+        "</div>"
         "<div class='nav-links'>"
-        f"<a class='{reviews_cls}' href='/dashboard'>Reviews</a>"
-        f"<a class='nav-link' href='{queue_href}'>Job Queue</a>"
+        f"<a class='{reviews_cls}' href='/dashboard'>{ICO_REVIEWS}<span>Reviews</span></a>"
+        f"<a class='nav-link' href='{queue_href}'>{ICO_QUEUE}<span>Job Queue</span>{queue_badge}</a>"
+        "</div>"
         "</div>"
         "<div class='nav-right'>"
+        f"{health_html}"
         f"{nav_extra}"
-        f"<button id='theme-toggle' class='icon-btn' type='button' title='Toggle light / dark theme' aria-label='Toggle theme'>{_ICO_MOON}{_ICO_SUN}</button>"
+        f"<button id='shortcuts-btn' class='icon-btn' type='button' title='Keyboard shortcuts (?)' aria-label='Keyboard shortcuts'>{ICO_KEYBOARD}</button>"
+        f"<button id='theme-toggle' class='icon-btn' type='button' title='Toggle light / dark theme (t)' aria-label='Toggle theme'>{ICO_MOON}{ICO_SUN}</button>"
         "</div>"
         "</nav>"
         "</header>"
     )
+    shortcuts_modal = (
+        "<div id='shortcuts-modal' class='modal-backdrop' hidden role='dialog' aria-modal='true' aria-label='Keyboard shortcuts'>"
+        "<div class='modal-card'>"
+        "<div class='modal-head'><span>Keyboard Shortcuts</span>"
+        "<button id='shortcuts-close' class='btn btn-xs btn-ghost' type='button'>Esc</button></div>"
+        "<div class='shortcut-list'>"
+        "<div class='shortcut-row'><span>Focus search filter</span><kbd class='kbd'>/</kbd></div>"
+        "<div class='shortcut-row'><span>Toggle light / dark theme</span><kbd class='kbd'>t</kbd></div>"
+        "<div class='shortcut-row'><span>Show / hide shortcuts</span><kbd class='kbd'>?</kbd></div>"
+        "<div class='shortcut-row'><span>Clear focus / close modal</span><kbd class='kbd'>Esc</kbd></div>"
+        "</div></div></div>"
+    )
     footer = (
         "<footer class='foot'>"
-        "<span>PR Agent · Automated Multi-Agent Code Review Console</span>"
-        "<span>PostgreSQL-backed review &amp; conflict history</span>"
+        "<span>PR Agent · Enterprise Multi-Agent Code Review Console</span>"
+        "<span>PostgreSQL-backed review, static analysis &amp; conflict resolution telemetry</span>"
         "</footer>"
     )
     return HTMLResponse(
         f"<!doctype html><html lang='en' data-theme='light'><head><meta charset='utf-8'>"
         f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<meta name='theme-color' content='#1062d4'>"
-        f"<meta name='description' content='PR Agent review history dashboard'>"
+        f"<meta name='description' content='PR Agent enterprise code review console'>"
         f"<title>{html.escape(title)} · PR Agent</title>"
         "<link rel='preconnect' href='https://fonts.googleapis.com'>"
         "<link rel='preconnect' href='https://fonts.gstatic.com' crossorigin>"
-        "<link href='https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap' rel='stylesheet'>"
-        f"<script>{_HEAD_SCRIPT}</script>"
+        "<link href='https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap' rel='stylesheet'>"
+        f"<script>{HEAD_SCRIPT}</script>"
         f"<style>{CSS}</style></head>"
-        f"<body>{topbar}<main class='wrap'>{body}{footer}</main>"
-        f"<script>{_BODY_SCRIPT}</script></body></html>"
+        f"<body>{topbar}<main class='wrap'>{body}{footer}</main>{shortcuts_modal}"
+        f"<script>{BODY_SCRIPT}</script></body></html>"
     )
 
 
@@ -1302,6 +154,22 @@ def _sev_pills(counts: dict) -> str:
         for s in SEVERITY_ORDER if s in counts
     )
     return f"<div class='pill-group'>{inner}</div>"
+
+
+def _severity_bar_html(sev_totals: Dict[str, int]) -> str:
+    """Proportional stacked severity bar across critical/high/medium/low/info."""
+    total = sum(sev_totals.values())
+    if total <= 0:
+        return "<div class='kpi-bar' aria-hidden='true'><div class='kpi-bar-seg seg-ok' style='width:100%'></div></div>"
+    segs = []
+    for s in SEVERITY_ORDER:
+        val = sev_totals.get(s, 0)
+        if val > 0:
+            pct = max(4.0, (val / total) * 100.0)
+            segs.append(
+                f"<div class='kpi-bar-seg seg-{s}' style='width:{pct:.1f}%' title='{val} {s}'></div>"
+            )
+    return f"<div class='kpi-bar' role='img' aria-label='Severity distribution'>{''.join(segs)}</div>"
 
 
 def _has_conflict(r) -> bool:
@@ -1328,33 +196,77 @@ def _telemetry_cell(r) -> str:
     out_tok = getattr(r, "output_tokens", None)
     calls = getattr(r, "llm_calls", None)
     parts = []
-    if elapsed is not None:
+    if isinstance(elapsed, (int, float)):
         parts.append(f"{elapsed:.1f}s")
-    if in_tok is not None or out_tok is not None:
+    if isinstance(in_tok, int) or isinstance(out_tok, int):
         parts.append(f"{(in_tok or 0) + (out_tok or 0):,} tok")
-    elif calls is not None:
+    elif isinstance(calls, int):
         parts.append(f"{calls} calls")
     return " · ".join(parts) if parts else "—"
+
+
+def _telemetry_tooltip(r) -> str:
+    parts = []
+    calls = getattr(r, "llm_calls", None)
+    in_tok = getattr(r, "input_tokens", None)
+    out_tok = getattr(r, "output_tokens", None)
+    if isinstance(calls, int):
+        parts.append(f"{calls} LLM call" + ("" if calls == 1 else "s"))
+    if isinstance(in_tok, int) or isinstance(out_tok, int):
+        parts.append(f"{in_tok or 0:,} in / {out_tok or 0:,} out")
+    return " · ".join(parts)
 
 
 def _build_kpi_strip(reviews: list, counts: Dict[int, dict], jobs: list, conflicts_only: bool) -> str:
     total_reviews = len(reviews)
     posted_reviews = sum(1 for r in reviews if (r.status or "") == "posted")
     failed_reviews = total_reviews - posted_reviews
-    if total_reviews:
-        rate_note = f"{posted_reviews} posted" + (f" · {failed_reviews} failed" if failed_reviews else " · 100% delivered")
-    else:
-        rate_note = "Awaiting pull requests"
+    unique_repos = len({r.repo_name for r in reviews if getattr(r, "repo_name", None)})
 
-    total_findings = sum(sum(c.values()) for c in counts.values())
-    crit_count = sum(c.get("critical", 0) for c in counts.values())
-    high_count = sum(c.get("high", 0) for c in counts.values())
+    if total_reviews:
+        delivery_pct = int(round((posted_reviews / total_reviews) * 100))
+        delivery_delta = f"{delivery_pct}% posted"
+        delivery_delta_cls = "kpi-delta ok" if failed_reviews == 0 else "kpi-delta bad"
+        repo_txt = f" · {unique_repos} repo" + ("" if unique_repos == 1 else "s") if unique_repos else ""
+        rate_note = f"{posted_reviews} posted" + (f" · {failed_reviews} failed" if failed_reviews else " · 100% delivered") + repo_txt
+        ok_w = (posted_reviews / total_reviews) * 100.0
+        bad_w = (failed_reviews / total_reviews) * 100.0
+        delivery_bar = (
+            "<div class='kpi-bar' aria-hidden='true'>"
+            + (f"<div class='kpi-bar-seg seg-ok' style='width:{ok_w:.1f}%'></div>" if posted_reviews else "")
+            + (f"<div class='kpi-bar-seg seg-critical' style='width:{bad_w:.1f}%'></div>" if failed_reviews else "")
+            + "</div>"
+        )
+    else:
+        delivery_delta = "Idle"
+        delivery_delta_cls = "kpi-delta"
+        rate_note = "Awaiting pull requests"
+        delivery_bar = "<div class='kpi-bar' aria-hidden='true'></div>"
+
+    sev_totals: Dict[str, int] = {}
+    for c in counts.values():
+        for s, v in c.items():
+            sev_totals[s] = sev_totals.get(s, 0) + v
+    total_findings = sum(sev_totals.values())
+    crit_count = sev_totals.get("critical", 0)
+    high_count = sev_totals.get("high", 0)
+
     if total_findings == 0:
         findings_note = "All reviewed PRs clean"
-    elif crit_count or high_count:
-        findings_note = f"{crit_count} critical · {high_count} high"
+        findings_delta = "Clean"
+        findings_delta_cls = "kpi-delta ok"
     else:
-        findings_note = "0 critical or high"
+        parts = [f"{sev_totals[s]} {s}" for s in SEVERITY_ORDER if sev_totals.get(s, 0) > 0]
+        findings_note = " · ".join(parts)
+        if crit_count:
+            findings_delta = f"{crit_count} critical"
+            findings_delta_cls = "kpi-delta bad"
+        elif high_count:
+            findings_delta = f"{high_count} high"
+            findings_delta_cls = "kpi-delta bad"
+        else:
+            findings_delta = "0 crit/high"
+            findings_delta_cls = "kpi-delta ok"
 
     conflict_prs = sum(1 for r in reviews if _has_conflict(r))
     conflict_href = "/dashboard" if conflicts_only else "/dashboard?conflicts=1"
@@ -1362,43 +274,84 @@ def _build_kpi_strip(reviews: list, counts: Dict[int, dict], jobs: list, conflic
         "Click to filter conflicted PRs" if conflict_prs else "No active merge conflicts"
     )
     conflict_ico_cls = "kpi-ico warn" if conflict_prs else "kpi-ico ok"
+    conflict_card_cls = "kpi kpi-active" if conflicts_only else "kpi"
+    conflict_delta = "Active filter" if conflicts_only else (f"{conflict_prs} open" if conflict_prs else "All clean")
+    conflict_delta_cls = "kpi-delta bad" if conflict_prs else "kpi-delta ok"
 
-    latencies = [getattr(r, "elapsed_seconds", None) for r in reviews if getattr(r, "elapsed_seconds", None) is not None]
+    latencies = [
+        getattr(r, "elapsed_seconds", None)
+        for r in reviews
+        if isinstance(getattr(r, "elapsed_seconds", None), (int, float))
+    ]
     total_tokens = sum(
         (getattr(r, "input_tokens", 0) or 0) + (getattr(r, "output_tokens", 0) or 0)
         for r in reviews
     )
     active_jobs = sum(1 for j in jobs if (getattr(j, "status", "") or "") in ("queued", "running"))
+    failed_jobs = sum(1 for j in jobs if (getattr(j, "status", "") or "") == "failed")
+
     if latencies:
         perf_val = f"{(sum(latencies) / len(latencies)):.1f}s"
         perf_sub = f"{total_tokens:,} tokens · {active_jobs} active job" + ("" if active_jobs == 1 else "s")
     else:
         perf_val = "—"
         perf_sub = f"{active_jobs} active queue job" + ("" if active_jobs == 1 else "s")
+    if failed_jobs:
+        perf_delta = f"{failed_jobs} job err"
+        perf_delta_cls = "kpi-delta bad"
+    elif active_jobs:
+        perf_delta = f"{active_jobs} running"
+        perf_delta_cls = "kpi-delta"
+    else:
+        perf_delta = "Queue ok"
+        perf_delta_cls = "kpi-delta ok"
 
     return (
         "<section class='kpi-grid' aria-label='Summary metrics'>"
         "<div class='kpi'>"
-        f"<div class='kpi-top'><span class='kpi-label'>Reviews</span><span class='kpi-ico'>{_ICO_REVIEWS}</span></div>"
-        f"<div class='kpi-val'>{total_reviews}</div>"
+        f"<div class='kpi-top'><span class='kpi-label'>Reviews</span><span class='kpi-ico accent'>{ICO_REVIEWS}</span></div>"
+        f"<div class='kpi-val-row'><span class='kpi-val'>{total_reviews}</span><span class='{delivery_delta_cls}'>{html.escape(delivery_delta)}</span></div>"
+        f"{delivery_bar}"
         f"<div class='kpi-sub'>{html.escape(rate_note)}</div>"
         "</div>"
         "<div class='kpi'>"
-        f"<div class='kpi-top'><span class='kpi-label'>Total Findings</span><span class='kpi-ico{' warn' if crit_count else ''}'>{_ICO_SHIELD}</span></div>"
-        f"<div class='kpi-val'>{total_findings}</div>"
+        f"<div class='kpi-top'><span class='kpi-label'>Total Findings</span><span class='kpi-ico{' warn' if crit_count else ''}'>{ICO_SHIELD}</span></div>"
+        f"<div class='kpi-val-row'><span class='kpi-val'>{total_findings}</span><span class='{findings_delta_cls}'>{html.escape(findings_delta)}</span></div>"
+        f"{_severity_bar_html(sev_totals)}"
         f"<div class='kpi-sub'>{html.escape(findings_note)}</div>"
         "</div>"
-        f"<a class='kpi' href='{conflict_href}'>"
-        f"<div class='kpi-top'><span class='kpi-label'>Merge Conflicts</span><span class='{conflict_ico_cls}'>{_ICO_CONFLICT}</span></div>"
-        f"<div class='kpi-val'>{conflict_prs}</div>"
+        f"<a class='{conflict_card_cls}' href='{conflict_href}'>"
+        f"<div class='kpi-top'><span class='kpi-label'>Merge Conflicts</span><span class='{conflict_ico_cls}'>{ICO_CONFLICT}</span></div>"
+        f"<div class='kpi-val-row'><span class='kpi-val'>{conflict_prs}</span><span class='{conflict_delta_cls}'>{html.escape(conflict_delta)}</span></div>"
         f"<div class='kpi-sub'>{html.escape(conflict_note)}</div>"
         "</a>"
         "<div class='kpi'>"
-        f"<div class='kpi-top'><span class='kpi-label'>Avg Latency</span><span class='kpi-ico'>{_ICO_CLOCK}</span></div>"
-        f"<div class='kpi-val'>{html.escape(perf_val)}</div>"
+        f"<div class='kpi-top'><span class='kpi-label'>Avg Latency</span><span class='kpi-ico'>{ICO_CLOCK}</span></div>"
+        f"<div class='kpi-val-row'><span class='kpi-val'>{html.escape(perf_val)}</span><span class='{perf_delta_cls}'>{html.escape(perf_delta)}</span></div>"
         f"<div class='kpi-sub'>{html.escape(perf_sub)}</div>"
         "</div>"
         "</section>"
+    )
+
+
+def _render_job_error_cell(job) -> str:
+    err = _safe_str(getattr(job, "last_error", None)).strip()
+    if not err:
+        return "<span class='mut'>—</span>"
+    esc_full = html.escape(err)
+    preview = html.escape(err[:92] + ("…" if len(err) > 92 else ""))
+    box_id = f"job-err-{getattr(job, 'id', 'x')}"
+    return (
+        "<details class='err-details'>"
+        f"<summary title='{html.escape(err, quote=True)}'>"
+        f"<span class='err-preview'>{preview}</span>"
+        "<span class='err-toggle-lbl'>Inspect</span>"
+        "</summary>"
+        f"<div id='{box_id}' class='err-full-box'>{esc_full}</div>"
+        "<div class='err-actions'>"
+        f"<button type='button' class='btn btn-xs' data-copy-target='{box_id}'>{ICO_COPY}<span class='copy-lbl'>Copy error</span></button>"
+        "</div>"
+        "</details>"
     )
 
 
@@ -1428,19 +381,46 @@ def dashboard(
         reviews = [r for r in reviews if _has_conflict(r)]
     counts = count_findings_by_review(db, [r.id for r in reviews])
 
-    rows = "".join(
-        f"<tr>"
-        f"<td class='num'><a class='rev-link' href='/dashboard/review/{r.id}'>#{r.id}</a></td>"
-        f"<td><span class='repo-name'>{html.escape(r.repo_name or '')}</span></td>"
-        f"<td class='pr-cell'><a class='pr-link' href='/dashboard/review/{r.id}'>PR #{r.pr_number}</a>{_conflict_pill(r)}</td>"
-        f"<td><span class='event-chip'>{html.escape(r.action or '')}</span></td>"
-        f"<td>{_sev_pills(counts.get(r.id, {}))}</td>"
-        f"<td class='telem'>{_telemetry_cell(r)}</td>"
-        f"<td><span class='pill {'ok' if r.status == 'posted' else 'bad'}'><span class='dot'></span>{html.escape(r.status or '')}</span></td>"
-        f"<td class='ts'>{r.created_at.strftime('%Y-%m-%d %H:%M') if r.created_at else ''}</td>"
-        f"</tr>"
-        for r in reviews
-    ) or (
+    review_rows_list: List[str] = []
+    for r in reviews:
+        pr_obj = getattr(r, "pull_request", None)
+        pr_title = _safe_str(getattr(pr_obj, "title", None)) if pr_obj is not None else ""
+        pr_author = _safe_str(getattr(pr_obj, "author", None)) if pr_obj is not None else ""
+        sha = _safe_str(getattr(r, "commit_sha", None))[:7]
+        repo_esc = html.escape(r.repo_name or "")
+
+        title_span = (
+            f"<span class='pr-title-snippet' title='{html.escape(pr_title, quote=True)}'>{html.escape(pr_title)}</span>"
+            if pr_title else ""
+        )
+        sub_bits = [f"<span class='repo-name' title='{repo_esc}'>{repo_esc}</span>"]
+        if pr_author:
+            sub_bits.append(f"<span class='sub-sep'>·</span><span>@{html.escape(pr_author)}</span>")
+        if sha:
+            sub_bits.append(f"<span class='sub-sep'>·</span><span class='sha-mini'>{html.escape(sha)}</span>")
+
+        telem_tip = _telemetry_tooltip(r)
+        telem_title_attr = f" title='{html.escape(telem_tip, quote=True)}'" if telem_tip else ""
+        created_str = r.created_at.strftime("%Y-%m-%d %H:%M") if getattr(r, "created_at", None) else ""
+
+        review_rows_list.append(
+            f"<tr class='clickable-row' data-href='/dashboard/review/{r.id}'>"
+            f"<td class='num'><a class='rev-link' href='/dashboard/review/{r.id}'>#{r.id}</a></td>"
+            "<td class='pr-primary-cell'>"
+            f"<div class='pr-top-line'><a class='pr-link' href='/dashboard/review/{r.id}'>PR #{r.pr_number}</a>"
+            f"{_conflict_pill(r)}{title_span}</div>"
+            f"<div class='pr-sub-line'>{''.join(sub_bits)}</div>"
+            "</td>"
+            f"<td><span class='event-chip'>{html.escape(r.action or '')}</span></td>"
+            f"<td>{_sev_pills(counts.get(r.id, {}))}</td>"
+            f"<td class='telem hide-md'{telem_title_attr}>{_telemetry_cell(r)}</td>"
+            f"<td><span class='pill {'ok' if r.status == 'posted' else 'bad'}'><span class='dot'></span>{html.escape(r.status or '')}</span></td>"
+            f"<td class='ts'>{created_str}</td>"
+            f"<td class='num'><span class='row-arrow' aria-hidden='true'>{ICO_CHEVRON}</span></td>"
+            "</tr>"
+        )
+
+    rows = "".join(review_rows_list) or (
         "<tr><td colspan='8'><div class='empty-state'>"
         "<div class='empty-title'>No reviews yet.</div>"
         "<div class='empty-desc'>Triggered pull request reviews will appear here automatically.</div>"
@@ -1457,20 +437,35 @@ def dashboard(
     except Exception:
         jobs = []
 
-    job_rows = "".join(
-        f"<tr>"
-        f"<td class='num'><code>#{j.id}</code></td>"
-        f"<td><span class='repo-name'>{html.escape(j.repo_name or '')}</span></td>"
-        f"<td class='pr-cell'>PR #{j.pr_number or ''}</td>"
-        f"<td><span class='event-chip'>{html.escape(j.action or '')}</span></td>"
-        f"<td><span class='pill {'ok' if j.status == 'done' else ('bad' if j.status == 'failed' else ('low' if j.status == 'running' else 'info'))}'>"
-        f"<span class='dot'></span>{html.escape(j.status or '')}</span></td>"
-        f"<td class='num'>{j.attempts or 0}</td>"
-        f"<td class='mut' title='{html.escape(j.last_error or '', quote=True)}'>{html.escape((j.last_error or '')[:80]) or '—'}</td>"
-        f"</tr>"
-        for j in jobs
-    ) or (
-        "<tr><td colspan='7'><div class='empty-state'>"
+    active_jobs = sum(1 for j in jobs if (getattr(j, "status", "") or "") in ("queued", "running"))
+    failed_jobs = sum(1 for j in jobs if (getattr(j, "status", "") or "") == "failed")
+    done_jobs = sum(1 for j in jobs if (getattr(j, "status", "") or "") == "done")
+
+    job_rows_list: List[str] = []
+    for j in jobs:
+        j_status = _safe_str(getattr(j, "status", None))
+        j_repo_esc = html.escape(_safe_str(getattr(j, "repo_name", None)))
+        j_pill_cls = (
+            "ok" if j_status == "done"
+            else ("bad" if j_status == "failed" else ("low" if j_status == "running" else "info"))
+        )
+        j_created = getattr(j, "created_at", None)
+        j_ts = j_created.strftime("%m-%d %H:%M") if hasattr(j_created, "strftime") else ""
+        job_rows_list.append(
+            f"<tr data-job-status='{html.escape(j_status)}'>"
+            f"<td class='num'><code>#{j.id}</code></td>"
+            f"<td><span class='repo-name' title='{j_repo_esc}'>{j_repo_esc}</span></td>"
+            f"<td class='num'><strong>PR #{j.pr_number or ''}</strong></td>"
+            f"<td><span class='event-chip'>{html.escape(_safe_str(getattr(j, 'action', None)))}</span></td>"
+            f"<td><span class='pill {j_pill_cls}'><span class='dot'></span>{html.escape(j_status)}</span></td>"
+            f"<td class='num'>{getattr(j, 'attempts', 0) or 0}</td>"
+            f"<td class='ts hide-md'>{j_ts or '—'}</td>"
+            f"<td class='job-err-cell'>{_render_job_error_cell(j)}</td>"
+            "</tr>"
+        )
+
+    job_rows = "".join(job_rows_list) or (
+        "<tr><td colspan='8'><div class='empty-state'>"
         "<div class='empty-title'>No queued jobs recorded.</div>"
         "<div class='empty-desc'>Background review and conflict resolution jobs will show up here.</div>"
         "</div></td></tr>"
@@ -1493,11 +488,24 @@ def dashboard(
         filter_chips.append(f"<span class='filter-chip'>limit: {limit}</span>")
     active_chips_html = f"<div class='filter-chips'>{''.join(filter_chips)}</div>" if filter_chips else ""
 
-    filter_bar = (
-        "<div class='filter-card'>"
+    all_tab_cls = "view-tab active" if (not conflicts_only and not status) else "view-tab"
+    conf_tab_cls = "view-tab active" if conflicts_only else "view-tab"
+    fail_tab_cls = "view-tab active" if status == "failed_to_post" else "view-tab"
+
+    toolbar = (
+        "<section class='toolbar-card' aria-label='Filter reviews'>"
+        "<div class='quick-views'>"
+        "<div class='view-tabs'>"
+        f"<a class='{all_tab_cls}' href='/dashboard'>All Reviews</a>"
+        f"<a class='{conf_tab_cls}' href='/dashboard?conflicts=1'>Merge Conflicts</a>"
+        f"<a class='{fail_tab_cls}' href='/dashboard?status=failed_to_post'>Failed to Post</a>"
+        "</div>"
+        f"{active_chips_html}"
+        "</div>"
+        "<div class='filter-form-wrap'>"
         "<form class='filters' method='get' action='/dashboard'>"
-        f"<div class='search-wrap'>{_ICO_SEARCH}"
-        f"<input id='repo-filter' type='text' name='repo' placeholder='Filter by repo (e.g. org/repo)' value='{html.escape(repo or '')}'>"
+        f"<div class='search-wrap'>{ICO_SEARCH}"
+        f"<input id='repo-filter' type='text' name='repo' placeholder='Filter by repository (e.g. org/repo)' value='{html.escape(repo or '')}'>"
         "<kbd class='search-kbd' aria-hidden='true'>/</kbd>"
         "</div>"
         "<select name='status' aria-label='Filter by status'><option value=''>All statuses</option>"
@@ -1512,36 +520,57 @@ def dashboard(
         f"{reset_btn}"
         "</form>"
         "</div>"
+        "</section>"
     )
 
+    queue_tabs = ""
+    if jobs:
+        queue_tabs = (
+            "<div class='seg-group' role='tablist' aria-label='Filter queue jobs'>"
+            f"<button type='button' class='seg-btn active' data-job-filter='all'>All ({len(jobs)})</button>"
+            f"<button type='button' class='seg-btn' data-job-filter='active'>Active ({active_jobs})</button>"
+            f"<button type='button' class='seg-btn' data-job-filter='failed'>Failed ({failed_jobs})</button>"
+            f"<button type='button' class='seg-btn' data-job-filter='done'>Done ({done_jobs})</button>"
+            "</div>"
+        )
+
+    queue_badge = ""
+    health_html = "<span class='health-pill'><span class='health-dot'></span>Queue healthy</span>"
+    if active_jobs:
+        queue_badge = f"<span class='nav-badge live'>{active_jobs}</span>"
+        health_html = f"<a class='health-pill busy' href='#queue'><span class='health-dot'></span>{active_jobs} running</a>"
+    elif failed_jobs:
+        queue_badge = f"<span class='nav-badge warn'>{failed_jobs}</span>"
+        health_html = f"<a class='health-pill degraded' href='#queue'><span class='health-dot'></span>{failed_jobs} failed job{'s' if failed_jobs != 1 else ''}</a>"
+
     kpi_strip = _build_kpi_strip(reviews, counts, jobs, conflicts_only)
-    nav_refresh = f"<a class='btn btn-sm' href='/dashboard'>{_ICO_REFRESH}Refresh</a>"
+    nav_refresh = f"<a class='btn btn-sm' href='/dashboard'>{ICO_REFRESH}Refresh</a>"
     showing_label = f"Showing {len(reviews)} review" + ("" if len(reviews) == 1 else "s")
 
     body = (
         "<div class='page-head'>"
-        "<div>"
-        "<div class='eyebrow'><span class='eyebrow-dot'></span>Multi-Agent Review Console</div>"
+        "<div class='page-title-col'>"
         "<h1>PR Review History</h1>"
-        "<div class='sub'>Multi-agent reviews, static analysis findings, and conflict resolution stored in PostgreSQL.</div>"
+        "<div class='sub'>Multi-agent pull request reviews, static analysis findings, and merge conflict resolution.</div>"
         "</div>"
         "<div class='head-meta'>"
-        f"<span class='count-chip'>{showing_label}</span>"
+        f"<span class='count-chip accent'>{showing_label}</span>"
+        f"<a class='btn btn-sm' href='/reviews' target='_blank' rel='noopener noreferrer'>JSON API {ICO_EXT}</a>"
         "</div>"
         "</div>"
         f"{kpi_strip}"
-        f"{filter_bar}"
+        f"{toolbar}"
         "<section class='card' aria-label='Pull request reviews'>"
         "<div class='card-head'>"
         "<div class='card-title-row'>"
         "<h2 class='card-title'>Recent Reviews</h2>"
         f"<span class='count-chip'>{len(reviews)}</span>"
         "</div>"
-        f"{active_chips_html}"
+        "<span class='card-meta'>Select any row to inspect findings, diffs, and conflict resolutions</span>"
         "</div>"
-        "<div class='table-scroll'><table><thead><tr>"
-        "<th>Review</th><th>Repository</th><th>PR</th><th>Event</th>"
-        "<th>Findings</th><th>Telemetry</th><th>Status</th><th>Date</th>"
+        "<div class='table-scroll'><table class='data-table'><thead><tr>"
+        "<th>Review</th><th>Pull Request</th><th>Event</th>"
+        "<th>Findings</th><th class='hide-md'>Telemetry</th><th>Status</th><th>Date</th><th></th>"
         f"</tr></thead><tbody>{rows}</tbody></table></div>"
         "</section>"
         "<section id='queue' class='sec-wrap' aria-label='Job Queue Status'>"
@@ -1551,16 +580,23 @@ def dashboard(
         "<h2 class='card-title'>Job Queue Status</h2>"
         f"<span class='count-chip'>{len(jobs)}</span>"
         "</div>"
-        "<span class='card-meta'>Latest background worker runs</span>"
+        f"{queue_tabs or '<span class=\"card-meta\">Latest background worker runs</span>'}"
         "</div>"
-        "<div class='table-scroll'><table><thead><tr>"
+        "<div class='table-scroll'><table class='data-table'><thead><tr>"
         "<th>Job</th><th>Repository</th><th>PR</th><th>Action</th>"
-        "<th>Status</th><th>Attempts</th><th>Last Error</th>"
+        "<th>Status</th><th>Attempts</th><th class='hide-md'>Queued</th><th>Last Error</th>"
         f"</tr></thead><tbody>{job_rows}</tbody></table></div>"
         "</div>"
         "</section>"
     )
-    return _page("PR Review History", body, active_nav="reviews", nav_extra=nav_refresh)
+    return _page(
+        "PR Review History",
+        body,
+        active_nav="reviews",
+        nav_extra=nav_refresh,
+        queue_badge=queue_badge,
+        health_html=health_html,
+    )
 
 
 def _snippet_html(pf, line: Optional[int], window: int = 2) -> str:
@@ -1575,33 +611,34 @@ def _snippet_html(pf, line: Optional[int], window: int = 2) -> str:
     for idx in range(start, end + 1):
         prefix = "&gt;" if idx == line else " "
         text = f"{prefix} {idx:4d} | {html.escape(src_lines[idx - 1])}"
-        rendered_lines.append(f"<span class='snip-hl'>{text}</span>" if idx == line else text)
-    block = "\n".join(rendered_lines)
+        cls = "snip-line snip-hl" if idx == line else "snip-line"
+        rendered_lines.append(f"<span class='{cls}'>{text}</span>")
+    block = "".join(rendered_lines)
     return f"<pre class='snip'>{block}</pre>"
 
 
 def _notice_banner(notice: Optional[str], error: Optional[str], job_id: Optional[int]) -> str:
     jid = f" (Job #{job_id})" if job_id else ""
     if error == "merged":
-        return f"<div class='banner bad'>{_ICO_ALERT}<div>Cannot resolve conflicts on a merged pull request.</div></div>"
+        return f"<div class='banner bad'>{ICO_ALERT}<div>Cannot resolve conflicts on a merged pull request.</div></div>"
     if error == "no_installation":
         return (
-            f"<div class='banner bad'>{_ICO_ALERT}<div>GitHub App installation ID was not found for this repository. "
+            f"<div class='banner bad'>{ICO_ALERT}<div>GitHub App installation ID was not found for this repository. "
             "Verify the app is installed and configured before resolving from the dashboard.</div></div>"
         )
     if notice == "queued_dry_run":
         return (
-            f"<div class='banner info'>{_ICO_INFO}<div>Conflict analysis (dry-run) queued{jid}. "
+            f"<div class='banner info'>{ICO_INFO}<div>Conflict analysis (dry-run) queued{jid}. "
             "Refresh this page in a few seconds to see the hunks and AI suggestions.</div></div>"
         )
     if notice == "queued_helper":
         return (
-            f"<div class='banner ok'>{_ICO_CHECK}<div>Helper PR conflict resolution queued{jid}. "
+            f"<div class='banner ok'>{ICO_CHECK}<div>Helper PR conflict resolution queued{jid}. "
             "Refresh this page in a few seconds for the resolution PR link.</div></div>"
         )
     if notice == "already_running":
         return (
-            f"<div class='banner info'>{_ICO_INFO}<div>A conflict resolution job{jid} is already queued or running for this PR.</div></div>"
+            f"<div class='banner info'>{ICO_INFO}<div>A conflict resolution job{jid} is already queued or running for this PR.</div></div>"
         )
     return ""
 
@@ -1619,13 +656,14 @@ def _render_conflict_files(conflict_files: List[dict]) -> str:
         return ""
     open_attr = " open" if len(conflict_files) <= 3 else ""
     blocks = []
-    for cf in conflict_files:
-        fn = html.escape(str(cf.get("filename") or ""))
+    for f_i, cf in enumerate(conflict_files):
+        raw_fn = str(cf.get("filename") or "")
+        fn = html.escape(raw_fn)
         ctype = html.escape(str(cf.get("conflict_type") or "content"))
         hunks = cf.get("hunks") or []
         res_by_idx = {r.get("hunk_index"): r for r in (cf.get("resolutions") or []) if isinstance(r, dict)}
         if cf.get("has_redacted_secret"):
-            badge = f"<span class='pill bad'>{_ICO_LOCK}secret redacted</span>"
+            badge = f"<span class='pill bad'>{ICO_LOCK}secret redacted</span>"
         elif cf.get("syntax_error") or cf.get("resolution_error"):
             badge = "<span class='pill bad'><span class='dot'></span>manual required</span>"
         elif res_by_idx:
@@ -1639,25 +677,25 @@ def _render_conflict_files(conflict_files: List[dict]) -> str:
 
         inner: List[str] = []
         if cf.get("file_summary"):
-            inner.append(f"<div class='note'>{html.escape(str(cf['file_summary']))}</div>")
+            inner.append(f"<div class='note'>{format_inline_markdown(str(cf['file_summary']))}</div>")
         if cf.get("has_redacted_secret"):
             inner.append(
-                f"<div class='callout callout-warn'>{_ICO_LOCK}"
+                f"<div class='callout callout-warn'>{ICO_LOCK}"
                 "<span>Contains redacted secret(s); automatic commit is disabled for safety.</span></div>"
             )
         if cf.get("syntax_error"):
             inner.append(
-                f"<div class='callout callout-warn'>{_ICO_ALERT}"
+                f"<div class='callout callout-warn'>{ICO_ALERT}"
                 f"<span>Syntax check failed: <code>{html.escape(str(cf['syntax_error']))}</code></span></div>"
             )
         if cf.get("resolution_error"):
             inner.append(
-                f"<div class='callout callout-warn'>{_ICO_ALERT}"
+                f"<div class='callout callout-warn'>{ICO_ALERT}"
                 f"<span>{html.escape(str(cf['resolution_error']))}</span></div>"
             )
         if cf.get("truncated"):
             inner.append(
-                f"<div class='callout callout-tip'>{_ICO_INFO}"
+                f"<div class='callout callout-tip'>{ICO_INFO}"
                 "<span>Hunk code truncated to fit storage limits; run dry-run for full output.</span></div>"
             )
 
@@ -1665,23 +703,34 @@ def _render_conflict_files(conflict_files: List[dict]) -> str:
             if not isinstance(h, dict):
                 continue
             h_idx = h.get("hunk_index", idx)
-            ours_s, ours_e = h.get("ours_start_line", 1), h.get("ours_end_line", 1)
-            theirs_s, theirs_e = h.get("theirs_start_line", 1), h.get("theirs_end_line", 1)
+            ours_s = int(h.get("ours_start_line") or 1)
+            ours_e = int(h.get("ours_end_line") or ours_s)
+            theirs_s = int(h.get("theirs_start_line") or 1)
+            theirs_e = int(h.get("theirs_end_line") or theirs_s)
             ours_lbl = html.escape(str(h.get("ours_label") or "PR branch"))
             theirs_lbl = html.escape(str(h.get("theirs_label") or "Base branch"))
             h_ctype = html.escape(str(h.get("conflict_type") or ctype))
             hdr = (
-                f"<div class='hunk-hdr'><strong>Hunk #{h_idx + 1}</strong> · <code>{h_ctype}</code> · "
-                f"PR L{ours_s}-{ours_e} vs base L{theirs_s}-{theirs_e}</div>"
+                "<div class='hunk-hdr'>"
+                f"<div class='hunk-hdr-left'><strong>Hunk #{h_idx + 1}</strong>"
+                f"<code>{h_ctype}</code></div>"
+                f"<span>PR L{ours_s}–{ours_e} vs Base L{theirs_s}–{theirs_e}</span>"
+                "</div>"
             )
             grid = ""
             if "ours_code" in h or "theirs_code" in h:
-                ours_code = html.escape(str(h.get("ours_code") or "")[:4000])
-                theirs_code = html.escape(str(h.get("theirs_code") or "")[:4000])
+                ours_block = render_numbered_code(str(h.get("ours_code") or ""), start_line=ours_s)
+                theirs_block = render_numbered_code(str(h.get("theirs_code") or ""), start_line=theirs_s)
                 grid = (
                     "<div class='hunk-grid'>"
-                    f"<div><div class='hunk-lbl'>PR ({ours_lbl})</div><pre class='snip'>{ours_code or '(empty)'}</pre></div>"
-                    f"<div><div class='hunk-lbl'>Base ({theirs_lbl})</div><pre class='snip'>{theirs_code or '(empty)'}</pre></div>"
+                    "<div class='hunk-pane'>"
+                    f"<div class='hunk-pane-head ours'><span class='hunk-pane-tag'>PR Branch</span>"
+                    f"<span class='hunk-branch-code'>{ours_lbl}</span></div>"
+                    f"{ours_block}</div>"
+                    "<div class='hunk-pane'>"
+                    f"<div class='hunk-pane-head theirs'><span class='hunk-pane-tag'>Base Branch</span>"
+                    f"<span class='hunk-branch-code'>{theirs_lbl}</span></div>"
+                    f"{theirs_block}</div>"
                     "</div>"
                 )
             res_html = ""
@@ -1689,24 +738,42 @@ def _render_conflict_files(conflict_files: List[dict]) -> str:
             if res:
                 strat = html.escape(str(res.get("strategy") or "merge"))
                 conf = float(res.get("confidence") or 0.0)
-                flag = " · <span class='pill medium'>needs human review</span>" if res.get("needs_human_review") else ""
-                expl = html.escape(str(res.get("explanation") or ""))
-                code = html.escape(str(res.get("resolved_code") or "")[:4000])
+                conf_pct = max(0, min(100, int(round(conf * 100))))
+                flag = "<span class='pill medium'>needs human review</span>" if res.get("needs_human_review") else ""
+                expl = format_inline_markdown(str(res.get("explanation") or ""))
+                res_code_id = f"res-code-{f_i}-{h_idx}"
+                res_code_block = render_numbered_code(
+                    str(res.get("resolved_code") or ""),
+                    start_line=ours_s,
+                    extra_cls="resolved",
+                    code_id=res_code_id,
+                )
                 expl_html = f"<div class='note'>{expl}</div>" if expl else ""
                 res_html = (
                     "<div class='res-box'>"
-                    f"<div class='hunk-lbl'>{_ICO_SPARK}AI Suggested Resolution · <code>{strat}</code> · "
-                    f"confidence {conf:.2f}{flag}</div>"
+                    "<div class='res-head'>"
+                    f"<div class='res-meta'>{ICO_SPARK}<span>AI Suggested Resolution</span>"
+                    f"<code>{strat}</code>"
+                    f"<span class='conf-inline'><span class='conf-txt'>confidence {conf:.2f}</span>"
+                    f"<span class='conf-bar'><span class='conf-fill' style='width:{conf_pct}%'></span></span></span>"
+                    f"{flag}</div>"
+                    f"<button type='button' class='btn btn-xs' data-copy-target='{res_code_id}'>{ICO_COPY}<span class='copy-lbl'>Copy code</span></button>"
+                    "</div>"
                     f"{expl_html}"
-                    f"<pre class='snip resolved'>{code}</pre>"
+                    f"{res_code_block}"
                     "</div>"
                 )
-            inner.append(f"<div class='hunk'>{hdr}{grid}{res_html}</div>")
+            inner.append(f"<div class='hunk'>{hdr}<div class='hunk-body'>{grid}{res_html}</div></div>")
 
         blocks.append(
-            f"<details class='file-details'{open_attr}><summary>{_ICO_CHEVRON}<code>{fn}</code> "
-            f"<span class='pill low'>{ctype}</span> "
-            f"<span class='mut' style='font-weight:500'>{len(hunks)} hunk(s)</span> {badge}</summary>"
+            f"<details class='file-details'{open_attr}><summary>"
+            f"<div class='file-sum-left'>{ICO_CHEVRON}{ICO_FILE}<code>{fn}</code>"
+            f"<span class='pill low'>{ctype}</span>"
+            f"<span class='mut' style='font-weight:500'>{len(hunks)} hunk{'s' if len(hunks) != 1 else ''}</span></div>"
+            f"<div class='file-sum-right'>{badge}"
+            f"<button type='button' class='btn btn-xs btn-ghost' data-copy-text='{html.escape(raw_fn, quote=True)}'>{ICO_COPY}<span class='copy-lbl'>Path</span></button>"
+            "</div>"
+            "</summary>"
             f"<div class='file-body'>{''.join(inner)}</div></details>"
         )
     return "".join(blocks)
@@ -1734,7 +801,7 @@ def _conflicts_section(review, resolutions: list, active_job) -> str:
         if url:
             latest_pr_link = (
                 f"<a class='btn' href='{html.escape(url, quote=True)}' rel='noopener noreferrer' "
-                f"target='_blank'>Open Helper PR {_ICO_EXT}</a>"
+                f"target='_blank'>Open Helper PR {ICO_EXT}</a>"
             )
             break
 
@@ -1742,22 +809,22 @@ def _conflicts_section(review, resolutions: list, active_job) -> str:
         total_hunks = sum(len(cf.get("hunks") or []) for cf in displayed_conflicts)
         status_html = (
             f"<span class='pill conflict'><span class='dot'></span>{len(displayed_conflicts)} conflicted file(s)</span>"
-            f"<span class='mut' style='font-size:13px'>{total_hunks} hunk(s){html.escape(analysis_source)}</span>"
+            f"<span class='mut' style='font-size:12.5px'>{total_hunks} hunk(s){html.escape(analysis_source)}</span>"
         )
     elif resolutions and getattr(resolutions[0], "status", None) == "no_conflicts":
         status_html = (
             "<span class='pill ok'><span class='dot'></span>No conflicts</span>"
-            "<span class='mut' style='font-size:13px'>on latest check</span>"
+            "<span class='mut' style='font-size:12.5px'>on latest check</span>"
         )
     elif has_conflict:
         status_html = (
             "<span class='pill conflict'><span class='dot'></span>Merge conflict detected</span>"
-            "<span class='mut' style='font-size:13px'>Run dry-run analysis to inspect hunks and AI suggestions.</span>"
+            "<span class='mut' style='font-size:12.5px'>Run dry-run analysis to inspect hunks and AI suggestions.</span>"
         )
     elif getattr(review, "has_merge_conflict", None) is False:
         status_html = "<span class='pill ok'><span class='dot'></span>Clean at review time</span>"
     else:
-        status_html = "<span class='mut' style='font-size:13px'>Conflict status not recorded for this review.</span>"
+        status_html = "<span class='mut' style='font-size:12.5px'>Conflict status not recorded for this review.</span>"
 
     actions_html = ""
     if not is_merged:
@@ -1765,16 +832,16 @@ def _conflicts_section(review, resolutions: list, active_job) -> str:
             actions_html = (
                 "<div class='actions'>"
                 f"<span class='pill low'><span class='dot'></span>Resolve job #{active_job.id} ({html.escape(active_job.status)})</span>"
-                f"<a class='btn btn-sm' href='/dashboard/review/{review.id}'>{_ICO_REFRESH}Refresh</a>"
+                f"<a class='btn btn-sm' href='/dashboard/review/{review.id}'>{ICO_REFRESH}Refresh</a>"
                 f"{latest_pr_link}</div>"
             )
         else:
             actions_html = (
                 "<div class='actions'>"
-                f"<form method='post' action='/dashboard/review/{review.id}/resolve'>"
+                f"<form method='post' action='/dashboard/review/{review.id}/resolve' data-resolve-form='1'>"
                 "<input type='hidden' name='mode' value='dry_run'>"
                 "<button class='btn' type='submit'>Analyze conflicts (dry-run)</button></form>"
-                f"<form method='post' action='/dashboard/review/{review.id}/resolve'>"
+                f"<form method='post' action='/dashboard/review/{review.id}/resolve' data-resolve-form='1'>"
                 "<input type='hidden' name='mode' value='helper'>"
                 "<button class='btn btn-primary' type='submit'>Resolve via Helper PR</button></form>"
                 f"{latest_pr_link}</div>"
@@ -1798,7 +865,7 @@ def _conflicts_section(review, resolutions: list, active_job) -> str:
                 branch_txt = f"<code>{html.escape(r.branch)}</code>" + (f" (<code>{html.escape(sha)}</code>)" if sha else "")
                 details.append(branch_txt)
             if getattr(r, "message", None):
-                details.append(html.escape(str(r.message)[:240]))
+                details.append(format_inline_markdown(str(r.message)[:280]))
             ts = r.created_at.strftime("%Y-%m-%d %H:%M") if getattr(r, "created_at", None) else ""
             hist_rows.append(
                 f"<tr><td class='num'><code>#{r.id}</code></td>"
@@ -1817,13 +884,13 @@ def _conflicts_section(review, resolutions: list, active_job) -> str:
             f"<span class='count-chip'>{len(resolutions)}</span>"
             "</div>"
             "</div>"
-            "<div class='table-scroll'><table><thead><tr><th>Run</th><th>Source</th><th>Mode</th>"
+            "<div class='table-scroll'><table class='data-table'><thead><tr><th>Run</th><th>Source</th><th>Mode</th>"
             "<th>Status</th><th>Details</th><th>Date</th></tr></thead>"
             f"<tbody>{''.join(hist_rows)}</tbody></table></div></div></div>"
         )
 
     return (
-        "<section class='sec-wrap' aria-label='Merge Conflicts'>"
+        "<section id='conflicts' class='sec-wrap' aria-label='Merge Conflicts'>"
         "<div class='card'>"
         "<div class='card-head'>"
         "<div class='card-title-row'><h2 class='card-title'>Merge Conflicts</h2></div>"
@@ -1831,6 +898,57 @@ def _conflicts_section(review, resolutions: list, active_job) -> str:
         f"<div class='conflict-bar'><div class='conflict-status'>{status_html}</div>{actions_html}</div>"
         f"{files_html}</div>"
         f"{history_html}"
+        "</section>"
+    )
+
+
+def _diagnostics_section(review, static_results: Dict[str, str]) -> str:
+    """Collapsible engineering audit drawer for raw per-agent feedback and static analysis outputs."""
+    panels: List[tuple] = []
+    agent_fields = [
+        ("code_quality", "Code Quality Agent", _safe_str(getattr(review, "code_quality_feedback", None))),
+        ("bug_logic", "Bug & Logic Agent", _safe_str(getattr(review, "bug_logic_feedback", None))),
+        ("security", "Security Agent", _safe_str(getattr(review, "security_feedback", None))),
+        ("dep_audit", "Dependency Audit", _safe_str(getattr(review, "dependency_audit_feedback", None))),
+    ]
+    for key, label, text in agent_fields:
+        if text.strip():
+            panels.append((key, label, "md", text))
+    for tool, out in sorted(static_results.items()):
+        if isinstance(out, str) and out.strip():
+            panels.append((f"tool_{tool}", f"Static: {tool}", "raw", out))
+    if not panels:
+        return ""
+
+    tabs = []
+    bodies = []
+    for idx, (key, label, kind, content) in enumerate(panels):
+        act = " active" if idx == 0 else ""
+        hid = "" if idx == 0 else " hidden"
+        tabs.append(
+            f"<button type='button' class='seg-btn{act}' data-diag-tab='{html.escape(key)}'>{html.escape(label)}</button>"
+        )
+        inner = (
+            f"<div class='summary-rendered' style='padding:0'>{render_markdown(content)}</div>"
+            if kind == "md"
+            else f"<pre class='snip' style='margin-top:0'>{html.escape(content[:12000])}</pre>"
+        )
+        bodies.append(f"<div class='diag-panel' data-diag-panel='{html.escape(key)}'{hid}>{inner}</div>")
+
+    return (
+        "<section id='diagnostics' class='sec-wrap' aria-label='Agent and Static Diagnostics'>"
+        "<div class='card'>"
+        "<details class='file-details'>"
+        "<summary>"
+        f"<div class='file-sum-left'>{ICO_CHEVRON}{ICO_TERMINAL}"
+        "<span>Agent &amp; Static Analysis Diagnostics</span>"
+        f"<span class='count-chip'>{len(panels)}</span></div>"
+        "<span class='card-meta'>Raw per-agent &amp; tool telemetry</span>"
+        "</summary>"
+        f"<div class='diag-tabs'><div class='seg-group'>{''.join(tabs)}</div></div>"
+        f"{''.join(bodies)}"
+        "</details>"
+        "</div>"
         "</section>"
     )
 
@@ -1869,21 +987,33 @@ def dashboard_review(
         )
     except Exception:
         active_job = None
+    try:
+        raw_static = get_static_results(db, review.repo_name, review.pr_number, getattr(review, "commit_sha", None))
+        static_results = (
+            {k: v for k, v in raw_static.items() if isinstance(k, str) and isinstance(v, str)}
+            if isinstance(raw_static, dict)
+            else {}
+        )
+    except Exception:
+        static_results = {}
 
     findings = sorted(
         get_findings_for_review(db, review_id),
         key=lambda f: (
             SEVERITY_ORDER.get(f.severity, 9),
-            -(getattr(f, "confidence", None) if getattr(f, "confidence", None) is not None else 0.0),
-            f.file,
+            -(getattr(f, "confidence", None) if isinstance(getattr(f, "confidence", None), (int, float)) else 0.0),
+            f.file or "",
             f.line or 0,
         ),
     )
 
     sev_tally: Dict[str, int] = {}
+    human_review_count = 0
     for f in findings:
         sc = _sev_class(f.severity)
         sev_tally[sc] = sev_tally.get(sc, 0) + 1
+        if getattr(f, "needs_human_review", False):
+            human_review_count += 1
 
     sev_tabs_html = ""
     if findings:
@@ -1895,29 +1025,37 @@ def dashboard_review(
                 )
         sev_tabs_html = f"<div class='sev-tabs' role='tablist' aria-label='Filter findings by severity'>{''.join(tab_buttons)}</div>"
 
-    finding_rows = []
+    human_toggle_html = (
+        f"<button id='human-review-toggle' type='button' class='sev-tab' title='Show only findings flagged for human review'>"
+        f"Human review ({human_review_count})</button>"
+        if human_review_count else ""
+    )
+
+    finding_cards: List[str] = []
     for f in findings:
         sev_cls = _sev_class(f.severity)
         conf_val = getattr(f, "confidence", None)
         conf_html = ""
-        if conf_val is not None:
+        if isinstance(conf_val, (int, float)):
             pct = max(0, min(100, int(round(float(conf_val) * 100))))
             conf_html = (
-                "<div class='conf-wrap'>"
-                f"<div class='conf-txt'>confidence: {conf_val:.2f}</div>"
-                f"<div class='conf-bar'><div class='conf-fill' style='width:{pct}%'></div></div>"
-                "</div>"
+                "<span class='conf-inline'>"
+                f"<span class='conf-txt'>confidence: {conf_val:.2f}</span>"
+                f"<span class='conf-bar'><span class='conf-fill' style='width:{pct}%'></span></span>"
+                "</span>"
             )
         inline_html = (
-            "<div><span class='inline-tag' title='Posted as an inline GitHub PR comment'>💬 Inline</span></div>"
+            "<span class='inline-tag' title='Posted as an inline GitHub PR comment'>💬 Inline</span>"
             if f.posted_inline else ""
         )
+        human_flag = bool(getattr(f, "needs_human_review", False))
         human_html = (
-            f"<div class='callout callout-warn'>{_ICO_ALERT}<span>Needs human review</span></div>"
-            if getattr(f, "needs_human_review", False) else ""
+            f"<div class='callout callout-warn'>{ICO_ALERT}<span>Needs human review</span></div>"
+            if human_flag else ""
         )
         sugg_html = (
-            f"<div class='callout callout-tip'>{_ICO_SPARK}<span>{html.escape(f.suggestion)}</span></div>"
+            f"<div class='callout callout-tip'>{ICO_SPARK}"
+            f"<span><span class='callout-label'>Recommended fix:</span>{format_inline_markdown(f.suggestion)}</span></div>"
             if f.suggestion else ""
         )
         meta_notes = []
@@ -1927,128 +1065,288 @@ def dashboard_review(
             meta_notes.append(f"<span class='meta-note-pill'>note: {html.escape(f.resolution_note)}</span>")
         notes_html = f"<div class='meta-notes'>{''.join(meta_notes)}</div>" if meta_notes else ""
 
-        agent_html = f"<div class='agent-name'>{html.escape(f.agent)}</div>" if f.agent else ""
-        finding_rows.append(
-            f"<tr data-severity='{sev_cls}'>"
-            f"<td><span class='pill {sev_cls}'><span class='dot'></span>{html.escape(f.severity or '')}</span></td>"
-            f"<td class='loc-cell'><code>{html.escape(f.file or '')}{':' + str(f.line) if f.line else ''}</code>{inline_html}</td>"
-            f"<td class='cat-cell'><div class='cat-name'>{html.escape(f.category or 'general')}</div>"
-            f"{agent_html}"
-            f"{conf_html}</td>"
-            f"<td><div class='issue-msg'>{html.escape(f.message or '')}</div>"
-            f"{human_html}{sugg_html}{notes_html}"
-            f"{_snippet_html(files_by_name.get(f.file), f.line)}</td>"
-            "</tr>"
+        agents_list = [a.strip() for a in (f.agent or "").split(",") if a.strip()]
+        agent_chips_html = (
+            "<span class='agent-chips'>"
+            + "".join(f"<span class='agent-chip'>{html.escape(a)}</span>" for a in agents_list)
+            + "</span>"
+            if agents_list else ""
+        )
+        loc_str = f"{f.file or ''}{':' + str(f.line) if f.line else ''}"
+        search_hay = " ".join(
+            p for p in (f.file, f.category, f.agent, f.message, f.suggestion, f.tool_ref, f.resolution_note) if p
         )
 
-    rows = "".join(finding_rows) or (
-        "<tr><td colspan='4'><div class='empty-state'>"
-        "<div class='empty-title'>No findings stored for this review.</div>"
-        "<div class='empty-desc'>No actionable issues were reported on this pull request.</div>"
-        "</div></td></tr>"
+        finding_cards.append(
+            f"<article class='finding-item sev-{sev_cls}' data-severity='{sev_cls}' "
+            f"data-human='{'1' if human_flag else '0'}' data-search='{html.escape(search_hay, quote=True)}'>"
+            "<div class='finding-head'>"
+            "<div class='finding-head-left'>"
+            f"<span class='pill {sev_cls}'><span class='dot'></span>{html.escape(f.severity or '')}</span>"
+            f"<span class='cat-badge'>{html.escape(f.category or 'general')}</span>"
+            f"<span class='finding-loc'><code>{html.escape(loc_str)}</code>"
+            f"<button type='button' class='btn btn-xs btn-ghost' data-copy-text='{html.escape(loc_str, quote=True)}' title='Copy file path'>{ICO_COPY}</button>"
+            "</span>"
+            f"{inline_html}"
+            "</div>"
+            "<div class='finding-head-right'>"
+            f"{agent_chips_html}{conf_html}"
+            "</div>"
+            "</div>"
+            "<div class='finding-body'>"
+            f"<div class='issue-msg'>{format_inline_markdown(f.message or '')}</div>"
+            f"{human_html}{sugg_html}{notes_html}"
+            f"{_snippet_html(files_by_name.get(f.file), f.line)}"
+            "</div>"
+            "</article>"
+        )
+
+    findings_body = (
+        f"<div class='findings-list'>{''.join(finding_cards)}</div>"
+        "<div id='findings-filter-empty' class='empty-state' hidden>"
+        "<div class='empty-title'>No findings match the current filter.</div>"
+        "<div class='empty-desc'>Try clearing the search term or switching back to All severities.</div>"
+        "</div>"
+        if finding_cards
+        else (
+            "<div class='empty-state'>"
+            "<div class='empty-title'>No findings stored for this review.</div>"
+            "<div class='empty-desc'>No actionable issues were reported on this pull request.</div>"
+            "</div>"
+        )
+    )
+
+    findings_toolbar = (
+        "<div class='findings-toolbar'>"
+        f"{sev_tabs_html}"
+        "<div class='findings-controls'>"
+        f"{human_toggle_html}"
+        f"<div class='finding-search-wrap'>{ICO_SEARCH}"
+        "<input id='finding-search' class='ctrl-input' type='text' placeholder='Filter findings... (/)' aria-label='Filter findings'>"
+        "</div>"
+        "</div>"
+        "</div>"
+        if findings else ""
     )
 
     safe_url = _safe_https_url(review.pull_request.pr_url) if review.pull_request else None
     link = (
         f"<a class='btn' href='{html.escape(safe_url, quote=True)}' rel='noopener noreferrer' "
-        f"target='_blank'>open on GitHub {_ICO_EXT}</a>"
+        f"target='_blank'>open on GitHub {ICO_EXT}</a>"
         if safe_url else ""
     )
 
     meta_items = []
-    if review.commit_sha:
-        meta_items.append(f"<span class='meta-item'>commit <code>{html.escape((review.commit_sha or '')[:8])}</code></span>")
+    commit_sha = _safe_str(getattr(review, "commit_sha", None))
+    if commit_sha:
+        short_sha = commit_sha[:8]
+        meta_items.append(
+            f"<span class='meta-item'>{ICO_GIT_COMMIT}commit <code>{html.escape(short_sha)}</code>"
+            f"<button type='button' class='btn btn-xs btn-ghost' data-copy-text='{html.escape(commit_sha, quote=True)}' title='Copy full SHA'>{ICO_COPY}</button></span>"
+        )
     if review.created_at:
-        meta_items.append(f"<span class='meta-item'>{review.created_at.strftime('%Y-%m-%d %H:%M')}</span>")
-    author = getattr(review.pull_request, "author", None) if review.pull_request else None
+        meta_items.append(f"<span class='meta-item'>{ICO_CLOCK}{review.created_at.strftime('%Y-%m-%d %H:%M')} UTC</span>")
+    author = _safe_str(getattr(review.pull_request, "author", None)) if review.pull_request else ""
     if author:
-        meta_items.append(f"<span class='meta-item'>author <code>{html.escape(str(author))}</code></span>")
-    if getattr(review, "elapsed_seconds", None) is not None:
-        meta_items.append(f"<span class='meta-item'>latency <code>{review.elapsed_seconds:.1f}s</code></span>")
-    if getattr(review, "llm_calls", None) is not None:
-        meta_items.append(f"<span class='meta-item'>LLM calls <code>{review.llm_calls}</code></span>")
-    if getattr(review, "input_tokens", None) is not None or getattr(review, "output_tokens", None) is not None:
-        in_t = getattr(review, "input_tokens", 0) or 0
-        out_t = getattr(review, "output_tokens", 0) or 0
-        meta_items.append(f"<span class='meta-item'>tokens <code>{in_t:,} in / {out_t:,} out</code></span>")
+        meta_items.append(f"<span class='meta-item'>{ICO_USER}author <code>{html.escape(author)}</code></span>")
+    elapsed = getattr(review, "elapsed_seconds", None)
+    if isinstance(elapsed, (int, float)):
+        meta_items.append(f"<span class='meta-item'>latency <code>{elapsed:.1f}s</code></span>")
+    llm_calls = getattr(review, "llm_calls", None)
+    if isinstance(llm_calls, int):
+        meta_items.append(f"<span class='meta-item'>LLM calls <code>{llm_calls}</code></span>")
+    in_t = getattr(review, "input_tokens", None)
+    out_t = getattr(review, "output_tokens", None)
+    if isinstance(in_t, int) or isinstance(out_t, int):
+        in_v = in_t or 0
+        out_v = out_t or 0
+        meta_items.append(f"<span class='meta-item'>tokens <code>{in_v:,} in / {out_v:,} out</code></span>")
 
-    pr_title = html.escape(review.pull_request.title or "") if review.pull_request else ""
+    pr_title = html.escape(_safe_str(getattr(review.pull_request, "title", None))) if review.pull_request else ""
     pr_title_html = f"<div class='hero-pr-title'>{pr_title}</div>" if pr_title else ""
+
+    # Executive verdict & coverage stats for hero summary strip
+    has_conflict_now = _has_conflict(review)
+    if has_conflict_now:
+        verdict_pill = "<span class='pill conflict'><span class='dot'></span>Conflicts Detected</span>"
+        verdict_sub = "Resolve merge conflicts before merging"
+    elif sev_tally.get("critical") or sev_tally.get("high"):
+        verdict_pill = "<span class='pill critical'><span class='dot'></span>Attention Required</span>"
+        verdict_sub = f"{sev_tally.get('critical', 0)} critical · {sev_tally.get('high', 0)} high severity"
+    elif findings:
+        verdict_pill = "<span class='pill medium'><span class='dot'></span>Advisory Findings</span>"
+        verdict_sub = "No critical or high blockers"
+    else:
+        verdict_pill = "<span class='pill ok'><span class='dot'></span>Clean Review</span>"
+        verdict_sub = "No issues reported"
+
+    changed_files_count = sum(1 for pf in pr_files if pf.status != "context")
+    context_files_count = sum(1 for pf in pr_files if pf.status == "context")
+    coverage_val = f"{len(pr_files)} file{'s' if len(pr_files) != 1 else ''}" if pr_files else "—"
+    coverage_sub = (
+        f"{changed_files_count} changed · {context_files_count} context"
+        if pr_files else "No file snapshots stored"
+    )
+
+    total_tok_val = (in_t or 0) + (out_t or 0) if (isinstance(in_t, int) or isinstance(out_t, int)) else None
+    telem_val = f"{elapsed:.1f}s" if isinstance(elapsed, (int, float)) else "—"
+    telem_sub_parts = []
+    if total_tok_val is not None:
+        telem_sub_parts.append(f"{total_tok_val:,} total tokens")
+    if isinstance(llm_calls, int):
+        telem_sub_parts.append(f"{llm_calls} LLM call{'s' if llm_calls != 1 else ''}")
+    telem_sub = " · ".join(telem_sub_parts) or "Telemetry unavailable"
+
+    hero_summary_strip = (
+        "<div class='hero-summary-grid'>"
+        "<div class='hero-stat'>"
+        "<span class='hero-stat-lbl'>Merge Readiness</span>"
+        f"<div class='hero-stat-val'>{verdict_pill}</div>"
+        f"<span class='hero-stat-sub'>{html.escape(verdict_sub)}</span>"
+        "</div>"
+        "<div class='hero-stat'>"
+        "<span class='hero-stat-lbl'>Findings</span>"
+        f"<div class='hero-stat-val'>{len(findings)} issue{'s' if len(findings) != 1 else ''}</div>"
+        f"{_severity_bar_html(sev_tally)}"
+        "</div>"
+        "<div class='hero-stat'>"
+        "<span class='hero-stat-lbl'>Snapshot Coverage</span>"
+        f"<div class='hero-stat-val'>{coverage_val}</div>"
+        f"<span class='hero-stat-sub'>{coverage_sub}</span>"
+        "</div>"
+        "<div class='hero-stat'>"
+        "<span class='hero-stat-lbl'>Pipeline Telemetry</span>"
+        f"<div class='hero-stat-val'>{html.escape(telem_val)}</div>"
+        f"<span class='hero-stat-sub'>{html.escape(telem_sub)}</span>"
+        "</div>"
+        "</div>"
+    )
 
     files_section = ""
     if pr_files:
-        file_items = "".join(
-            f"<details class='file-details'><summary>{_ICO_CHEVRON}{_ICO_FILE}"
-            f"<code>{html.escape(pf.filename)}</code> "
-            f"<span class='pill {'info' if pf.status == 'context' else 'low'}'>"
-            f"{html.escape(pf.status or 'modified')}</span></summary>"
-            f"<div class='file-body'><pre class='snip'>{html.escape((pf.patch or pf.content or '')[:4000])}</pre></div></details>"
-            for pf in pr_files
-        )
+        file_items_list = []
+        for pf in pr_files:
+            pf_status = pf.status or "modified"
+            st_cls = (
+                "info" if pf_status == "context"
+                else ("ok" if pf_status == "added" else ("bad" if pf_status == "removed" else "low"))
+            )
+            adds, dels = diff_line_stats(pf.patch)
+            stats_html = (
+                f"<span class='diff-stats'><span class='stat-add'>+{adds}</span><span class='stat-del'>-{dels}</span></span>"
+                if (adds or dels) else ""
+            )
+            code_view = (
+                render_diff_html(pf.patch, max_chars=12000, is_patch=True)
+                if pf.patch
+                else render_diff_html(pf.content, max_chars=12000, is_patch=False)
+            )
+            file_items_list.append(
+                "<details class='file-details'><summary>"
+                f"<div class='file-sum-left'>{ICO_CHEVRON}{ICO_FILE}<code>{html.escape(pf.filename)}</code>"
+                f"<span class='pill {st_cls}'>{html.escape(pf_status)}</span></div>"
+                f"<div class='file-sum-right'>{stats_html}</div>"
+                "</summary>"
+                f"<div class='file-body'>{code_view}</div></details>"
+            )
         files_section = (
-            "<section class='sec-wrap' aria-label='Stored PR and Context Files'>"
+            "<section id='files' class='sec-wrap' aria-label='Stored PR and Context Files'>"
             "<div class='card'>"
             "<div class='card-head'>"
             "<div class='card-title-row'>"
             "<h2 class='card-title'>Stored PR &amp; Context Files</h2>"
             f"<span class='count-chip'>{len(pr_files)}</span>"
             "</div>"
+            f"<span class='card-meta'>{changed_files_count} changed · {context_files_count} context</span>"
             "</div>"
-            f"{file_items}</div></section>"
+            f"{''.join(file_items_list)}</div></section>"
         )
 
     banner_html = _notice_banner(notice, error, job_id)
     conflicts_html = _conflicts_section(review, resolutions, active_job)
+    diagnostics_html = _diagnostics_section(review, static_results)
+
     status_pill = (
         f"<span class='pill {'ok' if review.status == 'posted' else 'bad'}'>"
         f"<span class='dot'></span>{html.escape(review.status or '')}</span>"
     )
     action_pill = f"<span class='event-chip'>{html.escape(review.action or '')}</span>" if review.action else ""
 
+    jump_items = []
+    if conflicts_html:
+        jump_items.append("<a class='jump-link' href='#conflicts'>Merge Conflicts</a>")
+    jump_items.append(f"<a class='jump-link' href='#findings'>Findings <span class='count-chip'>{len(findings)}</span></a>")
+    if files_section:
+        jump_items.append(f"<a class='jump-link' href='#files'>Files <span class='count-chip'>{len(pr_files)}</span></a>")
+    if diagnostics_html:
+        jump_items.append("<a class='jump-link' href='#diagnostics'>Diagnostics</a>")
+    jump_items.append("<a class='jump-link' href='#summary'>Summary Comment</a>")
+    jump_bar = f"<nav class='jump-nav' aria-label='Review sections'>{''.join(jump_items)}</nav>"
+
+    raw_summary = review.summary_report or ""
+    rendered_summary_html = render_markdown(raw_summary)
+
+    env_ctx = f"{review.repo_name or ''} · PR #{review.pr_number}"
+    nav_refresh = f"<a class='btn btn-sm' href='/dashboard/review/{review.id}'>{ICO_REFRESH}Refresh</a>"
+
     body = (
-        f"<a class='breadcrumb' href='/dashboard'>{_ICO_BACK}All reviews</a>"
+        "<div class='detail-top-bar'>"
+        "<div class='breadcrumb-trail'>"
+        f"<a class='breadcrumb' href='/dashboard'>{ICO_BACK}All reviews</a>"
+        f"<span>/</span><span>{html.escape(review.repo_name or '')}</span>"
+        f"<span>/</span><strong>PR #{review.pr_number}</strong>"
+        f"<span>/</span><code>Review #{review.id}</code>"
+        "</div>"
+        "</div>"
         f"{banner_html}"
         "<section class='hero-card' aria-label='Review overview'>"
-        "<div class='hero-accent'></div>"
         "<div class='hero-body'>"
-        "<div>"
+        "<div class='hero-main'>"
         "<div class='hero-title-row'>"
         f"<h1>{html.escape(review.repo_name or '')} · PR #{review.pr_number}{_conflict_pill(review)}</h1>"
         f"{status_pill}{action_pill}"
         "</div>"
         f"{pr_title_html}"
         "</div>"
-        f"{link}"
+        f"<div class='hero-actions'>{link}</div>"
         "</div>"
         f"<div class='meta-strip'>{''.join(meta_items)}</div>"
+        f"{hero_summary_strip}"
         "</section>"
+        f"{jump_bar}"
         f"{conflicts_html}"
-        "<section class='sec-wrap' aria-label='Findings'>"
+        "<section id='findings' class='sec-wrap' aria-label='Findings'>"
         "<div class='card'>"
         "<div class='card-head'>"
         "<div class='card-title-row'>"
         "<h2 class='card-title'>Findings (ordered by severity)</h2>"
-        f"<span class='count-chip'>{len(findings)}</span>"
+        f"<span id='findings-visible-count' class='count-chip'>{len(findings)}</span>"
         "</div>"
-        f"{sev_tabs_html}"
         "</div>"
-        "<div class='table-scroll'><table><thead><tr>"
-        "<th>Severity</th><th>Location</th><th>Category</th><th>Issue</th>"
-        f"</tr></thead><tbody>{rows}</tbody></table></div>"
+        f"{findings_toolbar}"
+        f"{findings_body}"
         "</div>"
         "</section>"
         f"{files_section}"
-        "<section class='sec-wrap' aria-label='Summary comment'>"
+        f"{diagnostics_html}"
+        "<section id='summary' class='sec-wrap' aria-label='Summary comment'>"
         "<div class='card'>"
         "<div class='card-head'>"
         "<div class='card-title-row'><h2 class='card-title'>Summary comment</h2></div>"
-        f"<button id='copy-summary-btn' class='btn btn-sm' type='button'>{_ICO_COPY}<span class='copy-lbl'>Copy</span></button>"
+        "<div class='actions'>"
+        "<div class='seg-group' role='tablist' aria-label='Summary format'>"
+        "<button type='button' class='seg-btn active' data-summary-view='rendered'>Rendered</button>"
+        "<button type='button' class='seg-btn' data-summary-view='raw'>Raw Markdown</button>"
         "</div>"
-        f"<div id='summary-text' class='summary'>{html.escape(review.summary_report or '')}</div>"
+        f"<button id='copy-summary-btn' class='btn btn-sm' type='button'>{ICO_COPY}<span class='copy-lbl'>Copy</span></button>"
+        "</div>"
+        "</div>"
+        f"<div id='summary-rendered' class='summary-rendered'>{rendered_summary_html}</div>"
+        f"<pre id='summary-text' class='summary-raw' hidden>{html.escape(raw_summary)}</pre>"
         "</div>"
         "</section>"
     )
-    return _page(f"Review #{review.id}", body, active_nav="detail")
+    return _page(f"Review #{review.id}", body, active_nav="detail", nav_extra=nav_refresh, env_label=env_ctx)
 
 
 @router.post("/dashboard/review/{review_id}/resolve")

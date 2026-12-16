@@ -688,3 +688,111 @@ class TestDashboardConflictPersistence:
             assert "a.py" in (rows[0].conflict_analysis or "")
         finally:
             db.close()
+
+
+class TestDashboardEnterpriseUI:
+    """Tests enterprise UX/UI features: safe Markdown rendering, diff highlighting, KPI breakdown, diagnostics."""
+
+    def test_kpi_shows_full_severity_breakdown_and_queue_filters(self, client, monkeypatch):
+        class FakeJob:
+            def __init__(self, id, status, last_error=None):
+                self.id = id
+                self.repo_name = "sudipmajkoti07/Portfolio"
+                self.pr_number = 14
+                self.action = "synchronize"
+                self.status = status
+                self.attempts = 3 if status == "failed" else 1
+                self.last_error = last_error
+                self.created_at = datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)
+
+        long_err = "ReviewIncompleteError: every agent failed: bug_logic agent: OpenAIAuthenticationError: invalid key 401"
+        monkeypatch.setattr("app.dashboard.get_recent_jobs", lambda db, limit=10, repo=None: [
+            FakeJob(1, "done"),
+            FakeJob(2, "failed", long_err),
+        ])
+        resp = client.get("/dashboard")
+        assert resp.status_code == 200
+        body = resp.text
+        # Complete severity breakdown (critical, high, medium) shown in Total Findings KPI
+        assert "1 critical · 1 high · 2 medium" in body
+        # Queue status tabs and full untruncated error inside expandable diagnostics
+        assert "data-job-filter='failed'" in body
+        assert "OpenAIAuthenticationError: invalid key 401" in body
+        assert "Copy error" in body
+
+    def test_summary_renders_gfm_markdown_safely_and_preserves_raw_toggle(self, client, monkeypatch):
+        md_summary = (
+            "## PR Review Summary\n\n"
+            "> Warning: **Merge conflict detected** with `main`.\n\n"
+            "| File | Type | Status |\n"
+            "|---|---|---|\n"
+            "| `src/app.js` | `content` | Ready |\n\n"
+            "<details><summary><code>src/app.js</code> — 1 hunk</summary>\n\n"
+            "```js\nconst ok = true;\n```\n"
+            "</details>\n\n"
+            "Evil: <script>alert(9)</script> [click](javascript:alert(1)) [docs](https://example.com/docs)"
+        )
+        rev = FakeReview(50, "org/repo-a", 15, "opened", "posted", summary_report=md_summary)
+        monkeypatch.setattr("app.dashboard.get_review", lambda db, rid: rev if rid == 50 else None)
+        resp = client.get("/dashboard/review/50")
+        assert resp.status_code == 200
+        body = resp.text
+        assert "<h2 class='md-h2'>PR Review Summary</h2>" in body
+        assert "<table class='md-table'>" in body
+        assert "<blockquote class='md-quote md-quote-warn'>" in body
+        assert "<details class='md-details'>" in body
+        assert "data-summary-view='rendered'" in body
+        assert "data-summary-view='raw'" in body
+        assert "https://example.com/docs" in body
+        # XSS vectors strictly neutralized
+        assert "<script>alert(9)</script>" not in body
+        assert "href='javascript:" not in body.lower()
+
+    def test_findings_format_inline_code_and_escape_html(self, client, monkeypatch):
+        findings = [
+            FakeFinding(
+                10, "critical", "src/utils/projectHelpers.js", 12, "bug", "bug_logic, security",
+                "Loop `i <= projects.length` reads `projects[projects.length]` <script>x()</script>",
+                suggestion="Change loop condition to `i < projects.length`.",
+                needs_human_review=True,
+                posted_inline=True,
+            )
+        ]
+        monkeypatch.setattr("app.dashboard.get_findings_for_review", lambda db, rid: findings)
+        resp = client.get("/dashboard/review/1")
+        assert resp.status_code == 200
+        body = resp.text
+        assert "<code class='inline-code'>i &lt;= projects.length</code>" in body
+        assert "<code class='inline-code'>i &lt; projects.length</code>" in body
+        assert "<script>x()</script>" not in body
+        assert "id='finding-search'" in body
+        assert "id='human-review-toggle'" in body
+
+    def test_diff_highlighting_and_diagnostics_drawer(self, client, monkeypatch):
+        class FakePRFile:
+            def __init__(self, filename, status, patch, content):
+                self.filename = filename
+                self.status = status
+                self.patch = patch
+                self.content = content
+
+        rev = FakeReview(60, "org/repo-a", 16, "opened", "posted")
+        rev.security_feedback = "### Security Check\nNo secrets found."
+        monkeypatch.setattr("app.dashboard.get_review", lambda db, rid: rev if rid == 60 else None)
+        monkeypatch.setattr("app.dashboard.get_pr_files_for_review", lambda db, repo, pr, sha=None: [
+            FakePRFile("src/a.py", "modified", "@@ -1,2 +1,2 @@\n-old = 1\n+new = 2", "new = 2\n"),
+        ])
+        monkeypatch.setattr("app.dashboard.get_static_results", lambda db, repo, pr, sha=None: {
+            "ruff": "All checks passed!"
+        })
+        resp = client.get("/dashboard/review/60")
+        assert resp.status_code == 200
+        body = resp.text
+        assert "diff-hunk" in body
+        assert "diff-add" in body
+        assert "diff-del" in body
+        assert "+1</span><span class='stat-del'>-1</span>" in body
+        assert "Agent &amp; Static Analysis Diagnostics" in body
+        assert "Static: ruff" in body
+        assert "All checks passed!" in body
+
