@@ -169,6 +169,49 @@ class TestDashboardList:
         assert resp.status_code == 200
         assert "No reviews yet" in resp.text
 
+    def test_dashboard_uses_clipout_theme_and_kpi_strip(self, client):
+        resp = client.get("/dashboard")
+        assert resp.status_code == 200
+        html = resp.text
+        assert "data-theme='light'" in html
+        assert "#f8f9fc" in html
+        assert "#1062d4" in html
+        assert "#0c0d12" in html
+        assert "#eef4ff" in html
+        assert "id='theme-toggle'" in html
+        assert "Total Findings" in html
+        assert "Merge Conflicts" in html
+        assert "Avg Latency" in html
+        assert "12.4s" in html
+
+    def test_dashboard_filter_chips_and_reset_link(self, client):
+        unfiltered = client.get("/dashboard").text
+        assert "Reset</a>" not in unfiltered
+
+        filtered = client.get("/dashboard?repo=org/repo-a&status=posted").text
+        assert "repo: org/repo-a" in filtered
+        assert "status: posted" in filtered
+        assert "Reset</a>" in filtered
+
+    def test_dashboard_escapes_html_in_repo_and_job_errors(self, client, monkeypatch):
+        class FakeJob:
+            id = 9
+            repo_name = "org/<script>alert(1)</script>"
+            pr_number = 4
+            action = "opened"
+            status = "failed"
+            attempts = 2
+            last_error = "<img src=x onerror=alert(1)>"
+
+        evil_review = FakeReview(44, "org/<script>alert(1)</script>", 4, "opened", "posted")
+        monkeypatch.setattr("app.dashboard.get_recent_reviews", lambda db, limit=50, repo=None, status=None: [evil_review])
+        monkeypatch.setattr("app.dashboard.get_recent_jobs", lambda db, limit=10, repo=None: [FakeJob()])
+        resp = client.get("/dashboard")
+        assert resp.status_code == 200
+        assert "<script>alert(1)</script>" not in resp.text
+        assert "<img src=x onerror=alert(1)>" not in resp.text
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in resp.text
+
 
 class TestDashboardDetail:
     """Tests the /dashboard/review/{id} detail page."""
@@ -290,6 +333,17 @@ class TestDashboardDetail:
         assert "requirements.txt" in html
         assert "context" in html
         assert "  22 | line 22" in html
+        assert "snip-hl" in html
+
+    def test_detail_renders_severity_filter_tabs_and_copy_summary(self, client):
+        resp = client.get("/dashboard/review/1")
+        assert resp.status_code == 200
+        html = resp.text
+        assert "data-sev='all'" in html
+        assert "data-sev='critical'" in html
+        assert "data-sev='high'" in html
+        assert "id='copy-summary-btn'" in html
+        assert "id='summary-text'" in html
 
 
 
