@@ -17,7 +17,7 @@ Technology stack used by the PR Review Multi-Agent System.
 |-----------|---------|
 | **LangGraph** | Parallel fan-out/fan-in agent workflow and shared state graph |
 | **LangChain Core** | Base abstractions (callbacks, structured output) |
-| **langchain-openai** (`ChatOpenAI`) | LLM provider interface; model set by `OPENAI_MODEL` (default `gpt-6.2-sol`; `temperature=0` on legacy GPT-3.5/4 models), key via `OPENAI_API_KEY`, `max_retries=2`, `timeout=90`, structured output via native JSON schema (`method="json_schema"`), with `UsageTracker` callback telemetry |
+| **langchain-google-genai** (`ChatGoogleGenerativeAI`) | LLM provider interface; model set by `GEMINI_MODEL` (default `gemini-4-hydrogen`; default temperature on Gemini 3/4, `temperature=0` on legacy `1.x`/`2.x`), key via `GEMINI_API_KEY` (`GOOGLE_API_KEY` fallback), opt-in Vertex AI Express Mode via `GOOGLE_GENAI_USE_VERTEXAI=true` (AI Studio `AQ.` keys use the Gemini Developer API by default), `max_retries=2`, `timeout=90`, structured output via native JSON schema (`method="json_schema"`), with `UsageTracker` callback telemetry (including `response_metadata.usage_metadata` fallback & thinking tokens) |
 
 ## Integrations & APIs
 
@@ -90,7 +90,7 @@ Technology stack used by the PR Review Multi-Agent System.
 
 ```
 fastapi==0.115.6          uvicorn==0.34.0
-langgraph==1.2.11         langchain-core==1.9.4         langchain-openai==1.8.9
+langgraph==1.2.11         langchain-core==1.9.4         langchain-google-genai==4.6.0
 pydantic==2.13.5          python-dotenv==1.0.1          httpx==0.28.1
 ruff==0.16.8              semgrep==1.177.0
 PyGithub==2.10.0          cryptography==50.0.1

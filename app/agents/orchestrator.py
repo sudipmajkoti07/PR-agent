@@ -15,7 +15,7 @@ from typing import Annotated, Dict, List, Optional, Set, Tuple, TypedDict
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langgraph.graph import StateGraph, START, END
-from langchain_openai import ChatOpenAI
+from langchain_google_genai import ChatGoogleGenerativeAI
 
 from app.agents.context import resolve_related
 from app.agents.dep_audit import MANIFEST_FILENAMES
@@ -192,17 +192,24 @@ USAGE = UsageTracker()
 
 
 # --------------------------------------------------------------------------- helpers
-DEFAULT_OPENAI_MODEL = "gpt-6.2-sol"
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 
 
 def get_model_name() -> str:
-    return (os.getenv("OPENAI_MODEL") or DEFAULT_OPENAI_MODEL).strip() or DEFAULT_OPENAI_MODEL
+    return (os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
 
 
-def _get_llm() -> ChatOpenAI:
-    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+def _use_vertexai() -> bool:
+    raw = (os.getenv("GOOGLE_GENAI_USE_VERTEXAI") or "").strip().lower()
+    return raw in ("1", "true", "yes")
+
+
+def _get_llm() -> ChatGoogleGenerativeAI:
+    api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
     if not api_key:
-        raise ValueError("Missing OpenAI API key: set OPENAI_API_KEY in the environment.")
+        raise ValueError(
+            "Missing Gemini API key: set GEMINI_API_KEY (or GOOGLE_API_KEY) in the environment."
+        )
     model = get_model_name()
     kwargs = {
         "model": model,
@@ -211,9 +218,14 @@ def _get_llm() -> ChatOpenAI:
         "timeout": 90,
         "callbacks": [USAGE],
     }
-    if model.startswith(("gpt-3.5", "gpt-4")):
+    if _use_vertexai():
+        # Express Mode uses api_key + vertexai=True without project/location (mutually exclusive in google-genai).
+        kwargs["vertexai"] = True
+    elif (os.getenv("GOOGLE_GENAI_USE_VERTEXAI") or "").strip():
+        kwargs["vertexai"] = False
+    if model.startswith(("gemini-1.", "gemini-2.")):
         kwargs["temperature"] = 0
-    return ChatOpenAI(**kwargs)
+    return ChatGoogleGenerativeAI(**kwargs)
 
 
 def _numbered(content: str) -> str:

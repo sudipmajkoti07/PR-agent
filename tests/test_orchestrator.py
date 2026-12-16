@@ -979,27 +979,28 @@ class TestPerformanceOptimizations:
         assert {"python", "javascript", "typescript", "php"} <= langs
 
 
-class TestOpenAIConfig:
-    """Verifies OpenAI model defaults, client configuration, structured output, and token telemetry."""
+class TestGeminiConfig:
+    """Verifies Gemini model defaults, Vertex AI Express Mode detection, structured output, and token telemetry."""
 
     def test_default_model_and_override(self, monkeypatch):
         import app.agents.orchestrator as orch
 
-        monkeypatch.delenv("OPENAI_MODEL", raising=False)
-        assert orch.get_model_name() == "gpt-6.2-sol"
-        monkeypatch.setenv("OPENAI_MODEL", "  gpt-6.1-terra  ")
-        assert orch.get_model_name() == "gpt-6.1-terra"
-        monkeypatch.setenv("OPENAI_MODEL", "   ")
-        assert orch.get_model_name() == "gpt-6.2-sol"
+        monkeypatch.delenv("GEMINI_MODEL", raising=False)
+        assert orch.get_model_name() == "gemini-4-hydrogen"
+        monkeypatch.setenv("GEMINI_MODEL", "  gemini-4-neon  ")
+        assert orch.get_model_name() == "gemini-4-neon"
+        monkeypatch.setenv("GEMINI_MODEL", "   ")
+        assert orch.get_model_name() == "gemini-4-hydrogen"
 
     def test_missing_api_key_raises_clear_error(self, monkeypatch):
         import app.agents.orchestrator as orch
 
-        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-        with pytest.raises(ValueError, match="OPENAI_API_KEY"):
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        with pytest.raises(ValueError, match="GEMINI_API_KEY"):
             orch._get_llm()
 
-    def test_openai_client_kwargs_and_temperature(self, monkeypatch):
+    def test_ai_studio_vs_vertex_express_mode(self, monkeypatch):
         import app.agents.orchestrator as orch
 
         captured = []
@@ -1008,22 +1009,44 @@ class TestOpenAIConfig:
             def __init__(self, **kwargs):
                 captured.append(kwargs)
 
-        monkeypatch.setattr(orch, "ChatOpenAI", FakeChat)
-        monkeypatch.delenv("OPENAI_MODEL", raising=False)
+        monkeypatch.setattr(orch, "ChatGoogleGenerativeAI", FakeChat)
+        monkeypatch.delenv("GEMINI_MODEL", raising=False)
+        monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
 
-        # Default gpt-6.2-sol uses model default temperature (does not pass temperature=0)
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-proj-DummyOpenAIKeyForUnitTestConfig123456")
+        # Standard AI Studio key -> default Developer API (no vertexai=True, no temperature=0 on Gemini 4)
+        monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyDummyKeyForUnitTestConfig12345678")
         orch._get_llm()
-        assert captured[-1]["model"] == "gpt-6.2-sol"
-        assert captured[-1]["api_key"] == "sk-proj-DummyOpenAIKeyForUnitTestConfig123456"
+        assert captured[-1]["model"] == "gemini-4-hydrogen"
+        assert captured[-1]["api_key"] == "AIzaSyDummyKeyForUnitTestConfig12345678"
+        assert "vertexai" not in captured[-1]
         assert "temperature" not in captured[-1]
         assert captured[-1]["max_retries"] == 2
         assert captured[-1]["timeout"] == 90
 
-        # Legacy GPT-4 models pass temperature=0
-        monkeypatch.setenv("OPENAI_MODEL", "gpt-4.1")
+        # AI Studio Authorization (`AQ.`) key -> default Gemini Developer API (not Vertex AI)
+        monkeypatch.setenv("GEMINI_API_KEY", "AQ.DummyAIStudioAuthKeyForUnitTestConfig1234567890")
         orch._get_llm()
-        assert captured[-1]["model"] == "gpt-4.1"
+        assert "vertexai" not in captured[-1]
+
+        # Explicit GOOGLE_GENAI_USE_VERTEXAI=true enables Vertex AI Express Mode without project/location
+        monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+        orch._get_llm()
+        assert captured[-1]["vertexai"] is True
+        assert "project" not in captured[-1] and "location" not in captured[-1]
+
+        # Explicit GOOGLE_GENAI_USE_VERTEXAI=false passes vertexai=False
+        monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "false")
+        orch._get_llm()
+        assert captured[-1]["vertexai"] is False
+
+        # Fallback to GOOGLE_API_KEY and temperature=0 for legacy Gemini 2.x models
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+        monkeypatch.setenv("GOOGLE_API_KEY", "AIzaSyFallbackDummyKeyForUnitTest123456")
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+        orch._get_llm()
+        assert captured[-1]["api_key"] == "AIzaSyFallbackDummyKeyForUnitTest123456"
         assert captured[-1]["temperature"] == 0
 
     def test_structured_output_uses_json_schema(self, monkeypatch):
@@ -1051,7 +1074,7 @@ class TestOpenAIConfig:
         orch._llm_reconcile([{"file": "a.py", "line": 1, "severity": "low", "message": "m"}], "")
         assert methods == [("AgentFindings", "json_schema"), ("ReconciledReview", "json_schema")]
 
-    def test_usage_tracker_handles_usage_metadata_and_fallbacks(self):
+    def test_usage_tracker_handles_gemini_response_metadata_fallback(self):
         from types import SimpleNamespace
         from app.agents.orchestrator import UsageTracker
 
@@ -1063,12 +1086,18 @@ class TestOpenAIConfig:
         resp1 = SimpleNamespace(generations=[[SimpleNamespace(message=msg1)]], llm_output=None)
         tracker.on_llm_end(resp1)
 
-        # Fallback to OpenAI llm_output.token_usage
-        msg2 = SimpleNamespace(usage_metadata={}, response_metadata={})
-        resp2 = SimpleNamespace(
-            generations=[[SimpleNamespace(message=msg2)]],
-            llm_output={"token_usage": {"prompt_tokens": 200, "completion_tokens": 80}},
+        # Fallback to Gemini raw response_metadata.usage_metadata (including thinking tokens)
+        msg2 = SimpleNamespace(
+            usage_metadata={},
+            response_metadata={
+                "usage_metadata": {
+                    "prompt_token_count": 200,
+                    "candidates_token_count": 50,
+                    "thoughts_token_count": 30,
+                }
+            },
         )
+        resp2 = SimpleNamespace(generations=[[SimpleNamespace(message=msg2)]], llm_output=None)
         tracker.on_llm_end(resp2)
 
         assert tracker.snapshot() == {"llm_calls": 2, "input_tokens": 320, "output_tokens": 125}
