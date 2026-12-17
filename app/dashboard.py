@@ -17,23 +17,18 @@ from app.dashboard_ui import (
     ICO_CHECK,
     ICO_CHEVRON,
     ICO_CHEVRON_DOWN,
-    ICO_CLOCK,
     ICO_COMMENT,
     ICO_COPY,
     ICO_EXT,
     ICO_FILE,
-    ICO_GIT_COMMIT,
     ICO_INFO,
-    ICO_KEYBOARD,
     ICO_LOCK,
     ICO_MOON,
-    ICO_QUEUE,
     ICO_REFRESH,
-    ICO_REVIEWS,
     ICO_SEARCH,
+    ICO_SLIDERS,
     ICO_SPARK,
     ICO_SUN,
-    ICO_USER,
     diff_line_stats,
     format_inline_markdown,
     render_diff_html,
@@ -78,10 +73,7 @@ def _page(
     title: str,
     body: str,
     active_nav: str = "reviews",
-    nav_extra: str = "",
-    env_label: str = "Code Review",
     queue_dot: str = "",
-    health_html: str = "",
 ) -> HTMLResponse:
     reviews_cls = "nav-link active" if active_nav in ("reviews", "detail") else "nav-link"
     queue_href = "#queue" if active_nav == "reviews" else "/dashboard#queue"
@@ -89,24 +81,18 @@ def _page(
         "<header class='topbar-shell'>"
         "<nav class='topbar' aria-label='Primary'>"
         "<div class='nav-left'>"
-        "<div class='brand-group'>"
         "<a class='brand' href='/dashboard'>"
         f"<span class='brand-mark'>{ICO_BRAND}</span>"
         "<span>PR Agent</span>"
         "</a>"
-        "<span class='brand-divider' aria-hidden='true'>/</span>"
-        f"<span class='brand-env' title='{html.escape(env_label, quote=True)}'>{html.escape(env_label)}</span>"
-        "</div>"
         "<div class='nav-links'>"
-        f"<a class='{reviews_cls}' href='/dashboard'>{ICO_REVIEWS}<span>Reviews</span></a>"
-        f"<a class='nav-link' href='{queue_href}'>{ICO_QUEUE}<span>Job Queue</span>{queue_dot}</a>"
+        f"<a class='{reviews_cls}' href='/dashboard'>Reviews</a>"
+        f"<a class='nav-link' href='{queue_href}'>Queue{queue_dot}</a>"
         "</div>"
         "</div>"
         "<div class='nav-right'>"
-        f"{health_html}"
-        f"{nav_extra}"
-        f"<button id='shortcuts-btn' class='icon-btn' type='button' title='Keyboard shortcuts (?)' aria-label='Keyboard shortcuts'>{ICO_KEYBOARD}</button>"
-        f"<button id='theme-toggle' class='icon-btn' type='button' title='Toggle light / dark theme (t)' aria-label='Toggle theme'>{ICO_MOON}{ICO_SUN}</button>"
+        f"<a class='nav-text-link' href='/reviews' target='_blank' rel='noopener noreferrer'>API {ICO_EXT}</a>"
+        f"<button id='theme-toggle' class='icon-btn' type='button' title='Toggle theme (t)' aria-label='Toggle theme'>{ICO_MOON}{ICO_SUN}</button>"
         "</div>"
         "</nav>"
         "</header>"
@@ -117,18 +103,19 @@ def _page(
         "<div class='modal-head'><span>Keyboard Shortcuts</span>"
         "<button id='shortcuts-close' class='btn btn-xs btn-ghost' type='button'>Esc</button></div>"
         "<div class='shortcut-list'>"
-        "<div class='shortcut-row'><span>Focus search filter</span><kbd class='kbd'>/</kbd></div>"
-        "<div class='shortcut-row'><span>Toggle light / dark theme</span><kbd class='kbd'>t</kbd></div>"
-        "<div class='shortcut-row'><span>Show / hide shortcuts</span><kbd class='kbd'>?</kbd></div>"
-        "<div class='shortcut-row'><span>Clear focus / close modal</span><kbd class='kbd'>Esc</kbd></div>"
+        "<div class='shortcut-row'><span>Focus search</span><kbd class='kbd'>/</kbd></div>"
+        "<div class='shortcut-row'><span>Toggle theme</span><kbd class='kbd'>t</kbd></div>"
+        "<div class='shortcut-row'><span>Show shortcuts</span><kbd class='kbd'>?</kbd></div>"
+        "<div class='shortcut-row'><span>Close / unfocus</span><kbd class='kbd'>Esc</kbd></div>"
         "</div></div></div>"
     )
     footer = (
         "<footer class='foot'>"
-        "<span>PR Agent · Automated Code Review &amp; Conflict Resolution</span>"
+        "<span>PR Agent</span>"
         "<div class='foot-links'>"
         "<a href='/health' target='_blank' rel='noopener noreferrer'>Health</a>"
-        "<a href='/reviews' target='_blank' rel='noopener noreferrer'>Reviews API</a>"
+        "<a href='/reviews' target='_blank' rel='noopener noreferrer'>API</a>"
+        "<button id='shortcuts-btn' type='button'>Shortcuts</button>"
         "</div>"
         "</footer>"
     )
@@ -136,7 +123,7 @@ def _page(
         f"<!doctype html><html lang='en' data-theme='light'><head><meta charset='utf-8'>"
         f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<meta name='theme-color' content='#ffffff'>"
-        f"<meta name='description' content='PR Agent automated pull request code review console'>"
+        f"<meta name='description' content='PR Agent code review dashboard'>"
         f"<title>{html.escape(title)} · PR Agent</title>"
         "<link rel='preconnect' href='https://fonts.googleapis.com'>"
         "<link rel='preconnect' href='https://fonts.gstatic.com' crossorigin>"
@@ -150,16 +137,16 @@ def _page(
 
 def _sev_pills(counts: dict) -> str:
     if not counts:
-        return "<span class='status-inline ok muted'><span class='dot'></span>no findings</span>"
+        return "<span class='clean-label'>no findings</span>"
     inner = "".join(
-        f"<span class='pill {s}'><span class='dot'></span>{counts[s]} {s}</span>"
+        f"<span class='sev-item {s}'><span class='dot'></span>{counts[s]} {s}</span>"
         for s in SEVERITY_ORDER if s in counts
     )
-    return f"<div class='pill-group'>{inner}</div>"
+    return f"<div class='sev-list'>{inner}</div>"
 
 
 def _severity_bar_html(sev_totals: Dict[str, int], neutral_when_empty: bool = False) -> str:
-    """Proportional stacked severity hairline bar across critical/high/medium/low/info."""
+    """Proportional stacked severity hairline bar for the review detail summary."""
     total = sum(sev_totals.values())
     if total <= 0:
         seg_cls = "seg-neutral" if neutral_when_empty else "seg-ok"
@@ -207,7 +194,7 @@ def _job_status_html(status: str) -> str:
         return "<span class='pill bad'><span class='dot'></span>failed</span>"
     if status == "running":
         return "<span class='status-inline low'><span class='dot'></span>running</span>"
-    return f"<span class='status-inline info muted'><span class='dot'></span>{html.escape(status or 'queued')}</span>"
+    return f"<span class='status-inline'><span class='dot'></span>{html.escape(status or 'queued')}</span>"
 
 
 def _telemetry_cell(r) -> str:
@@ -222,7 +209,7 @@ def _telemetry_cell(r) -> str:
         parts.append(f"{(in_tok or 0) + (out_tok or 0):,} tok")
     elif isinstance(calls, int):
         parts.append(f"{calls} calls")
-    return " · ".join(parts) if parts else "—"
+    return " · ".join(parts) if parts else ""
 
 
 def _telemetry_tooltip(r) -> str:
@@ -245,48 +232,22 @@ def _build_kpi_strip(reviews: list, counts: Dict[int, dict], jobs: list, conflic
 
     if total_reviews:
         delivery_pct = int(round((posted_reviews / total_reviews) * 100))
-        delivery_delta = f"{delivery_pct}% posted"
-        delivery_delta_cls = "kpi-delta ok" if failed_reviews == 0 else "kpi-delta bad"
         repo_txt = f" · {unique_repos} repo" + ("" if unique_repos == 1 else "s") if unique_repos else ""
-        rate_note = f"{posted_reviews} posted" + (f" · {failed_reviews} failed" if failed_reviews else "") + repo_txt
-        ok_w = (posted_reviews / total_reviews) * 100.0
-        bad_w = (failed_reviews / total_reviews) * 100.0
-        delivery_bar = (
-            "<div class='kpi-bar' aria-hidden='true'>"
-            + (f"<div class='kpi-bar-seg seg-ok' style='width:{ok_w:.1f}%'></div>" if posted_reviews else "")
-            + (f"<div class='kpi-bar-seg seg-critical' style='width:{bad_w:.1f}%'></div>" if failed_reviews else "")
-            + "</div>"
-        )
+        rate_note = f"{delivery_pct}% posted" + (f" · {failed_reviews} failed" if failed_reviews else "") + repo_txt
+        rate_cls = "kpi-sub bad" if failed_reviews else "kpi-sub"
     else:
-        delivery_delta = "Idle"
-        delivery_delta_cls = "kpi-delta"
-        rate_note = "No reviews recorded"
-        delivery_bar = "<div class='kpi-bar' aria-hidden='true'><div class='kpi-bar-seg seg-neutral' style='width:100%'></div></div>"
+        rate_note = "No reviews yet"
+        rate_cls = "kpi-sub"
 
     sev_totals: Dict[str, int] = {}
     for c in counts.values():
         for s, v in c.items():
             sev_totals[s] = sev_totals.get(s, 0) + v
     total_findings = sum(sev_totals.values())
-    crit_count = sev_totals.get("critical", 0)
-    high_count = sev_totals.get("high", 0)
-
     if total_findings == 0:
-        findings_note = "No issues across visible PRs"
-        findings_delta = "Clean"
-        findings_delta_cls = "kpi-delta ok"
+        findings_note = "All clean"
     else:
-        parts = [f"{sev_totals[s]} {s}" for s in SEVERITY_ORDER if sev_totals.get(s, 0) > 0]
-        findings_note = " · ".join(parts)
-        if crit_count:
-            findings_delta = f"{crit_count} critical"
-            findings_delta_cls = "kpi-delta bad"
-        elif high_count:
-            findings_delta = f"{high_count} high"
-            findings_delta_cls = "kpi-delta bad"
-        else:
-            findings_delta = "0 crit/high"
-            findings_delta_cls = "kpi-delta ok"
+        findings_note = " · ".join(f"{sev_totals[s]} {s}" for s in SEVERITY_ORDER if sev_totals.get(s, 0) > 0)
 
     conflict_prs = sum(1 for r in reviews if _has_conflict(r))
     conflict_files_total = sum(
@@ -294,22 +255,16 @@ def _build_kpi_strip(reviews: list, counts: Dict[int, dict], jobs: list, conflic
     )
     conflict_href = "/dashboard" if conflicts_only else "/dashboard?conflicts=1"
     conflict_card_cls = "kpi kpi-active" if conflicts_only else "kpi"
-    conflict_hint = "Clear filter" if conflicts_only else ("Filter →" if conflict_prs else "")
-    conflict_delta = "Filtered" if conflicts_only else (f"{conflict_prs} open" if conflict_prs else "None")
-    conflict_delta_cls = "kpi-delta accent" if conflicts_only else ("kpi-delta warn" if conflict_prs else "kpi-delta ok")
-
-    if conflict_prs and total_reviews:
+    if conflicts_only:
+        conflict_note = "Showing conflicts only"
+        conflict_sub_cls = "kpi-sub"
+    elif conflict_prs:
         file_part = f" · {conflict_files_total} file{'s' if conflict_files_total != 1 else ''}" if conflict_files_total else ""
-        conflict_note = f"{conflict_prs} of {total_reviews} review{'s' if total_reviews != 1 else ''}{file_part}"
-        c_pct = max(6.0, (conflict_prs / total_reviews) * 100.0)
-        conflict_bar = (
-            "<div class='kpi-bar' aria-hidden='true'>"
-            f"<div class='kpi-bar-seg seg-conflict' style='width:{c_pct:.1f}%'></div>"
-            "</div>"
-        )
+        conflict_note = f"{conflict_prs} open{file_part}"
+        conflict_sub_cls = "kpi-sub warn"
     else:
-        conflict_note = "No active merge conflicts"
-        conflict_bar = "<div class='kpi-bar' aria-hidden='true'><div class='kpi-bar-seg seg-neutral' style='width:100%'></div></div>"
+        conflict_note = "None open"
+        conflict_sub_cls = "kpi-sub"
 
     latencies = [
         getattr(r, "elapsed_seconds", None)
@@ -320,63 +275,40 @@ def _build_kpi_strip(reviews: list, counts: Dict[int, dict], jobs: list, conflic
         (getattr(r, "input_tokens", 0) or 0) + (getattr(r, "output_tokens", 0) or 0)
         for r in reviews
     )
-    active_jobs = sum(1 for j in jobs if (getattr(j, "status", "") or "") in ("queued", "running"))
     failed_jobs = sum(1 for j in jobs if (getattr(j, "status", "") or "") == "failed")
-    done_jobs = sum(1 for j in jobs if (getattr(j, "status", "") or "") == "done")
-
-    if latencies:
-        perf_val = f"{(sum(latencies) / len(latencies)):.1f}s"
-        perf_sub = f"{total_tokens:,} tokens · {active_jobs} active job" + ("" if active_jobs == 1 else "s")
-    else:
-        perf_val = "—"
-        perf_sub = f"{active_jobs} active queue job" + ("" if active_jobs == 1 else "s")
-
+    perf_val = f"{(sum(latencies) / len(latencies)):.1f}s" if latencies else "—"
     if failed_jobs:
-        perf_delta = f"{failed_jobs} failed"
-        perf_delta_cls = "kpi-delta bad"
-    elif active_jobs:
-        perf_delta = f"{active_jobs} running"
-        perf_delta_cls = "kpi-delta accent"
+        err_part = f"<span class='txt-bad'>{failed_jobs} failed job{'s' if failed_jobs != 1 else ''}</span>"
+        perf_sub_html = f"{total_tokens:,} tokens · {err_part}" if total_tokens else err_part
+        perf_sub_title = f"{total_tokens:,} tokens · {failed_jobs} failed jobs"
+    elif total_tokens:
+        perf_sub_html = f"{total_tokens:,} tokens"
+        perf_sub_title = perf_sub_html
     else:
-        perf_delta = "Queue healthy"
-        perf_delta_cls = "kpi-delta ok"
-
-    total_jobs = len(jobs)
-    if total_jobs:
-        j_segs = []
-        if done_jobs:
-            j_segs.append(f"<div class='kpi-bar-seg seg-ok' style='width:{(done_jobs / total_jobs) * 100.0:.1f}%'></div>")
-        if active_jobs:
-            j_segs.append(f"<div class='kpi-bar-seg seg-low' style='width:{(active_jobs / total_jobs) * 100.0:.1f}%'></div>")
-        if failed_jobs:
-            j_segs.append(f"<div class='kpi-bar-seg seg-critical' style='width:{(failed_jobs / total_jobs) * 100.0:.1f}%'></div>")
-        queue_bar = f"<div class='kpi-bar' aria-hidden='true'>{''.join(j_segs)}</div>"
-    else:
-        queue_bar = "<div class='kpi-bar' aria-hidden='true'><div class='kpi-bar-seg seg-neutral' style='width:100%'></div></div>"
+        perf_sub_html = "No telemetry yet"
+        perf_sub_title = perf_sub_html
 
     return (
         "<section class='kpi-strip' aria-label='Summary metrics'>"
         "<div class='kpi'>"
-        "<div class='kpi-top'><span class='kpi-label'>Reviews</span></div>"
-        f"<div class='kpi-val-row'><span class='kpi-val'>{total_reviews}</span><span class='{delivery_delta_cls}'>{html.escape(delivery_delta)}</span></div>"
-        f"<div class='kpi-foot'>{delivery_bar}<div class='kpi-sub' title='{html.escape(rate_note, quote=True)}'>{html.escape(rate_note)}</div></div>"
+        "<span class='kpi-label'>Reviews</span>"
+        f"<span class='kpi-val'>{total_reviews}</span>"
+        f"<span class='{rate_cls}' title='{html.escape(rate_note, quote=True)}'>{html.escape(rate_note)}</span>"
         "</div>"
         "<div class='kpi'>"
-        "<div class='kpi-top'><span class='kpi-label'>Total Findings</span></div>"
-        f"<div class='kpi-val-row'><span class='kpi-val'>{total_findings}</span><span class='{findings_delta_cls}'>{html.escape(findings_delta)}</span></div>"
-        f"<div class='kpi-foot'>{_severity_bar_html(sev_totals, neutral_when_empty=True)}<div class='kpi-sub' title='{html.escape(findings_note, quote=True)}'>{html.escape(findings_note)}</div></div>"
+        "<span class='kpi-label'>Total Findings</span>"
+        f"<span class='kpi-val'>{total_findings}</span>"
+        f"<span class='kpi-sub' title='{html.escape(findings_note, quote=True)}'>{html.escape(findings_note)}</span>"
         "</div>"
         f"<a class='{conflict_card_cls}' href='{conflict_href}'>"
-        f"<div class='kpi-top'><span class='kpi-label'>Merge Conflicts</span>"
-        + (f"<span class='kpi-link-hint'>{html.escape(conflict_hint)}</span>" if conflict_hint else "")
-        + "</div>"
-        f"<div class='kpi-val-row'><span class='kpi-val'>{conflict_prs}</span><span class='{conflict_delta_cls}'>{html.escape(conflict_delta)}</span></div>"
-        f"<div class='kpi-foot'>{conflict_bar}<div class='kpi-sub' title='{html.escape(conflict_note, quote=True)}'>{html.escape(conflict_note)}</div></div>"
+        "<span class='kpi-label'>Merge Conflicts</span>"
+        f"<span class='kpi-val'>{conflict_prs}</span>"
+        f"<span class='{conflict_sub_cls}'>{html.escape(conflict_note)}</span>"
         "</a>"
         "<div class='kpi'>"
-        "<div class='kpi-top'><span class='kpi-label'>Avg Latency</span></div>"
-        f"<div class='kpi-val-row'><span class='kpi-val'>{html.escape(perf_val)}</span><span class='{perf_delta_cls}'>{html.escape(perf_delta)}</span></div>"
-        f"<div class='kpi-foot'>{queue_bar}<div class='kpi-sub' title='{html.escape(perf_sub, quote=True)}'>{html.escape(perf_sub)}</div></div>"
+        "<span class='kpi-label'>Avg Latency</span>"
+        f"<span class='kpi-val'>{html.escape(perf_val)}</span>"
+        f"<span class='kpi-sub' title='{html.escape(perf_sub_title, quote=True)}'>{perf_sub_html}</span>"
         "</div>"
         "</section>"
     )
@@ -387,7 +319,7 @@ def _render_job_error_cell(job) -> str:
     if not err:
         return "<span class='mut'>—</span>"
     esc_full = html.escape(err)
-    preview = html.escape(err[:86] + ("…" if len(err) > 86 else ""))
+    preview = html.escape(err[:76] + ("…" if len(err) > 76 else ""))
     box_id = f"job-err-{getattr(job, 'id', 'x')}"
     return (
         "<details class='err-details'>"
@@ -438,41 +370,40 @@ def dashboard(
         repo_esc = html.escape(r.repo_name or "")
 
         title_span = (
-            f"<span class='pr-title-snippet' title='{html.escape(pr_title, quote=True)}'>{html.escape(pr_title)}</span>"
+            f"<span class='pr-title' title='{html.escape(pr_title, quote=True)}'>{html.escape(pr_title)}</span>"
             if pr_title else ""
         )
-        sub_bits = [f"<span class='repo-name' title='{repo_esc}'>{repo_esc}</span>"]
+        meta_bits = [f"<span>{repo_esc}</span>"]
+        if r.action:
+            meta_bits.append(f"<span class='sep'>·</span><span>{html.escape(r.action)}</span>")
         if pr_author:
-            sub_bits.append(f"<span class='sub-sep'>·</span><span>@{html.escape(pr_author)}</span>")
+            meta_bits.append(f"<span class='sep'>·</span><span>@{html.escape(pr_author)}</span>")
         if sha:
-            sub_bits.append(f"<span class='sub-sep'>·</span><span class='sha-mini'>{html.escape(sha)}</span>")
+            meta_bits.append(f"<span class='sep'>·</span><span class='mono'>{html.escape(sha)}</span>")
         c_pill = _conflict_pill(r)
         if c_pill:
-            sub_bits.append(c_pill)
+            meta_bits.append(c_pill)
 
+        telem_text = _telemetry_cell(r)
         telem_tip = _telemetry_tooltip(r)
         telem_title_attr = f" title='{html.escape(telem_tip, quote=True)}'" if telem_tip else ""
+        telem_sub = f"<div class='ts-sub'{telem_title_attr}>{telem_text}</div>" if telem_text else ""
         created_str = r.created_at.strftime("%Y-%m-%d %H:%M") if getattr(r, "created_at", None) else ""
 
         review_rows_list.append(
             f"<tr class='clickable-row' data-href='/dashboard/review/{r.id}'>"
-            f"<td class='num'><a class='rev-link' href='/dashboard/review/{r.id}'>#{r.id}</a></td>"
-            "<td class='pr-primary-cell'>"
-            f"<div class='pr-top-line'><a class='pr-link' href='/dashboard/review/{r.id}'>PR #{r.pr_number}</a>"
-            f"{title_span}</div>"
-            f"<div class='pr-sub-line'>{''.join(sub_bits)}</div>"
+            "<td class='pr-cell'>"
+            f"<div class='pr-top'><a class='pr-link' href='/dashboard/review/{r.id}'>PR #{r.pr_number}</a>{title_span}</div>"
+            f"<div class='pr-meta'>{''.join(meta_bits)}</div>"
             "</td>"
-            f"<td><span class='event-chip'>{html.escape(r.action or '')}</span></td>"
             f"<td>{_sev_pills(counts.get(r.id, {}))}</td>"
-            f"<td class='telem col-num hide-md'{telem_title_attr}>{_telemetry_cell(r)}</td>"
             f"<td>{_status_html(r.status)}</td>"
-            f"<td class='ts col-num'>{created_str}</td>"
-            f"<td class='num'><span class='row-arrow' aria-hidden='true'>{ICO_CHEVRON}</span></td>"
+            f"<td class='col-num'><div class='ts'>{created_str}</div>{telem_sub}</td>"
             "</tr>"
         )
 
     rows = "".join(review_rows_list) or (
-        "<tr><td colspan='8'><div class='empty-state'>"
+        "<tr><td colspan='4'><div class='empty-state'>"
         "<div class='empty-title'>No reviews yet.</div>"
         "<div class='empty-desc'>Triggered pull request reviews will appear here automatically.</div>"
         "</div></td></tr>"
@@ -496,38 +427,41 @@ def dashboard(
     for j in jobs:
         j_status = _safe_str(getattr(j, "status", None))
         j_repo_esc = html.escape(_safe_str(getattr(j, "repo_name", None)))
+        j_action = html.escape(_safe_str(getattr(j, "action", None)))
+        j_attempts = getattr(j, "attempts", 0) or 0
         j_created = getattr(j, "created_at", None)
         j_ts = j_created.strftime("%m-%d %H:%M") if hasattr(j_created, "strftime") else ""
+        sub_parts = [j_repo_esc, f"#{j.id}", f"{j_attempts} attempt{'s' if j_attempts != 1 else ''}"]
+        if j_ts:
+            sub_parts.append(j_ts)
         job_rows_list.append(
             f"<tr data-job-status='{html.escape(j_status)}'>"
-            f"<td class='num'><span class='rev-link'>#{j.id}</span></td>"
-            f"<td><span class='repo-name' title='{j_repo_esc}'>{j_repo_esc}</span></td>"
-            f"<td class='num'><strong style='font-weight:600'>PR #{j.pr_number or ''}</strong></td>"
-            f"<td><span class='event-chip'>{html.escape(_safe_str(getattr(j, 'action', None)))}</span></td>"
+            "<td class='pr-cell'>"
+            f"<div class='pr-top'><strong style='font-weight:600'>PR #{j.pr_number or ''}</strong></div>"
+            f"<div class='pr-meta'>{' <span class=\"sep\">·</span> '.join(sub_parts)}</div>"
+            "</td>"
+            f"<td><span class='mut'>{j_action}</span></td>"
             f"<td>{_job_status_html(j_status)}</td>"
-            f"<td class='num col-num'>{getattr(j, 'attempts', 0) or 0}</td>"
-            f"<td class='ts col-num hide-md'>{j_ts or '—'}</td>"
             f"<td class='job-err-cell'>{_render_job_error_cell(j)}</td>"
             "</tr>"
         )
 
     if job_rows_list:
         job_rows = "".join(job_rows_list) + (
-            "<tr id='jobs-filter-empty' hidden><td colspan='8'><div class='empty-state'>"
+            "<tr id='jobs-filter-empty' hidden><td colspan='4'><div class='empty-state'>"
             "<div class='empty-title'>No jobs match this filter.</div>"
-            "<div class='empty-desc'>Switch back to All to view all recorded queue jobs.</div>"
+            "<div class='empty-desc'>Switch back to All to view all queue jobs.</div>"
             "</div></td></tr>"
         )
     else:
         job_rows = (
-            "<tr><td colspan='8'><div class='empty-state'>"
+            "<tr><td colspan='4'><div class='empty-state'>"
             "<div class='empty-title'>No queued jobs recorded.</div>"
-            "<div class='empty-desc'>Background review and conflict resolution jobs will appear here.</div>"
+            "<div class='empty-desc'>Background jobs will appear here automatically.</div>"
             "</div></td></tr>"
         )
 
     has_filters = bool(repo or status or conflicts_only or limit != 50)
-    reset_btn = "<a class='btn btn-sm btn-ghost' href='/dashboard'>Reset</a>" if has_filters else ""
     limit_opts = "".join(
         f"<option value='{n}'{' selected' if limit == n else ''}>{n} rows</option>"
         for n in (25, 50, 100, 200)
@@ -541,11 +475,27 @@ def dashboard(
         filter_chips.append("<span class='filter-chip'>conflicts only</span>")
     if limit != 50:
         filter_chips.append(f"<span class='filter-chip'>limit: {limit}</span>")
-    active_chips_html = f"<div class='filter-chips'>{''.join(filter_chips)}</div>" if filter_chips else ""
+
+    active_filters_html = ""
+    if filter_chips:
+        active_filters_html = (
+            "<div class='active-filters-row'>"
+            f"{''.join(filter_chips)}"
+            "<a class='btn btn-xs btn-ghost' href='/dashboard'>Reset</a>"
+            "</div>"
+        )
 
     all_tab_cls = "view-tab active" if (not conflicts_only and not status) else "view-tab"
     conf_tab_cls = "view-tab active" if conflicts_only else "view-tab"
     fail_tab_cls = "view-tab active" if status == "failed_to_post" else "view-tab"
+
+    hidden_inputs = ""
+    if status:
+        hidden_inputs += f"<input type='hidden' name='status' value='{html.escape(status, quote=True)}'>"
+    if conflicts_only:
+        hidden_inputs += "<input type='hidden' name='conflicts' value='1'>"
+    if limit != 50:
+        hidden_inputs += f"<input type='hidden' name='limit' value='{limit}'>"
 
     queue_tabs = ""
     if jobs:
@@ -558,83 +508,79 @@ def dashboard(
             "</div>"
         )
 
-    # Single unified queue health signal (never duplicated across nav badge + right pill)
     queue_dot = ""
-    health_html = "<a class='health-pill' href='#queue'><span class='health-dot'></span>Operational</a>"
     if active_jobs:
         queue_dot = "<span class='nav-dot live' aria-hidden='true'></span>"
-        health_html = f"<a class='health-pill busy' href='#queue'><span class='health-dot'></span>{active_jobs} running</a>"
     elif failed_jobs:
         queue_dot = "<span class='nav-dot' aria-hidden='true'></span>"
-        health_html = f"<a class='health-pill degraded' href='#queue'><span class='health-dot'></span>{failed_jobs} failed job{'s' if failed_jobs != 1 else ''}</a>"
 
     kpi_strip = _build_kpi_strip(reviews, counts, jobs, conflicts_only)
-    nav_refresh = f"<a class='btn btn-sm' href='/dashboard'>{ICO_REFRESH}Refresh</a>"
     showing_label = f"{len(reviews)} review" + ("" if len(reviews) == 1 else "s")
 
     body = (
         "<div class='page-head'>"
-        "<div class='page-title-col'>"
         "<h1>PR Review History</h1>"
-        "<div class='sub'>Automated pull request reviews, static analysis findings, and merge conflict resolution.</div>"
-        "</div>"
-        "<div class='head-meta'>"
-        f"<span class='head-count'>{showing_label}</span>"
-        f"<a class='btn btn-sm' href='/reviews' target='_blank' rel='noopener noreferrer'>JSON API {ICO_EXT}</a>"
-        "</div>"
+        f"<span class='head-sub'>{showing_label}</span>"
         "</div>"
         f"{kpi_strip}"
-        "<section class='card' aria-label='Pull request reviews'>"
-        "<div class='card-head tabs-head'>"
-        "<div class='view-tabs' role='navigation' aria-label='Review views'>"
-        f"<a class='{all_tab_cls}' href='/dashboard'>All Reviews</a>"
-        f"<a class='{conf_tab_cls}' href='/dashboard?conflicts=1'>Merge Conflicts</a>"
-        f"<a class='{fail_tab_cls}' href='/dashboard?status=failed_to_post'>Failed to Post</a>"
-        "</div>"
-        "<div class='tabs-head-right'>"
-        f"{active_chips_html}"
-        f"{reset_btn}"
-        f"<span class='count-chip'>{len(reviews)}</span>"
+        "<div class='controls-bar'>"
+        "<div class='controls-left'>"
+        "<div class='tab-pills' role='navigation' aria-label='Review views'>"
+        f"<a class='{all_tab_cls}' href='/dashboard'>All</a>"
+        f"<a class='{conf_tab_cls}' href='/dashboard?conflicts=1'>Conflicts</a>"
+        f"<a class='{fail_tab_cls}' href='/dashboard?status=failed_to_post'>Failed</a>"
         "</div>"
         "</div>"
-        "<div class='filter-bar'>"
-        "<form class='filters' method='get' action='/dashboard'>"
+        "<div class='controls-right'>"
+        "<form class='quick-search' method='get' action='/dashboard'>"
+        f"{hidden_inputs}"
         f"<div class='search-wrap'>{ICO_SEARCH}"
-        f"<input id='repo-filter' type='text' name='repo' placeholder='Filter by repository (e.g. org/repo)' value='{html.escape(repo or '')}'>"
+        f"<input id='repo-filter' class='ctrl-input' type='text' name='repo' placeholder='Search repository...' value='{html.escape(repo or '')}'>"
         "<kbd class='search-kbd' aria-hidden='true'>/</kbd>"
         "</div>"
-        "<span class='select-wrap'>"
-        "<select name='status' aria-label='Filter by status'><option value=''>All statuses</option>"
+        "</form>"
+        "<details id='more-filters' class='more-filters'>"
+        f"<summary>{ICO_SLIDERS}<span>Filters</span></summary>"
+        "<form class='filter-popover' method='get' action='/dashboard'>"
+        "<div class='filter-field'><label for='pop-repo'>Repository</label>"
+        f"<input id='pop-repo' class='ctrl-input' style='padding:0 10px' type='text' name='repo' placeholder='org/repo' value='{html.escape(repo or '')}'></div>"
+        "<div class='filter-field'><label for='pop-status'>Status</label><span class='select-wrap'>"
+        "<select id='pop-status' name='status'><option value=''>All statuses</option>"
         f"<option value='posted'{' selected' if status == 'posted' else ''}>posted</option>"
         f"<option value='failed_to_post'{' selected' if status == 'failed_to_post' else ''}>failed_to_post</option>"
-        f"</select><span class='select-chev' aria-hidden='true'>{ICO_CHEVRON_DOWN}</span></span>"
-        "<span class='select-wrap'>"
-        "<select name='conflicts' aria-label='Filter by conflicts'><option value=''>All PRs</option>"
+        f"</select><span class='select-chev' aria-hidden='true'>{ICO_CHEVRON_DOWN}</span></span></div>"
+        "<div class='filter-field'><label for='pop-conf'>Merge Conflicts</label><span class='select-wrap'>"
+        "<select id='pop-conf' name='conflicts'><option value=''>All pull requests</option>"
         f"<option value='1'{' selected' if conflicts_only else ''}>With conflicts only</option>"
-        f"</select><span class='select-chev' aria-hidden='true'>{ICO_CHEVRON_DOWN}</span></span>"
-        "<span class='select-wrap'>"
-        f"<select name='limit' aria-label='Row limit'>{limit_opts}</select>"
-        f"<span class='select-chev' aria-hidden='true'>{ICO_CHEVRON_DOWN}</span></span>"
-        "<button class='btn btn-ink' type='submit'>Filter</button>"
-        "</form>"
+        f"</select><span class='select-chev' aria-hidden='true'>{ICO_CHEVRON_DOWN}</span></span></div>"
+        "<div class='filter-field'><label for='pop-limit'>Rows</label><span class='select-wrap'>"
+        f"<select id='pop-limit' name='limit'>{limit_opts}</select>"
+        f"<span class='select-chev' aria-hidden='true'>{ICO_CHEVRON_DOWN}</span></span></div>"
+        "<div class='filter-pop-actions'>"
+        + ("<a class='btn btn-sm btn-ghost' href='/dashboard'>Reset</a>" if has_filters else "")
+        + "<button class='btn btn-sm btn-ink' type='submit'>Apply</button>"
         "</div>"
+        "</form>"
+        "</details>"
+        "</div>"
+        "</div>"
+        f"{active_filters_html}"
+        "<section class='card' aria-label='Pull request reviews'>"
         "<div class='table-scroll'><table class='data-table'><thead><tr>"
-        "<th>Review</th><th>Pull Request</th><th>Event</th>"
-        "<th>Findings</th><th class='col-num hide-md'>Telemetry</th><th>Status</th><th class='col-num'>Date</th><th></th>"
+        "<th>Pull Request</th><th>Findings</th><th>Status</th><th class='col-num'>Updated</th>"
         f"</tr></thead><tbody>{rows}</tbody></table></div>"
         "</section>"
-        "<section id='queue' class='sec-wrap' aria-label='Job Queue Status'>"
+        "<section id='queue' class='sec-wrap' aria-label='Job Queue'>"
         "<div class='card'>"
         "<div class='card-head'>"
         "<div class='card-title-row'>"
-        "<h2 class='card-title'>Job Queue Status</h2>"
+        "<h2 class='card-title'>Job Queue</h2>"
         f"<span class='count-chip'>{len(jobs)}</span>"
         "</div>"
-        f"{queue_tabs or '<span class=\"card-meta\">Recent background jobs</span>'}"
+        f"{queue_tabs}"
         "</div>"
-        "<div class='table-scroll'><table class='data-table'><thead><tr>"
-        "<th>Job</th><th>Repository</th><th>PR</th><th>Action</th>"
-        "<th>Status</th><th class='col-num'>Attempts</th><th class='col-num hide-md'>Queued</th><th>Last Error</th>"
+        "<div class='table-scroll'><table class='data-table queue-table'><thead><tr>"
+        "<th>Pull Request</th><th>Action</th><th>Status</th><th>Last Error</th>"
         f"</tr></thead><tbody>{job_rows}</tbody></table></div>"
         "</div>"
         "</section>"
@@ -643,9 +589,7 @@ def dashboard(
         "PR Review History",
         body,
         active_nav="reviews",
-        nav_extra=nav_refresh,
         queue_dot=queue_dot,
-        health_html=health_html,
     )
 
 
@@ -763,7 +707,7 @@ def _render_conflict_files(conflict_files: List[dict]) -> str:
             hdr = (
                 "<div class='hunk-hdr'>"
                 f"<div class='hunk-hdr-left'><strong>Hunk #{h_idx + 1}</strong>"
-                f"<code>{h_ctype}</code></div>"
+                f"<span class='mut'>{h_ctype}</span></div>"
                 f"<span>PR L{ours_s}–{ours_e} vs Base L{theirs_s}–{theirs_e}</span>"
                 "</div>"
             )
@@ -774,11 +718,11 @@ def _render_conflict_files(conflict_files: List[dict]) -> str:
                 grid = (
                     "<div class='hunk-grid'>"
                     "<div class='hunk-pane'>"
-                    f"<div class='hunk-pane-head ours'><span class='hunk-pane-tag'>PR Branch</span>"
+                    f"<div class='hunk-pane-head ours'><span>PR Branch</span>"
                     f"<span class='hunk-branch-code'>{ours_lbl}</span></div>"
                     f"{ours_block}</div>"
                     "<div class='hunk-pane'>"
-                    f"<div class='hunk-pane-head theirs'><span class='hunk-pane-tag'>Base Branch</span>"
+                    f"<div class='hunk-pane-head theirs'><span>Base Branch</span>"
                     f"<span class='hunk-branch-code'>{theirs_lbl}</span></div>"
                     f"{theirs_block}</div>"
                     "</div>"
@@ -788,7 +732,6 @@ def _render_conflict_files(conflict_files: List[dict]) -> str:
             if res:
                 strat = html.escape(str(res.get("strategy") or "merge"))
                 conf = float(res.get("confidence") or 0.0)
-                conf_pct = max(0, min(100, int(round(conf * 100))))
                 flag = "<span class='pill medium'>needs human review</span>" if res.get("needs_human_review") else ""
                 expl = format_inline_markdown(str(res.get("explanation") or ""))
                 res_code_id = f"res-code-{f_i}-{h_idx}"
@@ -804,8 +747,7 @@ def _render_conflict_files(conflict_files: List[dict]) -> str:
                     "<div class='res-head'>"
                     f"<div class='res-meta'>{ICO_SPARK}<span>AI Suggested Resolution</span>"
                     f"<code>{strat}</code>"
-                    f"<span class='conf-inline'><span class='conf-txt'>confidence {conf:.2f}</span>"
-                    f"<span class='conf-bar'><span class='conf-fill' style='width:{conf_pct}%'></span></span></span>"
+                    f"<span class='conf-txt'>confidence {conf:.2f}</span>"
                     f"{flag}</div>"
                     f"<button type='button' class='btn btn-xs' data-copy-target='{res_code_id}'>{ICO_COPY}<span class='copy-lbl'>Copy code</span></button>"
                     "</div>"
@@ -818,8 +760,7 @@ def _render_conflict_files(conflict_files: List[dict]) -> str:
         blocks.append(
             f"<details class='file-details'{open_attr}><summary>"
             f"<div class='file-sum-left'>{ICO_CHEVRON}{ICO_FILE}<code>{fn}</code>"
-            f"<span class='event-chip'>{ctype}</span>"
-            f"<span class='mut' style='font-size:12px'>{len(hunks)} hunk{'s' if len(hunks) != 1 else ''}</span></div>"
+            f"<span class='mut' style='font-size:12px'>{ctype} · {len(hunks)} hunk{'s' if len(hunks) != 1 else ''}</span></div>"
             f"<div class='file-sum-right'>{badge}"
             f"<button type='button' class='btn-icon-xs' data-copy-text='{html.escape(raw_fn, quote=True)}' title='Copy file path' aria-label='Copy file path'>{ICO_COPY}</button>"
             "</div>"
@@ -839,7 +780,7 @@ def _conflicts_section(review, resolutions: list, active_job) -> str:
         latest_files = parse_conflict_analysis(getattr(latest, "conflict_analysis", None))
         if latest_files:
             displayed_conflicts = latest_files
-            analysis_source = f" (from resolution run #{latest.id})"
+            analysis_source = f" (run #{latest.id})"
 
     has_conflict = bool(getattr(review, "has_merge_conflict", False)) or bool(displayed_conflicts)
     if is_merged and not has_conflict and not resolutions:
@@ -862,19 +803,16 @@ def _conflicts_section(review, resolutions: list, active_job) -> str:
             f"<span class='mut' style='font-size:12.5px'>{total_hunks} hunk(s){html.escape(analysis_source)}</span>"
         )
     elif resolutions and getattr(resolutions[0], "status", None) == "no_conflicts":
-        status_html = (
-            "<span class='status-inline ok'><span class='dot'></span>No conflicts</span>"
-            "<span class='mut' style='font-size:12.5px'>on latest check</span>"
-        )
+        status_html = "<span class='status-inline ok'><span class='dot'></span>No conflicts on latest check</span>"
     elif has_conflict:
         status_html = (
             "<span class='pill conflict'><span class='dot'></span>Merge conflict detected</span>"
-            "<span class='mut' style='font-size:12.5px'>Run dry-run analysis to inspect hunks and AI suggestions.</span>"
+            "<span class='mut' style='font-size:12.5px'>Run dry-run to inspect hunks.</span>"
         )
     elif getattr(review, "has_merge_conflict", None) is False:
         status_html = "<span class='status-inline ok'><span class='dot'></span>Clean at review time</span>"
     else:
-        status_html = "<span class='mut' style='font-size:12.5px'>Conflict status not recorded for this review.</span>"
+        status_html = "<span class='mut' style='font-size:12.5px'>Conflict status not recorded.</span>"
 
     actions_html = ""
     if not is_merged:
@@ -918,9 +856,8 @@ def _conflicts_section(review, resolutions: list, active_job) -> str:
                 details.append(format_inline_markdown(str(r.message)[:280]))
             ts = r.created_at.strftime("%Y-%m-%d %H:%M") if getattr(r, "created_at", None) else ""
             hist_rows.append(
-                f"<tr><td class='num'><span class='rev-link'>#{r.id}</span></td>"
-                f"<td><span class='event-chip'>{html.escape(str(getattr(r, 'source', '') or ''))}</span></td>"
-                f"<td><code>{html.escape(str(getattr(r, 'mode', '') or ''))}</code></td>"
+                f"<tr><td class='mono mut'>#{r.id}</td>"
+                f"<td class='mut'>{html.escape(str(getattr(r, 'source', '') or ''))} · <code>{html.escape(str(getattr(r, 'mode', '') or ''))}</code></td>"
                 f"<td><span class='pill {_resolution_status_class(st)}'><span class='dot'></span>{html.escape(st)}</span></td>"
                 f"<td>{' · '.join(details) if details else '—'}</td>"
                 f"<td class='ts col-num'>{ts}</td></tr>"
@@ -930,11 +867,11 @@ def _conflicts_section(review, resolutions: list, active_job) -> str:
             "<div class='card'>"
             "<div class='card-head'>"
             "<div class='card-title-row'>"
-            "<h3 class='card-title'>Conflict Resolution History</h3>"
+            "<h3 class='card-title'>Resolution History</h3>"
             f"<span class='count-chip'>{len(resolutions)}</span>"
             "</div>"
             "</div>"
-            "<div class='table-scroll'><table class='data-table'><thead><tr><th>Run</th><th>Source</th><th>Mode</th>"
+            "<div class='table-scroll'><table class='data-table'><thead><tr><th>Run</th><th>Source</th>"
             "<th>Status</th><th>Details</th><th class='col-num'>Date</th></tr></thead>"
             f"<tbody>{''.join(hist_rows)}</tbody></table></div></div></div>"
         )
@@ -953,12 +890,12 @@ def _conflicts_section(review, resolutions: list, active_job) -> str:
 
 
 def _diagnostics_section(review, static_results: Dict[str, str]) -> str:
-    """Collapsible engineering audit drawer for raw per-agent feedback and static analysis outputs."""
+    """Collapsible drawer for per-agent feedback and static analysis outputs."""
     panels: List[tuple] = []
     agent_fields = [
-        ("code_quality", "Code Quality Agent", _safe_str(getattr(review, "code_quality_feedback", None))),
-        ("bug_logic", "Bug & Logic Agent", _safe_str(getattr(review, "bug_logic_feedback", None))),
-        ("security", "Security Agent", _safe_str(getattr(review, "security_feedback", None))),
+        ("code_quality", "Code Quality", _safe_str(getattr(review, "code_quality_feedback", None))),
+        ("bug_logic", "Bug & Logic", _safe_str(getattr(review, "bug_logic_feedback", None))),
+        ("security", "Security", _safe_str(getattr(review, "security_feedback", None))),
         ("dep_audit", "Dependency Audit", _safe_str(getattr(review, "dependency_audit_feedback", None))),
     ]
     for key, label, text in agent_fields:
@@ -993,7 +930,7 @@ def _diagnostics_section(review, static_results: Dict[str, str]) -> str:
         f"<div class='file-sum-left'>{ICO_CHEVRON}"
         "<span style='font-weight:600'>Agent &amp; Static Analysis Diagnostics</span>"
         f"<span class='count-chip'>{len(panels)}</span></div>"
-        "<span class='card-meta'>Per-agent &amp; tool outputs</span>"
+        "<span class='card-meta'>Raw outputs</span>"
         "</summary>"
         f"<div class='diag-tabs'><div class='seg-group'>{''.join(tabs)}</div></div>"
         f"{''.join(bodies)}"
@@ -1076,7 +1013,7 @@ def dashboard_review(
         sev_tabs_html = f"<div class='sev-tabs' role='tablist' aria-label='Filter findings by severity'>{''.join(tab_buttons)}</div>"
 
     human_toggle_html = (
-        f"<button id='human-review-toggle' type='button' class='sev-tab' title='Show only findings flagged for human review'>"
+        f"<button id='human-review-toggle' type='button' class='sev-tab' title='Show findings flagged for human review'>"
         f"Human review ({human_review_count})</button>"
         if human_review_count else ""
     )
@@ -1085,15 +1022,7 @@ def dashboard_review(
     for f in findings:
         sev_cls = _sev_class(f.severity)
         conf_val = getattr(f, "confidence", None)
-        conf_html = ""
-        if isinstance(conf_val, (int, float)):
-            pct = max(0, min(100, int(round(float(conf_val) * 100))))
-            conf_html = (
-                "<span class='conf-inline'>"
-                f"<span class='conf-txt'>confidence: {conf_val:.2f}</span>"
-                f"<span class='conf-bar'><span class='conf-fill' style='width:{pct}%'></span></span>"
-                "</span>"
-            )
+        conf_html = f"<span class='conf-txt'>confidence: {conf_val:.2f}</span>" if isinstance(conf_val, (int, float)) else ""
         inline_html = (
             f"<span class='inline-tag' title='Posted as an inline GitHub PR comment'>{ICO_COMMENT}<span>Inline</span></span>"
             if f.posted_inline else ""
@@ -1101,21 +1030,19 @@ def dashboard_review(
         human_flag = bool(getattr(f, "needs_human_review", False))
         sugg_html = (
             "<div class='remediation-box'>"
-            f"<span class='remediation-label'>Recommended fix:</span>{format_inline_markdown(f.suggestion)}"
+            f"<span class='remediation-label'>Fix:</span>{format_inline_markdown(f.suggestion)}"
             "</div>"
             if f.suggestion else ""
         )
 
-        # Quiet consolidated metadata strip at card footer (avoids loud stacked banners)
         footer_parts: List[str] = []
         if human_flag:
             footer_parts.append(f"<span class='human-flag-inline'>{ICO_ALERT}<span>Needs human review</span></span>")
         agents_list = [a.strip() for a in (f.agent or "").split(",") if a.strip()]
         if agents_list:
-            chips = "".join(f"<span class='agent-chip'>{html.escape(a)}</span>" for a in agents_list)
-            footer_parts.append(f"<span class='meta-kv'><span class='meta-kv-lbl'>Agents</span><span class='agent-chips'>{chips}</span></span>")
+            footer_parts.append(f"<span class='mono'>{html.escape(', '.join(agents_list))}</span>")
         if f.tool_ref:
-            footer_parts.append(f"<span class='meta-kv'><span class='meta-kv-lbl'>Rule</span><code>{html.escape(f.tool_ref)}</code></span>")
+            footer_parts.append(f"<code>{html.escape(f.tool_ref)}</code>")
         if f.resolution_note:
             note_esc = html.escape(f.resolution_note)
             if len(f.resolution_note) > 85:
@@ -1126,7 +1053,7 @@ def dashboard_review(
                     "</details>"
                 )
             else:
-                footer_parts.append(f"<span class='meta-kv'><span class='meta-kv-lbl'>Note</span><span>{note_esc}</span></span>")
+                footer_parts.append(f"<span>{note_esc}</span>")
         footer_html = f"<div class='finding-meta-row'>{''.join(footer_parts)}</div>" if footer_parts else ""
 
         loc_str = f"{f.file or ''}{':' + str(f.line) if f.line else ''}"
@@ -1135,7 +1062,7 @@ def dashboard_review(
         )
 
         finding_cards.append(
-            f"<article class='finding-item sev-{sev_cls}' data-severity='{sev_cls}' "
+            f"<article class='finding-item' data-severity='{sev_cls}' "
             f"data-human='{'1' if human_flag else '0'}' data-search='{html.escape(search_hay, quote=True)}'>"
             "<div class='finding-head'>"
             "<div class='finding-head-left'>"
@@ -1149,12 +1076,10 @@ def dashboard_review(
             f"{inline_html}{conf_html}"
             "</div>"
             "</div>"
-            "<div class='finding-body'>"
             f"<div class='issue-msg'>{format_inline_markdown(f.message or '')}</div>"
             f"{sugg_html}"
             f"{_snippet_html(files_by_name.get(f.file), f.line)}"
             f"{footer_html}"
-            "</div>"
             "</article>"
         )
 
@@ -1162,7 +1087,7 @@ def dashboard_review(
         f"<div class='findings-list'>{''.join(finding_cards)}</div>"
         "<div id='findings-filter-empty' class='empty-state' hidden>"
         "<div class='empty-title'>No findings match the current filter.</div>"
-        "<div class='empty-desc'>Clear the search filter or switch back to All severities.</div>"
+        "<div class='empty-desc'>Clear the search filter or switch back to All.</div>"
         "</div>"
         if finding_cards
         else (
@@ -1179,7 +1104,7 @@ def dashboard_review(
         "<div class='findings-controls'>"
         f"{human_toggle_html}"
         f"<div class='finding-search-wrap'>{ICO_SEARCH}"
-        "<input id='finding-search' class='ctrl-input' type='text' placeholder='Filter findings... (/)' aria-label='Filter findings'>"
+        "<input id='finding-search' class='ctrl-input' type='text' placeholder='Filter findings...' aria-label='Filter findings'>"
         "</div>"
         "</div>"
         "</div>"
@@ -1198,38 +1123,37 @@ def dashboard_review(
     if commit_sha:
         short_sha = commit_sha[:8]
         meta_items.append(
-            f"<span class='meta-item'>{ICO_GIT_COMMIT}commit <code>{html.escape(short_sha)}</code>"
-            f"<button type='button' class='btn-icon-xs' data-copy-text='{html.escape(commit_sha, quote=True)}' title='Copy full SHA' aria-label='Copy commit SHA'>{ICO_COPY}</button></span>"
+            f"<span class='meta-item'><span class='mono'>{html.escape(short_sha)}</span>"
+            f"<button type='button' class='btn-icon-xs' data-copy-text='{html.escape(commit_sha, quote=True)}' title='Copy commit SHA' aria-label='Copy commit SHA'>{ICO_COPY}</button></span>"
         )
     if review.created_at:
-        meta_items.append(f"<span class='meta-item'>{ICO_CLOCK}{review.created_at.strftime('%Y-%m-%d %H:%M')} UTC</span>")
+        meta_items.append(f"<span class='meta-item'>{review.created_at.strftime('%Y-%m-%d %H:%M')} UTC</span>")
     author = _safe_str(getattr(review.pull_request, "author", None)) if review.pull_request else ""
     if author:
-        meta_items.append(f"<span class='meta-item'>{ICO_USER}author <code>{html.escape(author)}</code></span>")
+        meta_items.append(f"<span class='meta-item'>@{html.escape(author)}</span>")
     elapsed = getattr(review, "elapsed_seconds", None)
     if isinstance(elapsed, (int, float)):
-        meta_items.append(f"<span class='meta-item'>latency <code>{elapsed:.1f}s</code></span>")
+        meta_items.append(f"<span class='meta-item'>{elapsed:.1f}s</span>")
     llm_calls = getattr(review, "llm_calls", None)
     if isinstance(llm_calls, int):
-        meta_items.append(f"<span class='meta-item'>LLM calls <code>{llm_calls}</code></span>")
+        meta_items.append(f"<span class='meta-item'>{llm_calls} LLM call{'s' if llm_calls != 1 else ''}</span>")
     in_t = getattr(review, "input_tokens", None)
     out_t = getattr(review, "output_tokens", None)
     if isinstance(in_t, int) or isinstance(out_t, int):
-        in_v = in_t or 0
-        out_v = out_t or 0
-        meta_items.append(f"<span class='meta-item'>tokens <code>{in_v:,} in / {out_v:,} out</code></span>")
+        meta_items.append(f"<span class='meta-item'>{in_t or 0:,} in / {out_t or 0:,} out</span>")
 
-    pr_title = html.escape(_safe_str(getattr(review.pull_request, "title", None))) if review.pull_request else ""
-    pr_title_html = f"<div class='hero-pr-title'>{pr_title}</div>" if pr_title else ""
+    pr_title_raw = _safe_str(getattr(review.pull_request, "title", None)) if review.pull_request else ""
+    heading_text = (
+        f"PR #{review.pr_number} — {pr_title_raw}" if pr_title_raw else f"PR #{review.pr_number}"
+    )
 
-    # Executive verdict & coverage stats for hero summary strip
     has_conflict_now = _has_conflict(review)
     if has_conflict_now:
         verdict_pill = "<span class='pill conflict'><span class='dot'></span>Conflicts Detected</span>"
-        verdict_sub = "Resolve merge conflicts before merging"
+        verdict_sub = "Resolve before merging"
     elif sev_tally.get("critical") or sev_tally.get("high"):
         verdict_pill = "<span class='pill critical'><span class='dot'></span>Attention Required</span>"
-        verdict_sub = f"{sev_tally.get('critical', 0)} critical · {sev_tally.get('high', 0)} high severity"
+        verdict_sub = f"{sev_tally.get('critical', 0)} critical · {sev_tally.get('high', 0)} high"
     elif findings:
         verdict_pill = "<span class='pill medium'><span class='dot'></span>Advisory Findings</span>"
         verdict_sub = "No critical or high blockers"
@@ -1242,25 +1166,24 @@ def dashboard_review(
     coverage_val = f"{len(pr_files)} file{'s' if len(pr_files) != 1 else ''}" if pr_files else "—"
     coverage_sub = (
         f"{changed_files_count} changed · {context_files_count} context"
-        if pr_files else "No file snapshots stored"
+        if pr_files else "No snapshots stored"
     )
 
     total_tok_val = (in_t or 0) + (out_t or 0) if (isinstance(in_t, int) or isinstance(out_t, int)) else None
     telem_val = f"{elapsed:.1f}s" if isinstance(elapsed, (int, float)) else "—"
     telem_sub_parts = []
     if total_tok_val is not None:
-        telem_sub_parts.append(f"{total_tok_val:,} total tokens")
+        telem_sub_parts.append(f"{total_tok_val:,} tokens")
     if isinstance(llm_calls, int):
-        telem_sub_parts.append(f"{llm_calls} LLM call{'s' if llm_calls != 1 else ''}")
-    telem_sub = " · ".join(telem_sub_parts) or "Telemetry unavailable"
+        telem_sub_parts.append(f"{llm_calls} calls")
+    telem_sub = " · ".join(telem_sub_parts) or "Unavailable"
 
-    # Avoid misleading green bar under "0 issues" when merge conflicts exist
     findings_bar = _severity_bar_html(sev_tally, neutral_when_empty=has_conflict_now)
 
     hero_summary_strip = (
         "<div class='hero-summary-grid'>"
         "<div class='hero-stat'>"
-        "<span class='hero-stat-lbl'>Merge Readiness</span>"
+        "<span class='hero-stat-lbl'>Readiness</span>"
         f"<div class='hero-stat-val'>{verdict_pill}</div>"
         f"<span class='hero-stat-sub'>{html.escape(verdict_sub)}</span>"
         "</div>"
@@ -1270,12 +1193,12 @@ def dashboard_review(
         f"{findings_bar}"
         "</div>"
         "<div class='hero-stat'>"
-        "<span class='hero-stat-lbl'>Snapshot Coverage</span>"
+        "<span class='hero-stat-lbl'>Files</span>"
         f"<div class='hero-stat-val'>{coverage_val}</div>"
         f"<span class='hero-stat-sub'>{coverage_sub}</span>"
         "</div>"
         "<div class='hero-stat'>"
-        "<span class='hero-stat-lbl'>Pipeline Telemetry</span>"
+        "<span class='hero-stat-lbl'>Telemetry</span>"
         f"<div class='hero-stat-val'>{html.escape(telem_val)}</div>"
         f"<span class='hero-stat-sub'>{html.escape(telem_sub)}</span>"
         "</div>"
@@ -1326,51 +1249,39 @@ def dashboard_review(
     conflicts_html = _conflicts_section(review, resolutions, active_job)
     diagnostics_html = _diagnostics_section(review, static_results)
 
-    status_badge = _status_html(review.status)
-    action_pill = f"<span class='event-chip'>{html.escape(review.action or '')}</span>" if review.action else ""
-
     jump_items = []
     if conflicts_html:
-        jump_items.append("<a class='jump-link' href='#conflicts'>Merge Conflicts</a>")
-    jump_items.append(f"<a class='jump-link' href='#findings'>Findings <span class='count-chip'>{len(findings)}</span></a>")
+        jump_items.append("<a class='jump-link' href='#conflicts'>Conflicts</a>")
+    jump_items.append(f"<a class='jump-link' href='#findings'>Findings ({len(findings)})</a>")
     if files_section:
-        jump_items.append(f"<a class='jump-link' href='#files'>Files <span class='count-chip'>{len(pr_files)}</span></a>")
+        jump_items.append(f"<a class='jump-link' href='#files'>Files ({len(pr_files)})</a>")
     if diagnostics_html:
         jump_items.append("<a class='jump-link' href='#diagnostics'>Diagnostics</a>")
-    jump_items.append("<a class='jump-link' href='#summary'>Summary Comment</a>")
+    jump_items.append("<a class='jump-link' href='#summary'>Summary</a>")
     jump_bar = f"<nav class='jump-nav' aria-label='Review sections'>{''.join(jump_items)}</nav>"
 
     raw_summary = review.summary_report or ""
     rendered_summary_html = render_markdown(raw_summary)
 
-    env_ctx = f"{review.repo_name or ''} · PR #{review.pr_number}"
-    nav_refresh = f"<a class='btn btn-sm' href='/dashboard/review/{review.id}'>{ICO_REFRESH}Refresh</a>"
+    eyebrow_parts = [f"<span>{html.escape(review.repo_name or '')}</span>", f"<span class='mono'>Review #{review.id}</span>", _status_html(review.status)]
+    if review.action:
+        eyebrow_parts.append(f"<span>{html.escape(review.action)}</span>")
+    c_badge = _conflict_pill(review)
+    if c_badge:
+        eyebrow_parts.append(c_badge)
 
-    conflict_header_pill = _conflict_pill(review)
     body = (
-        "<div class='detail-top-bar'>"
-        "<div class='breadcrumb-trail'>"
-        f"<a class='breadcrumb' href='/dashboard'>{ICO_BACK}All reviews</a>"
-        f"<span class='bc-sep'>/</span><span>{html.escape(review.repo_name or '')}</span>"
-        f"<span class='bc-sep'>/</span><strong style='font-weight:600;color:var(--fg)'>PR #{review.pr_number}</strong>"
-        f"<span class='bc-sep'>/</span><span class='rev-link'>Review #{review.id}</span>"
-        "</div>"
-        "</div>"
+        f"<a class='detail-back' href='/dashboard'>{ICO_BACK}<span>All reviews</span></a>"
         f"{banner_html}"
-        "<section class='hero-card' aria-label='Review overview'>"
-        "<div class='hero-body'>"
-        "<div class='hero-main'>"
-        "<div class='hero-title-row'>"
-        f"<h1>{html.escape(review.repo_name or '')} · PR #{review.pr_number}</h1>"
-        f"{conflict_header_pill}{status_badge}{action_pill}"
+        "<div class='detail-header'>"
+        "<div class='detail-header-main'>"
+        f"<div class='detail-eyebrow'>{' <span class=\"sep\">·</span> '.join(eyebrow_parts)}</div>"
+        f"<h1>{html.escape(heading_text)}</h1>"
+        f"<div class='detail-meta-row'>{' <span class=\"sep\">·</span> '.join(meta_items)}</div>"
         "</div>"
-        f"{pr_title_html}"
+        f"<div class='detail-actions'>{link}</div>"
         "</div>"
-        f"<div class='hero-actions'>{link}</div>"
-        "</div>"
-        f"<div class='meta-strip'>{''.join(meta_items)}</div>"
         f"{hero_summary_strip}"
-        "</section>"
         f"{jump_bar}"
         f"{conflicts_html}"
         "<section id='findings' class='sec-wrap' aria-label='Findings'>"
@@ -1380,7 +1291,6 @@ def dashboard_review(
         "<h2 class='card-title'>Findings</h2>"
         f"<span id='findings-visible-count' class='count-chip'>{len(findings)}</span>"
         "</div>"
-        "<span class='card-meta'>Ordered by severity &amp; confidence</span>"
         "</div>"
         f"{findings_toolbar}"
         f"{findings_body}"
@@ -1405,7 +1315,7 @@ def dashboard_review(
         "</div>"
         "</section>"
     )
-    return _page(f"Review #{review.id}", body, active_nav="detail", nav_extra=nav_refresh, env_label=env_ctx)
+    return _page(f"Review #{review.id}", body, active_nav="detail")
 
 
 @router.post("/dashboard/review/{review_id}/resolve")
