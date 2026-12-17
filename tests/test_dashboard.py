@@ -856,3 +856,383 @@ class TestDashboardEnterpriseUI:
         assert "font-variant-ligatures: none" in body
         assert "seg-neutral" in body
 
+
+# ---- dashboard merge PR action ----------------------------------------------
+
+class TestDashboardMergePR:
+    """Tests Merge PR button, modal, POST /dashboard/review/{id}/merge endpoint, and banners."""
+
+    def test_detail_renders_merge_button_and_modal_with_findings_ack_on_open_pr(self, client):
+        # Review #1 has critical + high findings -> modal requires acknowledgment checkbox
+        resp = client.get("/dashboard/review/1")
+        assert resp.status_code == 200
+        body = resp.text
+        assert "id='merge-pr-open'" in body
+        assert "id='merge-modal'" in body
+        assert "action='/dashboard/review/1/merge'" in body
+        assert "value='merge'" in body
+        assert "value='squash'" in body
+        assert "value='rebase'" in body
+        assert "name='allow_with_findings'" in body
+        assert "Blocking findings detected (1 critical and 1 high)" in body
+
+        # Review #2 has no findings -> modal renders without blocking-findings checkbox
+        resp_clean = client.get("/dashboard/review/2")
+        assert resp_clean.status_code == 200
+        assert "id='merge-pr-open'" in resp_clean.text
+        assert "name='allow_with_findings'" not in resp_clean.text
+
+        # Review #2 after check_failed redirect -> modal renders failed-check acknowledgment checkbox
+        resp_chk = client.get("/dashboard/review/2?error=check_failed")
+        assert resp_chk.status_code == 200
+        assert "PR Agent Check Run failed on this commit" in resp_chk.text
+        assert "name='allow_with_findings'" in resp_chk.text
+
+    def test_detail_disables_or_hides_merge_button_on_conflict_active_job_or_merged(self, client, monkeypatch):
+        # Merged review -> shows Merged pill, no Merge PR button or modal
+        r_merged = client.get("/dashboard/review/3")
+        assert r_merged.status_code == 200
+        assert "id='merge-pr-open'" not in r_merged.text
+        assert "id='merge-modal'" not in r_merged.text
+        assert ">Merged</span>" in r_merged.text
+
+        # Open review whose PR already has a post-merge review in DB -> Merged pill
+        monkeypatch.setattr("app.dashboard.has_merged_review", lambda db, repo, pr: True)
+        r_db_merged = client.get("/dashboard/review/2")
+        assert r_db_merged.status_code == 200
+        assert "id='merge-pr-open'" not in r_db_merged.text
+        assert ">Merged</span>" in r_db_merged.text
+        monkeypatch.setattr("app.dashboard.has_merged_review", lambda db, repo, pr: False)
+
+        # Unresolved merge conflict -> Merge button disabled with tooltip
+        rev_conf = FakeReview(71, "org/repo-a", 18, "opened", "posted",
+                              has_merge_conflict=True, conflict_analysis=SAMPLE_CONFLICT_JSON)
+        monkeypatch.setattr("app.dashboard.get_review", lambda db, rid: rev_conf if rid == 71 else None)
+        r_conf = client.get("/dashboard/review/71")
+        assert r_conf.status_code == 200
+        assert "id='merge-pr-open'" not in r_conf.text
+        assert "Resolve merge conflicts before merging" in r_conf.text
+
+        # If latest conflict resolution says no_conflicts, Merge button is re-enabled
+        monkeypatch.setattr("app.dashboard.get_conflict_resolutions",
+                            lambda db, repo, pr, limit=10: [FakeResolution(9, status="no_conflicts")])
+        r_cleared = client.get("/dashboard/review/71")
+        assert r_cleared.status_code == 200
+        assert "id='merge-pr-open'" in r_cleared.text
+
+        # Active conflict resolution job -> Merge button disabled
+        class FakeJob:
+            id = 55
+            status = "running"
+
+        monkeypatch.setattr("app.dashboard.get_active_resolve_job", lambda db, repo, pr: FakeJob())
+        r_job = client.get("/dashboard/review/71")
+        assert r_job.status_code == 200
+        assert "id='merge-pr-open'" not in r_job.text
+        assert "Wait for active conflict resolution job to finish" in r_job.text
+
+    def test_merge_post_succeeds_for_form_and_json_and_pins_sha(self, client, monkeypatch):
+        calls = []
+
+        def fake_merge(payload, **kw):
+            calls.append((payload, kw))
+            return {
+                "status": "merged",
+                "merge_sha": "deadbeef1234567",
+                "merge_method": kw["merge_method"],
+                "message": "Pull Request successfully merged",
+            }
+
+        monkeypatch.setattr("app.dashboard.merge_pull_request", fake_merge)
+        monkeypatch.setattr("app.dashboard.get_active_resolve_job", lambda db, repo, pr: None)
+        monkeypatch.setattr("app.dashboard.has_merged_review", lambda db, repo, pr: False)
+
+        # Clean review #2 via form POST (squash + custom title/message)
+        r1 = client.post(
+            "/dashboard/review/2/merge",
+            data={"merge_method": "squash", "commit_title": "feat: add merge", "commit_message": "body text"},
+            follow_redirects=False,
+        )
+        assert r1.status_code == 303
+        loc = r1.headers["location"]
+        assert loc.startswith("/dashboard/review/2?")
+        assert "notice=merged" in loc
+        assert "merge_method=squash" in loc
+        assert "merge_sha=deadbeef1234567" in loc
+        assert calls[0][0]["installation"]["id"] == 42
+        assert calls[0][0]["pull_request"]["number"] == 11
+        assert calls[0][1]["merge_method"] == "squash"
+        assert calls[0][1]["expected_head_sha"] == "abc1234"
+        assert calls[0][1]["commit_title"] == "feat: add merge"
+        assert calls[0][1]["commit_message"] == "body text"
+        assert calls[0][1]["allow_failed_check"] is False
+
+        # Review #1 (has critical/high findings) blocked without acknowledgment, succeeds with allow_with_findings
+        r_blocked = client.post(
+            "/dashboard/review/1/merge",
+            json={"merge_method": "rebase"},
+            follow_redirects=False,
+        )
+        assert r_blocked.status_code == 303
+        assert "error=blocking_findings" in r_blocked.headers["location"]
+        assert len(calls) == 1
+
+        r_ack = client.post(
+            "/dashboard/review/1/merge",
+            json={"merge_method": "rebase", "allow_with_findings": True},
+            follow_redirects=False,
+        )
+        assert r_ack.status_code == 303
+        assert "notice=merged" in r_ack.headers["location"]
+        assert "merge_method=rebase" in r_ack.headers["location"]
+        assert calls[1][1]["allow_failed_check"] is True
+
+    @pytest.mark.parametrize("bad_method", ["fast-forward", "force", "direct", "invalid"])
+    def test_merge_post_rejects_invalid_method_csrf_unauth_and_404(self, client, bad_method):
+        resp = client.post("/dashboard/review/2/merge", data={"merge_method": bad_method}, follow_redirects=False)
+        assert resp.status_code == 400
+
+    def test_merge_post_security_and_precondition_guards(self, client, monkeypatch):
+        # Cross-origin rejected
+        r_cors = client.post(
+            "/dashboard/review/2/merge",
+            data={"merge_method": "merge"},
+            headers={"Origin": "https://evil.example"},
+            follow_redirects=False,
+        )
+        assert r_cors.status_code == 403
+
+        # Missing review -> 404
+        assert client.post("/dashboard/review/999/merge", data={"merge_method": "merge"}).status_code == 404
+
+        # Already merged review -> redirect error=already_merged
+        r_merged = client.post("/dashboard/review/3/merge", data={"merge_method": "merge"}, follow_redirects=False)
+        assert r_merged.status_code == 303
+        assert "error=already_merged" in r_merged.headers["location"]
+
+        # Active conflict resolution job -> redirect error=resolve_running
+        class FakeJob:
+            id = 77
+            status = "running"
+
+        monkeypatch.setattr("app.dashboard.get_active_resolve_job", lambda db, repo, pr: FakeJob())
+        r_run = client.post("/dashboard/review/2/merge", data={"merge_method": "merge"}, follow_redirects=False)
+        assert r_run.status_code == 303
+        assert "error=resolve_running&job_id=77" in r_run.headers["location"]
+
+        # Missing installation ID -> redirect error=no_installation
+        rev_no_inst = FakeReview(21, "org/repo-a", 21, "opened", "posted", installation_id=None)
+        monkeypatch.setattr("app.dashboard.get_review", lambda db, rid: rev_no_inst if rid == 21 else None)
+        monkeypatch.setattr("app.dashboard.get_active_resolve_job", lambda db, repo, pr: None)
+        monkeypatch.setattr("app.dashboard.get_pr_installation_id", lambda db, repo, pr: None)
+        monkeypatch.setattr("app.dashboard.get_installation_id_for_repo", lambda repo: None)
+        r_no_inst = client.post("/dashboard/review/21/merge", data={"merge_method": "merge"}, follow_redirects=False)
+        assert r_no_inst.status_code == 303
+        assert "error=no_installation" in r_no_inst.headers["location"]
+
+        # Unauthenticated -> 401
+        client.headers.pop("Authorization")
+        r_unauth = client.post("/dashboard/review/2/merge", data={"merge_method": "merge"}, follow_redirects=False)
+        assert r_unauth.status_code == 401
+
+    @pytest.mark.parametrize("outcome,expected_err,expected_banner", [
+        ({"status": "conflict", "code": "conflict"}, "conflict", "has merge conflicts on GitHub"),
+        ({"status": "draft", "code": "draft"}, "draft", "draft pull request"),
+        ({"status": "closed", "code": "closed"}, "closed", "closed pull request"),
+        ({"status": "already_merged", "code": "already_merged"}, "already_merged", "already merged on GitHub"),
+        ({"status": "check_failed", "code": "check_failed"}, "check_failed", "Check Run failed"),
+        ({"status": "head_mismatch", "code": "head_mismatch", "live_sha": "fedcba9876"}, "head_mismatch", "fedcba9"),
+        ({"status": "error", "code": "merge_forbidden"}, "merge_forbidden", "HTTP 403"),
+        ({"status": "error", "code": "merge_not_allowed"}, "merge_not_allowed", "HTTP 405"),
+        ({"status": "error", "code": "merge_conflict_409"}, "merge_conflict_409", "HTTP 409"),
+        ({"status": "error", "code": "merge_invalid_422"}, "merge_invalid_422", "HTTP 422"),
+        ({"status": "error", "code": "merge_failed"}, "merge_failed", "Could not merge pull request"),
+    ])
+    def test_merge_post_maps_github_errors_and_renders_banners(self, client, monkeypatch, outcome, expected_err, expected_banner):
+        monkeypatch.setattr("app.dashboard.merge_pull_request", lambda payload, **kw: outcome)
+        monkeypatch.setattr("app.dashboard.get_active_resolve_job", lambda db, repo, pr: None)
+        monkeypatch.setattr("app.dashboard.has_merged_review", lambda db, repo, pr: False)
+
+        resp = client.post("/dashboard/review/2/merge", data={"merge_method": "merge"}, follow_redirects=False)
+        assert resp.status_code == 303
+        loc = resp.headers["location"]
+        assert f"error={expected_err}" in loc
+
+        page = client.get(loc)
+        assert page.status_code == 200
+        assert expected_banner in page.text
+
+    def test_merge_banner_sanitizes_sha_and_method_query_params(self, client):
+        # Valid notice=merged shows method, short SHA, and Merged badge
+        ok = client.get("/dashboard/review/2?notice=merged&merge_method=squash&merge_sha=a1b2c3d4e5f6")
+        assert ok.status_code == 200
+        assert "squash and merge" in ok.text
+        assert "a1b2c3d" in ok.text
+        assert "id='merge-pr-open'" not in ok.text
+
+        # Non-hex / XSS query parameters are ignored cleanly
+        evil = client.get("/dashboard/review/2?notice=merged&merge_method=<script>alert(1)</script>&merge_sha=<img/src=x>")
+        assert evil.status_code == 200
+        assert "<script>alert(1)</script>" not in evil.text
+        assert "<img/src=x>" not in evil.text
+        assert "Pull request merged" in evil.text
+
+
+class TestMergePullRequestGitHubIntegration:
+    """Offline unit tests for app.github_integration.merge_pull_request and db_service.has_merged_review."""
+
+    def _setup_pr(self, monkeypatch, *, state="open", merged=False, draft=False,
+                  head_sha="abc1234567", mergeable=True, mergeable_state="clean",
+                  check_runs=None, merge_result=None, merge_exc=None):
+        from types import SimpleNamespace
+        import app.github_integration as gi
+
+        pr = MagicMock()
+        pr.number = 10
+        pr.title = "Feature"
+        pr.state = state
+        pr.merged = merged
+        pr.draft = draft
+        pr.html_url = "https://github.com/org/repo/pull/10"
+        pr.mergeable = mergeable
+        pr.mergeable_state = mergeable_state
+        pr.user = SimpleNamespace(login="alice")
+        pr.head = SimpleNamespace(sha=head_sha, ref="feat", repo=SimpleNamespace(full_name="org/repo"))
+        pr.base = SimpleNamespace(sha="base0001", ref="main", repo=SimpleNamespace(full_name="org/repo"))
+        if merge_exc is not None:
+            pr.merge.side_effect = merge_exc
+        else:
+            pr.merge.return_value = merge_result or SimpleNamespace(
+                merged=True, sha="999888777666", message="Pull Request successfully merged"
+            )
+
+        repo = MagicMock()
+        repo.full_name = "org/repo"
+        commit_obj = MagicMock()
+        commit_obj.get_check_runs.return_value = list(check_runs or [])
+        repo.get_commit.return_value = commit_obj
+
+        monkeypatch.setattr(gi, "_get_repo_and_pr", lambda payload: (repo, pr))
+        return gi, repo, pr
+
+    def _payload(self):
+        return {
+            "repository": {"full_name": "org/repo"},
+            "installation": {"id": 42},
+            "pull_request": {"number": 10},
+        }
+
+    def test_merge_pull_request_happy_path_and_rebase_omits_commit_fields(self, monkeypatch):
+        gi, _, pr = self._setup_pr(monkeypatch)
+        out = gi.merge_pull_request(
+            self._payload(),
+            merge_method="squash",
+            expected_head_sha="abc1234567",
+            commit_title="Custom title",
+            commit_message="Custom body",
+        )
+        assert out["status"] == "merged"
+        assert out["merge_sha"] == "999888777666"
+        assert out["merge_method"] == "squash"
+        pr.merge.assert_called_once_with(
+            merge_method="squash",
+            sha="abc1234567",
+            commit_title="Custom title",
+            commit_message="Custom body",
+        )
+
+        # Rebase must not pass commit_title / commit_message
+        gi2, _, pr2 = self._setup_pr(monkeypatch)
+        out_rb = gi2.merge_pull_request(
+            self._payload(),
+            merge_method="rebase",
+            expected_head_sha="abc1234567",
+            commit_title="Ignored on rebase",
+            commit_message="Ignored body",
+        )
+        assert out_rb["status"] == "merged"
+        pr2.merge.assert_called_once_with(merge_method="rebase", sha="abc1234567")
+
+    def test_merge_pull_request_guards_state_draft_sha_conflict_and_check_run(self, monkeypatch):
+        from types import SimpleNamespace
+
+        # Already merged
+        gi, _, pr = self._setup_pr(monkeypatch, state="closed", merged=True)
+        assert gi.merge_pull_request(self._payload())["code"] == "already_merged"
+        pr.merge.assert_not_called()
+
+        # Closed unmerged
+        gi, _, pr = self._setup_pr(monkeypatch, state="closed", merged=False)
+        assert gi.merge_pull_request(self._payload())["code"] == "closed"
+        pr.merge.assert_not_called()
+
+        # Draft
+        gi, _, pr = self._setup_pr(monkeypatch, draft=True)
+        assert gi.merge_pull_request(self._payload())["code"] == "draft"
+        pr.merge.assert_not_called()
+
+        # Head SHA mismatch
+        gi, _, pr = self._setup_pr(monkeypatch, head_sha="newsha9999")
+        mismatch = gi.merge_pull_request(self._payload(), expected_head_sha="oldsha1111")
+        assert mismatch["code"] == "head_mismatch"
+        assert mismatch["live_sha"] == "newsha9999"
+        pr.merge.assert_not_called()
+
+        # Live merge conflict
+        gi, _, pr = self._setup_pr(monkeypatch, mergeable=False, mergeable_state="dirty")
+        assert gi.merge_pull_request(self._payload(), expected_head_sha="abc1234567")["code"] == "conflict"
+        pr.merge.assert_not_called()
+
+        # Failing PR Agent Review Check Run blocks unless allow_failed_check=True
+        failed_run = SimpleNamespace(id=5, conclusion="failure")
+        gi, _, pr = self._setup_pr(monkeypatch, check_runs=[failed_run])
+        assert gi.merge_pull_request(self._payload(), expected_head_sha="abc1234567")["code"] == "check_failed"
+        pr.merge.assert_not_called()
+
+        allowed = gi.merge_pull_request(
+            self._payload(), expected_head_sha="abc1234567", allow_failed_check=True
+        )
+        assert allowed["status"] == "merged"
+        pr.merge.assert_called_once()
+
+    @pytest.mark.parametrize("http_status,expected_code", [
+        (403, "merge_forbidden"),
+        (405, "merge_not_allowed"),
+        (409, "merge_conflict_409"),
+        (422, "merge_invalid_422"),
+        (500, "merge_failed"),
+    ])
+    def test_merge_pull_request_maps_github_exceptions(self, monkeypatch, http_status, expected_code):
+        from github import GithubException
+
+        gi, _, _ = self._setup_pr(
+            monkeypatch,
+            merge_exc=GithubException(http_status, {"message": f"error {http_status}"}, None),
+        )
+        out = gi.merge_pull_request(self._payload(), expected_head_sha="abc1234567")
+        assert out["status"] == "error"
+        assert out["code"] == expected_code
+
+    def test_has_merged_review_sqlite_and_mock_safety(self):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from app.database import Base
+        from app.db_service import save_pr_review, has_merged_review
+        import app.models  # noqa: F401
+
+        assert has_merged_review(MagicMock(), "org/repo", 1) is False
+
+        engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(engine)
+        Session = sessionmaker(bind=engine)
+        db = Session()
+        try:
+            save_pr_review(db, "org/repo", 1, "opened", summary_report="open review")
+            assert has_merged_review(db, "org/repo", 1) is False
+            save_pr_review(db, "org/repo", 1, "merged", summary_report="post-merge review")
+            assert has_merged_review(db, "org/repo", 1) is True
+            assert has_merged_review(db, "org/repo", 2) is False
+        finally:
+            db.close()
+
+

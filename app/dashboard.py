@@ -1,8 +1,10 @@
 import html
 import json
-from typing import Dict, List, Optional
-from urllib.parse import parse_qs, urlsplit
+import re
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlencode, urlsplit
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
@@ -23,6 +25,7 @@ from app.dashboard_ui import (
     ICO_FILE,
     ICO_INFO,
     ICO_LOCK,
+    ICO_MERGE,
     ICO_MOON,
     ICO_REFRESH,
     ICO_SEARCH,
@@ -48,9 +51,14 @@ from app.db_service import (
     get_active_resolve_job,
     get_pr_installation_id,
     get_static_results,
+    has_merged_review,
     parse_conflict_analysis,
 )
-from app.github_integration import get_installation_id_for_repo
+from app.github_integration import (
+    VALID_MERGE_METHODS,
+    get_installation_id_for_repo,
+    merge_pull_request,
+)
 from app.job_queue import enqueue_review
 from app.review_service import DASHBOARD_RESOLVE_MODES
 from app.schemas import SEVERITY_ORDER, SEVERITY_ICON  # noqa: F401
@@ -58,6 +66,62 @@ from app.schemas import SEVERITY_ORDER, SEVERITY_ICON  # noqa: F401
 router = APIRouter(dependencies=[Depends(require_dashboard_auth)])
 
 _safe_https_url = safe_https_url
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_MERGE_METHOD_LABELS = {
+    "merge": "merge commit",
+    "squash": "squash and merge",
+    "rebase": "rebase and merge",
+}
+
+
+def _safe_sha(value: Optional[str]) -> Optional[str]:
+    if not value or not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned if _HEX_SHA_RE.match(cleaned) else None
+
+
+def _is_truthy(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _resolve_installation_id(db: Session, review) -> Optional[int]:
+    pr_obj = getattr(review, "pull_request", None)
+    inst_id = getattr(pr_obj, "installation_id", None) if pr_obj is not None else None
+    if not (isinstance(inst_id, int) and not isinstance(inst_id, bool) and inst_id > 0):
+        inst_id = get_pr_installation_id(db, review.repo_name, review.pr_number)
+    if not (isinstance(inst_id, int) and not isinstance(inst_id, bool) and inst_id > 0):
+        inst_id = get_installation_id_for_repo(review.repo_name)
+    if isinstance(inst_id, int) and not isinstance(inst_id, bool) and inst_id > 0:
+        return int(inst_id)
+    return None
+
+
+async def _read_request_params(request: Request) -> Dict[str, str]:
+    """Parses parameters from query string, JSON object body, or form-urlencoded body."""
+    params: Dict[str, str] = {}
+    raw_body = (await request.body()).decode("utf-8", errors="ignore").strip()
+    ctype = (request.headers.get("content-type") or "").lower()
+    if "application/json" in ctype and raw_body:
+        try:
+            data = json.loads(raw_body)
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if v is not None:
+                        params[str(k)] = v if isinstance(v, str) else ("true" if v is True else ("false" if v is False else str(v)))
+        except ValueError:
+            pass
+    elif raw_body:
+        parsed = parse_qs(raw_body, keep_blank_values=False)
+        for k, vals in parsed.items():
+            if vals:
+                params[str(k)] = vals[0]
+    for k, v in request.query_params.items():
+        if k not in params and v is not None:
+            params[str(k)] = v
+    return params
 
 
 def _sev_class(severity: Optional[str]) -> str:
@@ -611,14 +675,92 @@ def _snippet_html(pf, line: Optional[int], window: int = 2) -> str:
     return f"<pre class='snip'>{block}</pre>"
 
 
-def _notice_banner(notice: Optional[str], error: Optional[str], job_id: Optional[int]) -> str:
+def _notice_banner(
+    notice: Optional[str],
+    error: Optional[str],
+    job_id: Optional[int],
+    merge_sha: Optional[str] = None,
+    merge_method: Optional[str] = None,
+    live_sha: Optional[str] = None,
+) -> str:
     jid = f" (Job #{job_id})" if job_id else ""
+    safe_msha = _safe_sha(merge_sha)
+    safe_lsha = _safe_sha(live_sha)
+    method_label = _MERGE_METHOD_LABELS.get((merge_method or "").strip().lower())
+
     if error == "merged":
         return f"<div class='banner bad'>{ICO_ALERT}<div>Cannot resolve conflicts on a merged pull request.</div></div>"
+    if error == "already_merged":
+        return f"<div class='banner info'>{ICO_INFO}<div>This pull request is already merged on GitHub.</div></div>"
+    if error == "closed":
+        return f"<div class='banner bad'>{ICO_ALERT}<div>Cannot merge a closed pull request.</div></div>"
+    if error == "draft":
+        return (
+            f"<div class='banner bad'>{ICO_ALERT}<div>Cannot merge a draft pull request. "
+            "Mark it ready for review on GitHub before merging.</div></div>"
+        )
+    if error == "conflict":
+        return (
+            f"<div class='banner bad'>{ICO_ALERT}<div>Cannot merge: this pull request has merge conflicts on GitHub. "
+            "Resolve conflicts before merging.</div></div>"
+        )
+    if error == "head_mismatch":
+        sha_note = f" (live head is now <code>{html.escape(safe_lsha[:7])}</code>)" if safe_lsha else ""
+        return (
+            f"<div class='banner bad'>{ICO_ALERT}<div>Cannot merge: new commits were pushed to this PR after this review{sha_note}. "
+            "Open the latest review before merging.</div></div>"
+        )
+    if error == "blocking_findings":
+        return (
+            f"<div class='banner bad'>{ICO_ALERT}<div>Merge blocked: this review reported critical or high findings. "
+            "Open the Merge PR dialog and acknowledge the warning to merge anyway.</div></div>"
+        )
+    if error == "check_failed":
+        return (
+            f"<div class='banner bad'>{ICO_ALERT}<div>Merge blocked: the PR Agent Check Run failed on this commit. "
+            "Open the Merge PR dialog and acknowledge the warning to merge anyway.</div></div>"
+        )
+    if error == "resolve_running":
+        return (
+            f"<div class='banner bad'>{ICO_ALERT}<div>Cannot merge while conflict resolution job{jid} is queued or running for this PR.</div></div>"
+        )
+    if error == "merge_forbidden":
+        return (
+            f"<div class='banner bad'>{ICO_ALERT}<div>GitHub rejected the merge (HTTP 403). "
+            "Verify the GitHub App has <code>Pull requests: write</code> and <code>Contents: write</code> permissions "
+            "and is permitted by branch protection rules.</div></div>"
+        )
+    if error == "merge_not_allowed":
+        return (
+            f"<div class='banner bad'>{ICO_ALERT}<div>GitHub blocked the merge (HTTP 405). "
+            "Branch protection rules, required status checks/reviews, or repository merge settings may be preventing this merge.</div></div>"
+        )
+    if error == "merge_conflict_409":
+        return (
+            f"<div class='banner bad'>{ICO_ALERT}<div>GitHub rejected the merge (HTTP 409): "
+            "the pull request head changed or has merge conflicts. Refresh and try again.</div></div>"
+        )
+    if error == "merge_invalid_422":
+        return (
+            f"<div class='banner bad'>{ICO_ALERT}<div>GitHub rejected the merge request (HTTP 422). "
+            "Verify the selected merge method and commit fields.</div></div>"
+        )
+    if error == "merge_failed":
+        return (
+            f"<div class='banner bad'>{ICO_ALERT}<div>Could not merge pull request via GitHub API. "
+            "Check server logs or merge directly on GitHub.</div></div>"
+        )
     if error == "no_installation":
         return (
             f"<div class='banner bad'>{ICO_ALERT}<div>GitHub App installation ID was not found for this repository. "
-            "Verify the app is installed and configured before resolving from the dashboard.</div></div>"
+            "Verify the app is installed and configured before acting from the dashboard.</div></div>"
+        )
+    if notice == "merged":
+        method_part = f" via {html.escape(method_label)}" if method_label else ""
+        sha_part = f" (commit <code>{html.escape(safe_msha[:7])}</code>)" if safe_msha else ""
+        return (
+            f"<div class='banner ok'>{ICO_CHECK}<div>Pull request merged{method_part}{sha_part}. "
+            "A post-merge review will be recorded automatically once GitHub delivers the webhook.</div></div>"
         )
     if notice == "queued_dry_run":
         return (
@@ -635,6 +777,92 @@ def _notice_banner(notice: Optional[str], error: Optional[str], job_id: Optional
             f"<div class='banner info'>{ICO_INFO}<div>A conflict resolution job{jid} is already queued or running for this PR.</div></div>"
         )
     return ""
+
+
+def _merge_modal_html(
+    review,
+    crit_count: int,
+    high_count: int,
+    commit_sha: str,
+    check_failed: bool = False,
+) -> str:
+    pr_title = _safe_str(getattr(review.pull_request, "title", None)) if review.pull_request else ""
+    sha_note = (
+        f" Only merges if the PR head is still at <code>{html.escape(commit_sha[:8])}</code> with no conflicts."
+        if commit_sha else " Verifies live mergeability and conflict state on GitHub before merging."
+    )
+    pr_desc = f" — {html.escape(pr_title)}" if pr_title else ""
+
+    warning_html = ""
+    if crit_count or high_count:
+        parts = []
+        if crit_count:
+            parts.append(f"{crit_count} critical")
+        if high_count:
+            parts.append(f"{high_count} high")
+        summary_txt = " and ".join(parts)
+        warning_html = (
+            "<label class='merge-check-row'>"
+            "<input type='checkbox' name='allow_with_findings' value='1' required>"
+            f"<span><strong>Blocking findings detected ({summary_txt}).</strong> "
+            "Check this box to acknowledge these findings and merge anyway.</span>"
+            "</label>"
+        )
+    elif check_failed:
+        warning_html = (
+            "<label class='merge-check-row'>"
+            "<input type='checkbox' name='allow_with_findings' value='1' required>"
+            "<span><strong>PR Agent Check Run failed on this commit.</strong> "
+            "Check this box to acknowledge the failed check and merge anyway.</span>"
+            "</label>"
+        )
+
+    return (
+        "<div id='merge-modal' class='modal-backdrop' hidden role='dialog' aria-modal='true' aria-label='Merge pull request'>"
+        "<div class='modal-card modal-card-md'>"
+        f"<div class='modal-head'><span>Merge PR #{review.pr_number}</span>"
+        "<button id='merge-modal-close' class='btn btn-xs btn-ghost' type='button'>Esc</button></div>"
+        f"<form method='post' action='/dashboard/review/{review.id}/merge' data-merge-form='1'>"
+        "<div class='modal-body'>"
+        f"<div class='merge-meta'><strong>{html.escape(review.repo_name or '')} #{review.pr_number}</strong>{pr_desc}.<br>{sha_note}</div>"
+        f"{warning_html}"
+        "<div class='merge-methods' role='radiogroup' aria-label='Merge method'>"
+        "<label class='merge-opt'>"
+        "<input type='radio' name='merge_method' value='merge' checked>"
+        "<span><span class='merge-opt-title'>Create a merge commit</span>"
+        "<span class='merge-opt-desc'>All commits from this branch will be added via a merge commit.</span></span>"
+        "</label>"
+        "<label class='merge-opt'>"
+        "<input type='radio' name='merge_method' value='squash'>"
+        "<span><span class='merge-opt-title'>Squash and merge</span>"
+        "<span class='merge-opt-desc'>Combine all commits from this branch into a single commit.</span></span>"
+        "</label>"
+        "<label class='merge-opt'>"
+        "<input type='radio' name='merge_method' value='rebase'>"
+        "<span><span class='merge-opt-title'>Rebase and merge</span>"
+        "<span class='merge-opt-desc'>Rebase commits from this branch onto the base branch.</span></span>"
+        "</label>"
+        "</div>"
+        "<div class='merge-field'>"
+        "<label for='merge-commit-title'>Commit title (optional)</label>"
+        "<input id='merge-commit-title' class='ctrl-input' style='padding:0 10px' type='text' name='commit_title' "
+        "maxlength='255' placeholder='Leave blank for GitHub default'>"
+        "</div>"
+        "<div class='merge-field'>"
+        "<label for='merge-commit-message'>Commit message (optional)</label>"
+        "<textarea id='merge-commit-message' class='merge-textarea' name='commit_message' "
+        "maxlength='4000' placeholder='Optional extended description'></textarea>"
+        "<span id='merge-rebase-hint' class='merge-note' hidden>GitHub uses the PR commit messages directly for rebase merges.</span>"
+        "</div>"
+        "<div class='merge-note'>Executed via the installed GitHub App (requires <code>Pull requests: write</code> and <code>Contents: write</code>).</div>"
+        "</div>"
+        "<div class='modal-foot'>"
+        "<button id='merge-modal-cancel' class='btn btn-sm btn-ghost' type='button'>Cancel</button>"
+        f"<button class='btn btn-sm btn-merge' type='submit'>{ICO_MERGE}Confirm Merge</button>"
+        "</div>"
+        "</form>"
+        "</div></div>"
+    )
 
 
 def _resolution_status_class(status: Optional[str]) -> str:
@@ -770,8 +998,8 @@ def _render_conflict_files(conflict_files: List[dict]) -> str:
     return "".join(blocks)
 
 
-def _conflicts_section(review, resolutions: list, active_job) -> str:
-    is_merged = (review.action or "") == "merged"
+def _conflicts_section(review, resolutions: list, active_job, is_merged: Optional[bool] = None) -> str:
+    is_merged = (review.action or "") == "merged" if is_merged is None else bool(is_merged)
     review_conflicts = parse_conflict_analysis(getattr(review, "conflict_analysis", None))
     displayed_conflicts = review_conflicts
     analysis_source = ""
@@ -946,6 +1174,9 @@ def dashboard_review(
     notice: Optional[str] = None,
     error: Optional[str] = None,
     job_id: Optional[int] = None,
+    merge_sha: Optional[str] = None,
+    merge_method: Optional[str] = None,
+    live_sha: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
     if not db:
@@ -1245,9 +1476,44 @@ def dashboard_review(
             f"{''.join(file_items_list)}</div></section>"
         )
 
-    banner_html = _notice_banner(notice, error, job_id)
-    conflicts_html = _conflicts_section(review, resolutions, active_job)
+    try:
+        pr_already_merged = has_merged_review(db, review.repo_name, review.pr_number) is True
+    except Exception:
+        pr_already_merged = False
+    is_pr_merged = (review.action or "") == "merged" or pr_already_merged or notice == "merged"
+
+    banner_html = _notice_banner(
+        notice, error, job_id, merge_sha=merge_sha, merge_method=merge_method, live_sha=live_sha
+    )
+    conflicts_html = _conflicts_section(review, resolutions, active_job, is_merged=is_pr_merged)
     diagnostics_html = _diagnostics_section(review, static_results)
+
+    latest_no_conflicts = bool(resolutions and getattr(resolutions[0], "status", None) == "no_conflicts")
+    has_unresolved_conflict = has_conflict_now and not latest_no_conflicts
+    merge_modal_html = ""
+    if is_pr_merged:
+        merge_action_html = "<span class='pill ok'><span class='dot'></span>Merged</span>"
+    elif has_unresolved_conflict:
+        merge_action_html = (
+            f"<button class='btn btn-sm' type='button' disabled "
+            f"title='Resolve merge conflicts before merging'>{ICO_MERGE}Merge PR</button>"
+        )
+    elif active_job is not None:
+        merge_action_html = (
+            f"<button class='btn btn-sm' type='button' disabled "
+            f"title='Wait for active conflict resolution job to finish'>{ICO_MERGE}Merge PR</button>"
+        )
+    else:
+        merge_action_html = (
+            f"<button id='merge-pr-open' class='btn btn-sm btn-merge' type='button'>{ICO_MERGE}Merge PR</button>"
+        )
+        merge_modal_html = _merge_modal_html(
+            review,
+            crit_count=sev_tally.get("critical", 0),
+            high_count=sev_tally.get("high", 0),
+            commit_sha=commit_sha,
+            check_failed=(error == "check_failed"),
+        )
 
     jump_items = []
     if conflicts_html:
@@ -1279,7 +1545,7 @@ def dashboard_review(
         f"<h1>{html.escape(heading_text)}</h1>"
         f"<div class='detail-meta-row'>{' <span class=\"sep\">·</span> '.join(meta_items)}</div>"
         "</div>"
-        f"<div class='detail-actions'>{link}</div>"
+        f"<div class='detail-actions'>{merge_action_html}{link}</div>"
         "</div>"
         f"{hero_summary_strip}"
         f"{jump_bar}"
@@ -1314,6 +1580,7 @@ def dashboard_review(
         f"<pre id='summary-text' class='summary-raw' hidden>{html.escape(raw_summary)}</pre>"
         "</div>"
         "</section>"
+        f"{merge_modal_html}"
     )
     return _page(f"Review #{review.id}", body, active_nav="detail")
 
@@ -1332,23 +1599,9 @@ async def dashboard_resolve_conflicts(
     if origin and urlsplit(origin).netloc.lower() != request.url.netloc.lower():
         raise HTTPException(status_code=403, detail="Cross-origin request rejected")
 
-    mode = request.query_params.get("mode")
-    if not mode:
-        raw_body = (await request.body()).decode("utf-8", errors="ignore").strip()
-        ctype = (request.headers.get("content-type") or "").lower()
-        if "application/json" in ctype and raw_body:
-            try:
-                data = json.loads(raw_body)
-                if isinstance(data, dict):
-                    mode = data.get("mode")
-            except ValueError:
-                pass
-        elif raw_body:
-            parsed = parse_qs(raw_body, keep_blank_values=False)
-            vals = parsed.get("mode")
-            if vals:
-                mode = vals[0]
-    mode = (str(mode) if mode is not None else "helper").strip().lower()
+    params = await _read_request_params(request)
+    raw_mode = params.get("mode")
+    mode = (str(raw_mode) if raw_mode is not None else "helper").strip().lower()
     if mode not in DASHBOARD_RESOLVE_MODES:
         raise HTTPException(
             status_code=400,
@@ -1374,15 +1627,11 @@ async def dashboard_resolve_conflicts(
             status_code=303,
         )
 
-    pr_obj = getattr(review, "pull_request", None)
-    inst_id = getattr(pr_obj, "installation_id", None) if pr_obj is not None else None
-    if not (isinstance(inst_id, int) and not isinstance(inst_id, bool) and inst_id > 0):
-        inst_id = get_pr_installation_id(db, review.repo_name, review.pr_number)
-    if not (isinstance(inst_id, int) and not isinstance(inst_id, bool) and inst_id > 0):
-        inst_id = get_installation_id_for_repo(review.repo_name)
-    if not (isinstance(inst_id, int) and not isinstance(inst_id, bool) and inst_id > 0):
+    inst_id = _resolve_installation_id(db, review)
+    if inst_id is None:
         return RedirectResponse(url=f"/dashboard/review/{review_id}?error=no_installation", status_code=303)
 
+    pr_obj = getattr(review, "pull_request", None)
     job_payload = {
         "action": "resolve_conflicts",
         "repository": {"full_name": review.repo_name},
@@ -1405,3 +1654,106 @@ async def dashboard_resolve_conflicts(
         url=f"/dashboard/review/{review_id}?notice=queued_{mode}&job_id={job.id}",
         status_code=303,
     )
+
+
+@router.post("/dashboard/review/{review_id}/merge")
+async def dashboard_merge_pr(
+    review_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Merges an open pull request on GitHub from the dashboard with safety guards."""
+    if not db:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+
+    origin = request.headers.get("Origin")
+    if origin and urlsplit(origin).netloc.lower() != request.url.netloc.lower():
+        raise HTTPException(status_code=403, detail="Cross-origin request rejected")
+
+    params = await _read_request_params(request)
+    raw_method = params.get("merge_method") or params.get("method") or "merge"
+    merge_method = str(raw_method).strip().lower()
+    if merge_method not in VALID_MERGE_METHODS:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid merge_method; expected one of 'merge', 'squash', or 'rebase'.",
+        )
+
+    commit_title = (params.get("commit_title") or "").strip() or None
+    commit_message = (params.get("commit_message") or "").strip() or None
+    allow_with_findings = _is_truthy(params.get("allow_with_findings"))
+
+    review = get_review(db, review_id)
+    if not review:
+        raise HTTPException(status_code=404, detail="Review not found")
+
+    try:
+        pr_already_merged = has_merged_review(db, review.repo_name, review.pr_number) is True
+    except Exception:
+        pr_already_merged = False
+    if (review.action or "") == "merged" or pr_already_merged:
+        return RedirectResponse(url=f"/dashboard/review/{review_id}?error=already_merged", status_code=303)
+
+    try:
+        active = get_active_resolve_job(db, review.repo_name, review.pr_number)
+        if not (isinstance(getattr(active, "id", None), int) and isinstance(getattr(active, "status", None), str)):
+            active = None
+    except Exception:
+        active = None
+    if active is not None:
+        return RedirectResponse(
+            url=f"/dashboard/review/{review_id}?error=resolve_running&job_id={active.id}",
+            status_code=303,
+        )
+
+    findings = get_findings_for_review(db, review_id)
+    has_blocking_findings = any(
+        getattr(f, "severity", None) in ("critical", "high")
+        for f in (findings or ())
+    )
+    if has_blocking_findings and not allow_with_findings:
+        return RedirectResponse(url=f"/dashboard/review/{review_id}?error=blocking_findings", status_code=303)
+
+    inst_id = _resolve_installation_id(db, review)
+    if inst_id is None:
+        return RedirectResponse(url=f"/dashboard/review/{review_id}?error=no_installation", status_code=303)
+
+    pr_obj = getattr(review, "pull_request", None)
+    payload = {
+        "repository": {"full_name": review.repo_name},
+        "installation": {"id": int(inst_id)},
+        "pull_request": {
+            "number": review.pr_number,
+            "title": getattr(pr_obj, "title", None) if pr_obj is not None else None,
+            "html_url": getattr(pr_obj, "pr_url", None) if pr_obj is not None else None,
+        },
+    }
+    expected_sha = _safe_str(getattr(review, "commit_sha", None)).strip() or None
+
+    outcome = await run_in_threadpool(
+        merge_pull_request,
+        payload,
+        merge_method=merge_method,
+        expected_head_sha=expected_sha,
+        commit_title=commit_title,
+        commit_message=commit_message,
+        allow_failed_check=allow_with_findings,
+    )
+
+    if outcome.get("status") == "merged":
+        qs: Dict[str, str] = {
+            "notice": "merged",
+            "merge_method": outcome.get("merge_method") or merge_method,
+        }
+        msha = _safe_sha(outcome.get("merge_sha"))
+        if msha:
+            qs["merge_sha"] = msha
+        return RedirectResponse(url=f"/dashboard/review/{review_id}?{urlencode(qs)}", status_code=303)
+
+    err_code = str(outcome.get("code") or "merge_failed")
+    qs = {"error": err_code}
+    if err_code == "head_mismatch":
+        lsha = _safe_sha(outcome.get("live_sha"))
+        if lsha:
+            qs["live_sha"] = lsha
+    return RedirectResponse(url=f"/dashboard/review/{review_id}?{urlencode(qs)}", status_code=303)

@@ -490,6 +490,20 @@ def get_reviews_for_pr(db: Session, repo_name: str, pr_number: int) -> List[PRRe
         PRReview.pr_number == pr_number
     ).order_by(PRReview.created_at.desc()).all()
 
+
+def has_merged_review(db: Session, repo_name: str, pr_number: int) -> bool:
+    """True if this PR already has a post-merge (`action='merged'`) review recorded."""
+    row_id = (
+        db.query(PRReview.id)
+        .filter(
+            PRReview.repo_name == repo_name,
+            PRReview.pr_number == pr_number,
+            PRReview.action == "merged",
+        )
+        .scalar()
+    )
+    return isinstance(row_id, int) and not isinstance(row_id, bool)
+
 def has_posted_review(db: Session, repo_name: str, pr_number: int, commit_sha: str, merged: bool = False) -> bool:
     """True if this commit already has a successfully posted review.
 

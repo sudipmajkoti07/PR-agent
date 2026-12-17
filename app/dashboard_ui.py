@@ -98,6 +98,12 @@ ICO_REFRESH = (
     "stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
     "<path d='M21 12a9 9 0 1 1-2.64-6.36L21 8'/><path d='M21 3v5h-5'/></svg>"
 )
+ICO_MERGE = (
+    "<svg viewBox='0 0 24 24' width='13' height='13' fill='none' stroke='currentColor' "
+    "stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
+    "<circle cx='18' cy='18' r='3'/><circle cx='6' cy='6' r='3'/>"
+    "<path d='M6 21V9a9 9 0 0 0 9 9'/></svg>"
+)
 
 # Minimalist Enterprise CSS — generous whitespace, flat hairlines, zero visual clutter
 CSS = r"""
@@ -432,6 +438,14 @@ h1 {
   color: var(--primary-fg);
 }
 .btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); color: var(--primary-fg); }
+.btn-merge {
+  background: var(--success);
+  border-color: var(--success);
+  color: #ffffff;
+}
+.btn-merge:hover { filter: brightness(0.92); color: #ffffff; border-color: var(--success); }
+[data-theme="dark"] .btn-merge { color: #052e16; font-weight: 600; }
+[data-theme="dark"] .btn-merge:hover { color: #052e16; filter: brightness(1.06); }
 .btn-ghost { background: transparent; border-color: transparent; color: var(--muted); }
 .btn-ghost:hover { background: var(--surface-subtle); color: var(--fg); }
 .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; }
@@ -1407,7 +1421,57 @@ code {
 .modal-backdrop { position: fixed; inset: 0; z-index: 100; background: rgba(9, 9, 11, 0.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 20px; }
 .modal-backdrop[hidden] { display: none; }
 .modal-card { width: 100%; max-width: 380px; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-lg); box-shadow: var(--shadow-pop); overflow: hidden; }
+.modal-card-md { max-width: 480px; }
 .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 13px; }
+.modal-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+.modal-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); background: var(--surface-subtle); }
+.merge-meta { font-size: 12.5px; color: var(--fg-secondary); line-height: 1.5; }
+.merge-methods { display: flex; flex-direction: column; gap: 6px; }
+.merge-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.merge-opt:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+.merge-opt input[type="radio"] { margin-top: 2px; accent-color: var(--primary); }
+.merge-opt-title { font-size: 12.5px; font-weight: 600; color: var(--fg); display: block; }
+.merge-opt-desc { font-size: 11.5px; color: var(--muted); display: block; }
+.merge-field { display: flex; flex-direction: column; gap: 4px; }
+.merge-field label { font-size: 11.5px; font-weight: 500; color: var(--muted); }
+.merge-textarea {
+  width: 100%;
+  min-height: 62px;
+  padding: 7px 10px;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  font-family: inherit;
+  resize: vertical;
+}
+.merge-textarea:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px var(--ring); }
+.merge-textarea:disabled, .ctrl-input:disabled { opacity: 0.55; cursor: not-allowed; }
+.merge-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+.merge-check-row input[type="checkbox"] { margin-top: 2px; accent-color: var(--warning); }
+.merge-note { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
 .shortcut-list { padding: 10px 16px 14px; display: flex; flex-direction: column; gap: 8px; }
 .shortcut-row { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; color: var(--fg-secondary); }
 .kbd { font-family: var(--font-mono); font-size: 11px; font-weight: 600; padding: 2px 6px; border-radius: 4px; background: var(--surface-subtle); border: 1px solid var(--border-strong); color: var(--fg); }
@@ -1658,6 +1722,49 @@ BODY_SCRIPT = r"""
     });
   });
 
+  // Merge PR confirmation modal + double-submit prevention
+  var mergeModal = document.getElementById('merge-modal');
+  var openMergeBtn = document.getElementById('merge-pr-open');
+  var closeMergeBtn = document.getElementById('merge-modal-close');
+  var cancelMergeBtn = document.getElementById('merge-modal-cancel');
+  function setMergeModal(open){
+    if (!mergeModal) return;
+    mergeModal.hidden = !open;
+    if (open) {
+      var first = mergeModal.querySelector('input[name="merge_method"]:checked, input, button');
+      if (first && first.focus) first.focus();
+    }
+  }
+  if (openMergeBtn) openMergeBtn.addEventListener('click', function(){ setMergeModal(true); });
+  if (closeMergeBtn) closeMergeBtn.addEventListener('click', function(){ setMergeModal(false); });
+  if (cancelMergeBtn) cancelMergeBtn.addEventListener('click', function(){ setMergeModal(false); });
+  if (mergeModal) {
+    mergeModal.addEventListener('click', function(e){ if (e.target === mergeModal) setMergeModal(false); });
+    var commitTitleInput = document.getElementById('merge-commit-title');
+    var commitMsgInput = document.getElementById('merge-commit-message');
+    var rebaseHint = document.getElementById('merge-rebase-hint');
+    function syncMergeFields(){
+      var checked = mergeModal.querySelector('input[name="merge_method"]:checked');
+      var isRebase = !!(checked && checked.value === 'rebase');
+      if (commitTitleInput) commitTitleInput.disabled = isRebase;
+      if (commitMsgInput) commitMsgInput.disabled = isRebase;
+      if (rebaseHint) rebaseHint.hidden = !isRebase;
+    }
+    mergeModal.querySelectorAll('input[name="merge_method"]').forEach(function(radio){
+      radio.addEventListener('change', syncMergeFields);
+    });
+    syncMergeFields();
+  }
+  document.querySelectorAll('form[data-merge-form]').forEach(function(form){
+    form.addEventListener('submit', function(){
+      var btn = form.querySelector('button[type="submit"]');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Merging...';
+      }
+    });
+  });
+
   // Keyboard shortcuts modal + hotkeys
   var modal = document.getElementById('shortcuts-modal');
   var openModalBtn = document.getElementById('shortcuts-btn');
@@ -1674,6 +1781,7 @@ BODY_SCRIPT = r"""
     var tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
     var inField = (tag === 'input' || tag === 'textarea' || tag === 'select');
     if (e.key === 'Escape') {
+      if (mergeModal && !mergeModal.hidden) { setMergeModal(false); return; }
       if (modal && !modal.hidden) { setModal(false); return; }
       if (filterPop && filterPop.open) { filterPop.open = false; return; }
       if (inField) { document.activeElement.blur(); return; }

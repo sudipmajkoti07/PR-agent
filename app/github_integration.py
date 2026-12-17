@@ -408,6 +408,7 @@ def fetch_pull_request_payload(payload: dict) -> dict:
         "number": getattr(pr, "number", pr_dict.get("number")),
         "title": getattr(pr, "title", pr_dict.get("title")),
         "state": getattr(pr, "state", pr_dict.get("state")),
+        "draft": getattr(pr, "draft", False) is True,
         "merged": bool(getattr(pr, "merged", False)),
         "html_url": getattr(pr, "html_url", pr_dict.get("html_url")),
         "mergeable": getattr(pr, "mergeable", None),
@@ -804,6 +805,157 @@ def commit_conflict_resolution(
     return _create_or_update_helper_pr(
         repo, helper_branch, head_ref, new_commit.sha, pr_num, base_ref, resolved_paths,
     )
+
+
+# --------------------------------------------------------------------------- pull request merging
+VALID_MERGE_METHODS = ("merge", "squash", "rebase")
+
+
+def merge_pull_request(
+    payload: dict,
+    merge_method: str = "merge",
+    expected_head_sha: Optional[str] = None,
+    commit_title: Optional[str] = None,
+    commit_message: Optional[str] = None,
+    allow_failed_check: bool = False,
+) -> dict:
+    """Safely merges an open pull request on GitHub via the installed GitHub App.
+
+    Guards against:
+      - Already-merged, closed, or draft pull requests.
+      - Head SHA drift (`expected_head_sha` mismatch both pre-flight and pinned atomically on GitHub).
+      - Live merge conflicts (`check_pr_mergeable` + `has_merge_conflict`).
+      - Failing `PR Agent Review` Check Run on the head commit (unless `allow_failed_check=True`).
+      - GitHub API rejections (403 permissions/branch protection, 405 not mergeable, 409 conflict, 422 invalid).
+    """
+    from app.findings import has_merge_conflict
+
+    method = (merge_method or "merge").strip().lower()
+    if method not in VALID_MERGE_METHODS:
+        return {
+            "status": "error",
+            "code": "merge_invalid_422",
+            "message": f"Unsupported merge method '{method}'.",
+        }
+
+    with github_review_session():
+        try:
+            pr_dict = fetch_pull_request_payload(payload)
+            repo, pr = _get_repo_and_pr(payload)
+        except GithubException as e:
+            logger.warning("Could not load PR #%s for merge (HTTP %s): %s",
+                           (payload.get("pull_request") or {}).get("number"), e.status, e.data)
+            code = "merge_forbidden" if e.status == 403 else "merge_failed"
+            gh_msg = e.data.get("message") if isinstance(e.data, dict) else str(e)
+            return {"status": "error", "code": code, "http_status": e.status, "message": gh_msg or f"GitHub HTTP {e.status}"}
+        except Exception as e:
+            logger.exception("Error loading PR #%s for merge: %s",
+                             (payload.get("pull_request") or {}).get("number"), e)
+            return {"status": "error", "code": "merge_failed", "message": f"{type(e).__name__}: {str(e)[:200]}"}
+
+        if not repo or not pr:
+            return {"status": "error", "code": "merge_failed", "message": "Could not access repository or pull request on GitHub."}
+
+        if pr_dict.get("merged") is True:
+            return {"status": "already_merged", "code": "already_merged", "message": "Pull request is already merged."}
+
+        if (pr_dict.get("state") or "").lower() != "open":
+            return {"status": "closed", "code": "closed", "message": "Pull request is closed and cannot be merged."}
+
+        if pr_dict.get("draft") is True:
+            return {"status": "draft", "code": "draft", "message": "Pull request is a draft and cannot be merged."}
+
+        live_head_sha = ((pr_dict.get("head") or {}).get("sha") or "").strip()
+        clean_expected = (expected_head_sha or "").strip()
+        if clean_expected and live_head_sha and live_head_sha != clean_expected:
+            return {
+                "status": "head_mismatch",
+                "code": "head_mismatch",
+                "live_sha": live_head_sha,
+                "message": f"PR head moved on ({clean_expected[:7]} -> {live_head_sha[:7]}).",
+            }
+
+        if has_merge_conflict(pr_dict):
+            base_ref = (pr_dict.get("base") or {}).get("ref") or "base"
+            return {
+                "status": "conflict",
+                "code": "conflict",
+                "message": f"Pull request has merge conflicts with `{base_ref}`.",
+            }
+
+        if not allow_failed_check and live_head_sha:
+            try:
+                commit_obj = repo.get_commit(live_head_sha)
+                runs = list(commit_obj.get_check_runs(check_name="PR Agent Review", filter="latest"))
+                if runs:
+                    latest_run = max(runs, key=lambda r: getattr(r, "id", 0) or 0)
+                    conclusion = str(getattr(latest_run, "conclusion", None) or "").strip().lower()
+                    if conclusion in ("failure", "timed_out", "action_required"):
+                        return {
+                            "status": "check_failed",
+                            "code": "check_failed",
+                            "message": f"PR Agent Check Run concluded with '{conclusion}' on {live_head_sha[:7]}.",
+                        }
+            except Exception as e:
+                logger.warning("Skipping live Check Run lookup before merge on %s@%s: %s",
+                               getattr(repo, "full_name", ""), live_head_sha[:7], e)
+
+        merge_kwargs: Dict[str, str] = {"merge_method": method}
+        sha_to_pin = clean_expected or live_head_sha
+        if sha_to_pin:
+            merge_kwargs["sha"] = sha_to_pin
+        if method != "rebase":
+            if commit_title and commit_title.strip():
+                merge_kwargs["commit_title"] = commit_title.strip()[:255]
+            if commit_message and commit_message.strip():
+                merge_kwargs["commit_message"] = commit_message.strip()[:4000]
+
+        try:
+            result = pr.merge(**merge_kwargs)
+        except GithubException as e:
+            logger.warning(
+                "GitHub rejected merge of PR #%s on %s (HTTP %s): %s",
+                getattr(pr, "number", pr_dict.get("number")),
+                getattr(repo, "full_name", ""),
+                e.status,
+                e.data,
+            )
+            if e.status == 403:
+                code = "merge_forbidden"
+            elif e.status == 405:
+                code = "merge_not_allowed"
+            elif e.status == 409:
+                code = "merge_conflict_409"
+            elif e.status == 422:
+                code = "merge_invalid_422"
+            else:
+                code = "merge_failed"
+            gh_msg = e.data.get("message") if isinstance(e.data, dict) else str(e)
+            return {"status": "error", "code": code, "http_status": e.status, "message": gh_msg or f"GitHub HTTP {e.status}"}
+        except Exception as e:
+            logger.exception("Unexpected error merging PR #%s: %s", pr_dict.get("number"), e)
+            return {"status": "error", "code": "merge_failed", "message": f"{type(e).__name__}: {str(e)[:200]}"}
+
+        if getattr(result, "merged", False) is True:
+            merge_sha = getattr(result, "sha", None) or ""
+            logger.info(
+                "Merged PR #%s on %s via %s (merge_sha=%s).",
+                getattr(pr, "number", pr_dict.get("number")),
+                getattr(repo, "full_name", ""),
+                method,
+                merge_sha[:7],
+            )
+            return {
+                "status": "merged",
+                "merge_sha": merge_sha,
+                "merge_method": method,
+                "message": getattr(result, "message", None) or "Pull Request successfully merged",
+            }
+        return {
+            "status": "error",
+            "code": "merge_not_allowed",
+            "message": getattr(result, "message", None) or "Pull request could not be merged.",
+        }
 
 
 # --------------------------------------------------------------------------- idempotent posting
