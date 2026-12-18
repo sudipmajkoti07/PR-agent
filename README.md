@@ -4,7 +4,7 @@ A multi-agent framework that automates code review on GitHub pull requests using
 
 ## Overview
 
-PR Agent is a **GitHub App** that listens to `pull_request` webhooks (`opened`, `synchronize`, `reopened`, `ready_for_review`, and `closed` when the PR was **merged**; draft PRs are skipped by default), fetches the changed code concurrently (plus repository dependency manifests and imported files), runs static & dependency analysis (Ruff, ESLint, Semgrep, `dep_audit`), and dispatches four specialized LLM agents in parallel:
+PR Agent is a **GitHub App** that listens to `pull_request` webhooks (`opened`, `synchronize`, `reopened`, `ready_for_review`, and `closed` when the PR was **merged**; draft PRs are skipped by default) and `issue_comment` webhooks (`/pragent resolve`, `/pragent conflicts`), fetches the changed code concurrently (plus repository dependency manifests and imported files), runs static & dependency analysis (Ruff, ESLint, Semgrep, `dep_audit`), and dispatches four specialized LLM agents in parallel:
 
 | Agent | Focus | Static Tools |
 |-------|-------|-------------|
@@ -13,32 +13,40 @@ PR Agent is a **GitHub App** that listens to `pull_request` webhooks (`opened`, 
 | `security` | Vulnerabilities, injection, hard-coded secrets, unsafe deserialization, authn/authz, cross-file security controls/sanitizers in related files | Semgrep |
 | `dependency_audit` | Third-party library & runtime vulnerabilities (Packagist/PHP, PyPI/Python, npm/JS/TS, Go, crates.io/Rust), abandoned/deprecated packages, unpinned dependencies, and library API calls that violate official library documentation | `dep_audit`, Semgrep |
 
-An orchestrator node then de-duplicates findings, resolves conflicts, assigns final severity (`critical` > `high` > `medium` > `low` > `info`), and posts **inline comments** (with committable GitHub ```` ```suggestion ```` blocks when safe single-line fixes exist), a **summary comment** edited in place on every push, and a **GitHub Check Run** gating on configurable severity (`fail_on`, default `high`). Everything is stored in PostgreSQL and viewable in a built-in dashboard.
+An orchestrator node then de-duplicates findings, resolves conflicts, assigns final severity (`critical` > `high` > `medium` > `low` > `info`), analyzes 3-way merge conflicts with optional AI resolution suggestions, and posts **inline comments** (with committable GitHub ```` ```suggestion ```` blocks when safe single-line fixes exist), a **summary comment** edited in place on every push, and a **GitHub Check Run** gating on configurable severity (`fail_on`, default `high`). Everything is stored in PostgreSQL and manageable from a built-in dashboard with conflict resolution and guarded PR merging.
 
 ## Architecture
 
 ```
-GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
-                                   │
-                               worker loop
-                                   │
-   ┌───────────────────────────────┼───────────────────────────────┐
-   │                           fetch_code                          │
-   │              (PyGithub: diff + full content + related files)  │
-   │                               │                               │
-   │                        static_analysis                        │
-   │              (Ruff, ESLint, Semgrep, dep_audit)               │
-   │            ╱          ╱               ╲           ╲           │
-   │  code_quality    bug_logic         security   dependency_audit│
-   │     (LLM)          (LLM)             (LLM)         (LLM)      │
-   │            ╲          ╲               ╱           ╱           │
-   │                        orchestrator                           │
-   │          (dedupe → LLM reconcile → severity rules)            │
-   └───────────────────────────────┼───────────────────────────────┘
-                                   │
-                     post review (inline + summary + check run)
-                                   │
-                          save to PostgreSQL
+GitHub webhook (pull_request, issue_comment) ─→ POST /webhook ─┐
+Dashboard resolve action (/dashboard/review/{id}/resolve) ─────┴─→ job queue (PostgreSQL)
+                                                                            │
+                                                                       worker loop
+                                                                            │
+        ┌───────────────────────────────────────────────────────────────────┴──────────────┐
+        │                                                                                  │
+   resolve_conflicts                                                              PR review actions
+   (3-way diff3 + markers →                                                                │
+    AI resolution → syntax/safety checks →           ┌─────────────────────────────────────┴─────────────────────────────────────┐
+    Git Data API commit / helper PR →                │                                 fetch_code                                │
+    save conflict_resolutions)                       │  (PyGithub: diff + content + related files + incremental + feedback +     │
+                                                     │   3-way conflict candidates)                                              │
+                                                     │                                     │                                     │
+                                                     │                              static_analysis                              │
+                                                     │                    (Ruff, ESLint, Semgrep, dep_audit)                     │
+                                                     │                 ╱          ╱               ╲           ╲                  │
+                                                     │       code_quality    bug_logic         security   dependency_audit       │
+                                                     │          (LLM)          (LLM)             (LLM)         (LLM)             │
+                                                     │                 ╲          ╲               ╱           ╱                  │
+                                                     │                                orchestrator                               │
+                                                     │     (dedupe → LLM reconcile → severity rules → feedback → conflicts)      │
+                                                     └─────────────────────────────────────┬─────────────────────────────────────┘
+                                                                                           │
+                                                                             post review (inline + summary + check run)
+                                                                                           │
+                                                                                  save to PostgreSQL
+                                                                                           │
+                                                               /dashboard & /reviews (history, conflicts, guarded PR merge)
 ```
 
 ## Features
@@ -97,44 +105,47 @@ GitHub webhook ─→ /webhook ─→ job queue (PostgreSQL)
   - A commit that already has a posted review is skipped (webhook redelivery, `reopened` without new commits).
   - Queued jobs for the same PR (`opened`, `synchronize`, `reopened`, `ready_for_review`) are **superseded** by a newer push (post-merge `merged` jobs are never coalesced), and a review that finishes after the PR head moved on is not posted.
 - **Post-merge reviews** — a merged PR (`closed` + `merged: true`, normalized to `action="merged"`) is tracked separately from pre-merge reviews (`has_posted_review(..., merged=True)`), receives a full review with a `**Post-merge review**` prefix, and posts its own summary comment (`<!-- pr-agent:summary:merged -->`) without overwriting the pre-merge review summary.
-- **Review telemetry & persistence** — thread- and context-safe `UsageTracker` (`contextvars` + `threading.local()`) records per-review `elapsed_seconds`, `llm_calls`, `input_tokens`, and `output_tokens` (including Gemini `response_metadata.usage_metadata` fallback and thinking tokens) on `pr_reviews` (along with per-agent feedback for all four agents including `dependency_audit_feedback`), while `review_findings` stores per-finding `confidence`, `needs_human_review`, and multi-agent attribution. `pull_requests` enforces a `(repo_name, pr_number)` uniqueness constraint with savepoint-based race recovery. `pr_files` persists both changed PR files and surrounding context files (`status='context'`, imported files + repo manifests), and `fetch_code_node` / `static_analysis_node` reuse cached `pr_files` and `static_analysis_results` from PostgreSQL on job retries for the same commit.
-- **Dashboard auth** — `/dashboard*` and `/reviews` require `DASHBOARD_TOKEN` (as a `Bearer` token or the Basic-auth password); if it is unset they return 503.
-- **Built-in dashboard** — `/dashboard` displays review history (aggregated via SQL `COUNT ... GROUP BY`, with latency/token telemetry and `repo`/`status`/`conflicts`/`limit` filters, default 50, range 1–500) along with a live **Job Queue Status** table (10 most recent jobs, filtered by `repo`) showing background jobs, attempt counts, and errors; `/dashboard/review/{id}` validates external PR URLs strictly as `https://` (`rel="noopener noreferrer" target="_blank"`), escapes/allowlists severity pills, and shows review telemetry, findings ordered by severity and confidence (with confidence scores, `⚠️ needs human review` badges, and inline source code snippets from `pr_files`), stored PR & context files, merge conflict analysis with **Analyze conflicts (dry-run)** / **Resolve via Helper PR** actions (`POST /dashboard/review/{id}/resolve`), a guarded **Merge PR** action (`POST /dashboard/review/{id}/merge`, supporting `merge`/`squash`/`rebase` with confirmation, head-SHA pinning, live conflict/draft/closed/Check Run/blocking-findings guards), and the posted summary.
+- **Review telemetry & persistence** — thread- and context-safe `UsageTracker` (`contextvars` + `threading.local()`) records per-review `elapsed_seconds`, `llm_calls`, `input_tokens`, and `output_tokens` (including Gemini `response_metadata.usage_metadata` fallback and thinking tokens) on `pr_reviews` (along with per-agent feedback for all four agents including `dependency_audit_feedback`, incremental `reviewed_files`, and redacted `has_merge_conflict` / `conflict_analysis` state). `pull_requests` enforces a `(repo_name, pr_number)` uniqueness constraint with savepoint-based race recovery and stores `installation_id` for dashboard actions. `review_findings` stores per-finding `confidence`, `needs_human_review`, and multi-agent attribution; `finding_feedback` stores harvested reviewer reactions/replies; `conflict_resolutions` records comment and dashboard conflict-resolution runs; and `pr_files` persists both changed PR files and surrounding context files (`status='context'`, imported files + repo manifests), allowing `fetch_code_node` / `static_analysis_node` to reuse cached `pr_files` and `static_analysis_results` from PostgreSQL on job retries for the same commit.
+- **Dashboard auth** — `/dashboard*` and `/reviews` require `DASHBOARD_TOKEN` (as a `Bearer` token or the Basic-auth password); if it is unset they return 503. Mutating dashboard endpoints (`/resolve`, `/merge`) additionally enforce same-origin `Origin` header validation.
+- **Built-in dashboard** (`app/dashboard.py`, `app/dashboard_ui.py`) — clean, minimalist HTML UI with light/dark theme toggle (`t`) and keyboard shortcuts (`/` search, `?` help, `Esc`):
+  - `/dashboard`: KPI summary strip (Reviews, Total Findings, Merge Conflicts, Avg Latency / tokens / failed jobs), view tabs (`All`, `Conflicts`, `Failed`), repository search and filter popover (`repo`, `status`, `conflicts`, `limit` 1–500, default 50), review history aggregated via SQL `COUNT ... GROUP BY` with clickable rows and latency/token telemetry, and a live **Job Queue** table (10 most recent jobs, filtered by `repo`, with `All`/`Active`/`Failed`/`Done` filter tabs and expandable copyable error details).
+  - `/dashboard/review/{id}`: readiness/findings/files/telemetry summary strip, section jump navigation, **Merge Conflicts** panel (side-by-side PR vs Base hunks, copyable AI suggested resolutions, **Analyze conflicts (dry-run)** / **Resolve via Helper PR** actions via `POST /dashboard/review/{id}/resolve`, and **Resolution History**), interactive **Findings** list (ordered by severity & confidence with severity tabs, `Human review` filter, live search, inline source code snippets from `pr_files`, and arbitration notes), **Stored PR & Context Files** diff/source viewer, collapsible **Agent & Static Analysis Diagnostics** tabs (per-agent feedback and raw static tool output), rendered & raw Markdown **Summary comment** viewer, and a guarded **Merge PR** modal (`POST /dashboard/review/{id}/merge`, supporting `merge`/`squash`/`rebase`, optional commit title/message, blocking-finding & failed-Check-Run acknowledgment, head-SHA pinning, and live conflict/draft/closed/active-resolve-job guards). External PR links are strictly validated as `https://` (`rel="noopener noreferrer" target="_blank"`), and Markdown/diff rendering is XSS-safe.
 - **Structured logging** — stdout event stream (`LOG_LEVEL`, `LOG_FORMAT=text|json`).
 - **Incremental review on each push** — on `synchronize` pushes, compares the previous posted review's commit against the new head via GitHub's compare API, re-runs static analysis and LLM agents only on files changed (or not fully covered) since the last review, and carries earlier findings on unchanged files into the summary and Check Run (automatically falls back to a full review on force-pushes/rebases; toggle with `INCREMENTAL_REVIEW` or `.pragent.yml` `incremental`).
 - **Reviewer feedback learning** (`app/feedback.py`) — embeds a hidden metadata marker in inline comments, harvests 👍/👎 reactions and human thread replies (`false positive`, `not an issue`, `/pragent ignore`, etc.) into `finding_feedback`, suppresses patterns reaching net negative score `FEEDBACK_SUPPRESS_THRESHOLD` (default `2`), and hints agents to avoid rejected patterns while never suppressing `critical` or `security` findings (flagged as disputed instead; toggle with `FEEDBACK_LEARNING` or `.pragent.yml` `learn_from_feedback`).
-- **Database migrations** — schema changes run as a one-off admin process with Alembic (`alembic upgrade head`, migrations `0001`–`0008`), never at app startup.
+- **Database migrations** — schema changes run as a one-off admin process with Alembic (`alembic upgrade head`, migrations `0001`–`0009`), never at app startup.
 - **Evaluation harness** — benchmarks the multi-agent system against a single-prompt baseline and optional ablations (`multi_agent_no_grounding`, `multi_agent_no_validation`) on **20 labelled PRs (88 labels)** across Python, JavaScript, TypeScript, and PHP with cross-file `related_context` (recall, human-judged precision, duplication, line accuracy, latency, cost, peer inter-annotator agreement, and error analysis): see [`eval/README.md`](eval/README.md).
 
 ## Project Structure
 
 ```
 app/
-  main.py                FastAPI app: /, /webhook, /health, /reviews, lifespan (inline worker)
+  main.py                FastAPI app: /, /webhook (pull_request & issue_comment), /health, /reviews, lifespan (inline worker)
   auth.py                DASHBOARD_TOKEN check for /dashboard* and /reviews (Bearer or Basic password)
-  dashboard.py           HTML dashboard: /dashboard (telemetry, filters + job queue), /dashboard/review/{id}
-  review_service.py      Runs one review: agents → post to GitHub → store review, findings & telemetry
+  dashboard.py           HTML dashboard routes: /dashboard, /dashboard/review/{id}, /resolve, /merge
+  dashboard_ui.py        Minimalist UI primitives, CSS design system (light/dark), client scripts, XSS-safe Markdown & diff renderers
+  review_service.py      Runs reviews and `/pragent resolve` / dashboard conflict-resolution jobs → GitHub → DB
   worker.py              Worker process: `python -m app.worker` (job heartbeat + hourly purge)
   job_queue.py           Database-backed job queue (enqueue / claim / heartbeat / retry / recover / supersede / purge)
   agents/
     orchestrator.py      LangGraph workflow (fetch → static analysis → agents → orchestrator) + UsageTracker
     registry.py          AgentSpec definitions + ENABLED_AGENTS
     tools.py             Ruff / ESLint (JS & TS) / Semgrep / dep_audit runners (normalized cross-platform paths)
-    dep_audit.py           Library documentation, OSV/CVE vulnerability, and PHP/Python/JS/Go/Rust auditor
+    dep_audit.py         Library documentation, OSV/CVE vulnerability, and PHP/Python/JS/Go/Rust auditor
     context.py           Resolves imported files (Python/JS/PHP) and repo dependency manifests for context
-  github_integration.py  PyGithub: cached tokens, mergeable polling, 3-way conflict context, Git Data merge commits, check runs
+  github_integration.py  PyGithub: cached tokens, mergeable polling, 3-way conflict context, Git Data merge commits, PR merging, check runs
   conflict_resolver.py   Pure-Python 3-way diff3 merge, committed marker parser, AI conflict resolution, `/pragent resolve` parser
   diff_utils.py          Diff hunk parsing, line mapping, snap-to-diff for inline comments
   findings.py            Path normalization, conflict marker scanner, validation, strict tool-ref verification, severity rules
   feedback.py            Reviewer feedback harvesting (👍/👎, replies), rule aggregation, and non-security suppression
   security.py            Regex-based secret redaction + changed-line secret detection (redacted_secret_lines)
-  schemas.py             Pydantic models (Finding incl. suggested_code, AgentFindings, ReconciledReview)
-  models.py              SQLAlchemy tables (PullRequest, PRReview, ReviewFinding, PRFile, StaticAnalysisResult, ReviewJob)
-  repo_config.py         Per-repo config parser (.pragent.yml: agents, min_severity, fail_on, exclude, skip_on_conflict)
-  db_service.py          Database read/write helpers (SQL GROUP BY counts, snapshot pruning, reviews, findings, jobs, files)
+  schemas.py             Pydantic models (Finding incl. suggested_code, AgentFindings, ReconciledReview, FileConflictResolution)
+  models.py              SQLAlchemy tables (PullRequest, PRReview, ConflictResolution, ReviewFinding, FindingFeedback, PRFile, StaticAnalysisResult, ReviewJob)
+  repo_config.py         Per-repo config parser (.pragent.yml: agents, min_severity, fail_on, exclude, conflict & incremental/feedback options)
+  db_service.py          Database read/write helpers (SQL GROUP BY counts, snapshot pruning, reviews, findings, feedback, conflicts, jobs, files)
   database.py            Engine / session setup
   logging_config.py      Stdout logging setup (text / JSON format)
-alembic/                 Database migrations (0001_baseline .. 0008_incremental_and_feedback)
+alembic/                 Database migrations (0001_baseline .. 0009_dashboard_conflicts)
 Procfile                 release (migrate) / web / worker process types
 docs/                    Flow, requirements, tech stack, proposal
 eval/                    Evaluation harness (see eval/README.md)
@@ -154,8 +165,8 @@ tests/                   Offline unit tests (`pytest tests/`, isolated via tests
 ### 1. GitHub App Creation
 
 1. Go to your GitHub **Developer Settings → GitHub Apps** and create a new GitHub App.
-2. **Permissions:** Grant **Read & write** for `Pull requests`, **Read** for `Contents`, and (optional, for check-run gating) **Read & write** for `Checks`.
-3. **Events:** Subscribe to `Pull request`.
+2. **Permissions:** Grant **Read & write** for `Pull requests`, **Read & write** for `Contents` (**Read** alone suffices for review-only mode; **Read & write** is required for `/pragent resolve`, dashboard Helper PR creation, and dashboard **Merge PR**), and (optional, for check-run gating) **Read & write** for `Checks`.
+3. **Events:** Subscribe to `Pull request` and `Issue comments` (required for `/pragent resolve` and `/pragent conflicts` PR commands).
 4. Generate a **Private Key**, download it (e.g., `mypragent.YYYY-MM-DD.private-key.pem`), and save it to the root of this project (it is git-ignored; never commit it).
 
 ### 2. Environment Variables
@@ -194,6 +205,9 @@ Copy `.env.example` to `.env` and fill in the values:
 | `INCREMENTAL_REVIEW` | No | `true` | Re-review only files changed since the last posted review on `synchronize` pushes |
 | `FEEDBACK_LEARNING` | No | `true` | Learn per-repo suppressions from reviewer reactions/replies on bot inline comments |
 | `FEEDBACK_SUPPRESS_THRESHOLD` | No | `2` | Net negative feedback score required to suppress a non-security/non-critical finding pattern |
+| `MERGEABLE_POLL_ATTEMPTS` | No | `4` | Retries when GitHub returns `mergeable: null` / `mergeable_state: "unknown"` |
+| `MERGEABLE_POLL_DELAY_SECONDS` | No | `1.5` | Delay in seconds between mergeability poll retries |
+| `CONFLICT_AUTO_RESOLVE_MIN_CONFIDENCE` | No | `0.65` | Below this hunk confidence, `/pragent resolve` opens a helper PR instead of pushing directly |
 
 *One of `GITHUB_PRIVATE_KEY_PATH` or `GITHUB_PRIVATE_KEY` is required.
 
@@ -268,14 +282,14 @@ pytest tests/test_findings.py -v
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/webhook` | GitHub webhook receiver (HMAC-verified; 503 if secret unset, 403 on bad signature, 400 on invalid JSON) |
+| `POST` | `/webhook` | GitHub webhook receiver for `pull_request` and `issue_comment` events (HMAC-verified; 503 if secret unset, 403 on bad signature, 400 on invalid JSON) |
 | `GET`, `HEAD` | `/` | Lightweight liveness check for Render and uptime monitors (no DB query; returns `{"status": "ok"}` on `GET`, empty 200 on `HEAD`) |
 | `GET` | `/health` | Health check + database connectivity status |
-| `GET` | `/reviews` | Recent reviews with telemetry (JSON; supports `?limit=` 1–200, default 20, `?repo=`, `?status=`). Requires `DASHBOARD_TOKEN` |
-| `GET` | `/dashboard` | Review history (with telemetry) & job queue status (HTML; supports `?repo=`, `?status=`, `?limit=` 1–500, default 50). Requires `DASHBOARD_TOKEN` |
-| `GET` | `/dashboard/review/{id}` | Single review detail: telemetry, findings (ordered by severity & confidence), conflicts, merge controls, and posted summary. Requires `DASHBOARD_TOKEN` |
+| `GET` | `/reviews` | Recent reviews with telemetry & conflict status (JSON; supports `?limit=` 1–200, default 20, `?repo=`, `?status=`, `?conflicts_only=`). Requires `DASHBOARD_TOKEN` |
+| `GET` | `/dashboard` | Review history (KPI strip, telemetry, filters) & job queue status (HTML; supports `?repo=`, `?status=`, `?conflicts=1`, `?limit=` 1–500, default 50). Requires `DASHBOARD_TOKEN` |
+| `GET` | `/dashboard/review/{id}` | Single review detail: readiness strip, telemetry, merge conflicts & resolution history, interactive findings, stored PR/context files, agent/static diagnostics, merge controls, and posted summary. Requires `DASHBOARD_TOKEN` |
 | `POST` | `/dashboard/review/{id}/resolve` | Queue conflict analysis (`mode=dry_run`) or helper-PR resolution (`mode=helper`). Same-origin + `DASHBOARD_TOKEN` required |
-| `POST` | `/dashboard/review/{id}/merge` | Merge an open PR on GitHub (`merge_method`: `merge` \| `squash` \| `rebase`; optional `commit_title`, `commit_message`, `allow_with_findings`). Pins reviewed head SHA and checks live conflict/draft/Check Run state. Requires `DASHBOARD_TOKEN` and GitHub App `Pull requests: write` + `Contents: write` |
+| `POST` | `/dashboard/review/{id}/merge` | Merge an open PR on GitHub (`merge_method`: `merge` \| `squash` \| `rebase`; optional `commit_title`, `commit_message`, `allow_with_findings`). Pins reviewed head SHA and checks live conflict/draft/closed/active-resolve-job/Check Run state. Same-origin + `DASHBOARD_TOKEN` and GitHub App `Pull requests: write` + `Contents: write` required |
 
 Authenticated endpoints return 401 on a missing/wrong token and 503 if `DASHBOARD_TOKEN` is unset. Example: `curl -H "Authorization: Bearer $DASHBOARD_TOKEN" http://localhost:8000/reviews`; in a browser, enter any username and the token as the password.
 
